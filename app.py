@@ -8,7 +8,7 @@ import pandas as pd
 import plotly.graph_objects as go
 import streamlit as st
 
-st.set_page_config(page_title="Gestão Q-MAX - Conectados com a Qualidade", layout="wide", page_icon="🎯")
+st.set_page_config(page_title="Gestão avançada de indicadores da qualidade", layout="wide", page_icon="🎯")
 
 MONTH_ORDER = {
     "JANEIRO": 1,
@@ -740,7 +740,7 @@ with st.container(border=True):
         """
         <div class="welcome-hero">
             <div class="welcome-kicker">Gestão da qualidade · Q-MAX</div>
-            <div class="welcome-title">Conectados com a Qualidade</div>
+            <div class="welcome-title">Gestão avançada de indicadores da qualidade</div>
             <div class="welcome-accent"></div>
             <div class="welcome-copy">Acompanhe os indicadores, ações e resultados por mês em um só lugar.</div>
         </div>
@@ -869,7 +869,7 @@ elif arquivo_usuario is not None:
                     "concluídos nem abertos porque o STATUS está vazio ou tem outro texto."
                 )
 
-            st.markdown("<div class='header-blue'>Conectados com a Qualidade</div>", unsafe_allow_html=True)
+            st.markdown("<div class='header-blue'>Gestão avançada de indicadores da qualidade</div>", unsafe_allow_html=True)
             col_esquerda, col_direita = st.columns([3, 1.5])
 
             with col_esquerda:
