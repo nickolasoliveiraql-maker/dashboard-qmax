@@ -1,6 +1,7 @@
 import io
 import re
 import unicodedata
+import zipfile
 
 import openpyxl
 import pandas as pd
@@ -357,6 +358,383 @@ def construir_dataframe_forms(df_bruto):
     }
 
 
+def ler_excel_bruto(arquivo, engine):
+    conteudo = arquivo.getvalue()
+    return pd.ExcelFile(io.BytesIO(conteudo), engine=engine)
+
+
+def construir_dataframe_custos(arquivo):
+    if arquivo is None:
+        raise ValueError("Carregue a planilha de custos para visualizar o painel.")
+
+    nome = str(arquivo.name or "").lower()
+    if not nome.endswith((".xlsx", ".xlsm")):
+        raise ValueError("A planilha de custos deve estar no formato .xlsx ou .xlsm.")
+
+    workbook = ler_excel_bruto(arquivo, "openpyxl")
+    aliases = {
+        "Projeto": ["PROJETO"],
+        "Valor": ["VALOR"],
+        "Período Serviço": ["PERIODO SERVICO", "PERIODO", "MES"],
+        "EMPRESA": ["EMPRESA"],
+        "CUSTO COM": ["CUSTO COM", "CUSTO"],
+    }
+    df = None
+
+    for nome_aba in workbook.sheet_names:
+        dados_sem_cabecalho = workbook.parse(nome_aba, header=None)
+        linha_cabecalho = None
+        for idx, linha in dados_sem_cabecalho.iterrows():
+            cabecalhos = {chave_coluna(valor) for valor in linha if pd.notna(valor)}
+            if "PROJETO" in cabecalhos and "VALOR" in cabecalhos:
+                linha_cabecalho = idx
+                break
+        if linha_cabecalho is not None:
+            df = workbook.parse(nome_aba, skiprows=linha_cabecalho)
+            break
+
+    workbook.close()
+    if df is None or df.empty:
+        raise ValueError("Não foi encontrado cabeçalho com as colunas Projeto e Valor.")
+
+    colunas_encontradas = {}
+    lookup = {chave_coluna(coluna): coluna for coluna in df.columns}
+    for coluna_canonica, nomes in aliases.items():
+        original = next(
+            (lookup[chave_coluna(nome)] for nome in nomes if chave_coluna(nome) in lookup),
+            None,
+        )
+        if original is None:
+            raise ValueError(
+                f"A planilha de custos precisa conter a coluna '{coluna_canonica}'."
+            )
+        colunas_encontradas[original] = coluna_canonica
+
+    df = df.rename(columns=colunas_encontradas)
+    df = df[list(aliases)].copy()
+    df = df.dropna(how="all")
+
+    def converter_valor(valor):
+        if pd.isna(valor):
+            return float("nan")
+        if isinstance(valor, (int, float)):
+            return float(valor)
+
+        texto = str(valor).strip().replace("R$", "").replace("\u00a0", "").replace(" ", "")
+        if not texto:
+            return float("nan")
+        if "," in texto:
+            texto = texto.replace(".", "").replace(",", ".")
+        try:
+            return float(texto)
+        except ValueError as erro:
+            raise ValueError(
+                f"Valor monetário inválido na planilha de custos: '{valor}'."
+            ) from erro
+
+    df["Valor"] = df["Valor"].apply(converter_valor)
+    df = df.dropna(subset=["Projeto", "Valor"])
+    if df.empty:
+        raise ValueError("A planilha de custos não contém lançamentos válidos.")
+
+    for coluna in ["Projeto", "Período Serviço", "EMPRESA", "CUSTO COM"]:
+        df[coluna] = df[coluna].fillna("").astype(str).str.strip()
+
+    return df
+
+
+def construir_dataframe_organograma(arquivo):
+    if arquivo is None:
+        raise ValueError("Carregue a planilha do organograma semanal para visualizar o painel.")
+
+    nome = str(arquivo.name or "").lower()
+    if nome.endswith((".xlsx", ".xlsm")):
+        engine = "openpyxl"
+    elif nome.endswith(".xlsb"):
+        engine = "pyxlsb"
+    else:
+        raise ValueError("O organograma deve estar no formato .xlsx, .xlsm ou .xlsb.")
+
+    workbook = ler_excel_bruto(arquivo, engine)
+    linhas_brutas = None
+    for nome_aba in workbook.sheet_names:
+        candidato = workbook.parse(nome_aba, header=None)
+        for idx, linha in candidato.iterrows():
+            cabecalhos = [chave_coluna(valor) for valor in linha if pd.notna(valor)]
+            if "ATIVIDADE" in cabecalhos and "HORAS" in cabecalhos:
+                linhas_brutas = candidato.iloc[idx + 1 :]
+                break
+        if linhas_brutas is not None:
+            break
+    workbook.close()
+
+    if linhas_brutas is None:
+        raise ValueError("Não foi encontrado cabeçalho com as colunas ATIVIDADE e HORAS.")
+
+    dias_mapeamento = [
+        ("Segunda", 1, 2, 3),
+        ("Terça", 4, 5, 6),
+        ("Quarta", 7, 8, 9),
+        ("Quinta", 10, 11, 12),
+        ("Sexta", 13, 14, 15),
+    ]
+    linhas_estruturadas = []
+    responsaveis_nao_identificados = 0
+
+    for _, linha in linhas_brutas.iterrows():
+        primeira_coluna = str(linha.iloc[0]).strip().upper() if len(linha) else ""
+        if "TOTAL" in primeira_coluna or "HORAS PREVISTAS" in primeira_coluna:
+            break
+
+        for dia, col_atividade, col_horas, col_responsavel in dias_mapeamento:
+            if max(col_atividade, col_horas, col_responsavel) >= len(linha):
+                continue
+
+            atividade = linha.iloc[col_atividade]
+            horas = linha.iloc[col_horas]
+            responsavel = chave_coluna(linha.iloc[col_responsavel])
+            if pd.isna(atividade) or not str(atividade).strip() or pd.isna(horas):
+                continue
+
+            try:
+                horas_valor = float(str(horas).strip().replace(",", "."))
+            except ValueError as erro:
+                raise ValueError(
+                    f"Valor de horas inválido para a atividade '{atividade}': '{horas}'."
+                ) from erro
+
+            tokens_responsavel = set(responsavel.split())
+            ambos_responsaveis = responsavel == "NG" or (
+                "N" in tokens_responsavel and "G" in tokens_responsavel
+            )
+            nickolas = ambos_responsaveis or "NICKOLAS" in tokens_responsavel or "N" in tokens_responsavel
+            giovana = ambos_responsaveis or "GIOVANA" in tokens_responsavel or "G" in tokens_responsavel
+            if nickolas and giovana:
+                linhas_estruturadas.extend(
+                    [
+                        [str(atividade).strip(), horas_valor / 2, "Nickolas", dia],
+                        [str(atividade).strip(), horas_valor / 2, "Giovana", dia],
+                    ]
+                )
+            elif nickolas:
+                linhas_estruturadas.append(
+                    [str(atividade).strip(), horas_valor, "Nickolas", dia]
+                )
+            elif giovana:
+                linhas_estruturadas.append(
+                    [str(atividade).strip(), horas_valor, "Giovana", dia]
+                )
+            else:
+                responsaveis_nao_identificados += 1
+
+    if not linhas_estruturadas:
+        raise ValueError("A planilha não contém atividades com horas e responsáveis reconhecidos.")
+
+    df = pd.DataFrame(
+        linhas_estruturadas,
+        columns=["Atividade", "Horas", "Responsavel", "Dia_Semana"],
+    )
+    return df, responsaveis_nao_identificados
+
+
+def formatar_reais(valor):
+    formatado = f"{valor:,.2f}"
+    return "R$ " + formatado.replace(",", "X").replace(".", ",").replace("X", ".")
+
+
+def exibir_painel_custos(arquivo):
+    df_custos = construir_dataframe_custos(arquivo)
+    st.subheader("Custos da não Qualidade Cliente")
+    filtro_empresa, filtro_periodo, filtro_custo = st.columns(3)
+
+    with filtro_empresa:
+        empresa = st.selectbox(
+            "Empresa",
+            ["Todos"] + sorted(df_custos["EMPRESA"].replace("", "(Sem empresa)").unique()),
+            key="custos_empresa",
+        )
+    with filtro_periodo:
+        periodo = st.selectbox(
+            "Período Serviço",
+            ["Todos"]
+            + sorted(df_custos["Período Serviço"].replace("", "(Sem período)").unique()),
+            key="custos_periodo",
+        )
+    with filtro_custo:
+        tipo_custo = st.selectbox(
+            "Custo com",
+            ["Todos"] + sorted(df_custos["CUSTO COM"].replace("", "(Sem tipo)").unique()),
+            key="custos_tipo",
+        )
+
+    df_filtrado = df_custos.copy()
+    for coluna, valor in [
+        ("EMPRESA", empresa),
+        ("Período Serviço", periodo),
+        ("CUSTO COM", tipo_custo),
+    ]:
+        if valor != "Todos":
+            valor_real = "" if valor.startswith("(Sem ") else valor
+            df_filtrado = df_filtrado[df_filtrado[coluna] == valor_real]
+
+    maior_custo = df_filtrado["Valor"].max() if not df_filtrado.empty else 0.0
+    metrica_total, metrica_registros, metrica_maior = st.columns(3)
+    metrica_total.metric("Custo total acumulado", formatar_reais(df_filtrado["Valor"].sum()))
+    metrica_registros.metric("Ocorrências / lançamentos", f"{len(df_filtrado)} itens")
+    metrica_maior.metric("Maior despesa registrada", formatar_reais(maior_custo))
+
+    if df_filtrado.empty:
+        st.info("Não há lançamentos para os filtros selecionados.")
+        return
+
+    por_projeto = (
+        df_filtrado.groupby("Projeto", as_index=False)["Valor"]
+        .sum()
+        .sort_values("Valor", ascending=True)
+    )
+    figura = go.Figure(
+        go.Bar(
+            y=por_projeto["Projeto"],
+            x=por_projeto["Valor"],
+            orientation="h",
+            marker_color="#e99a2b",
+            text=[formatar_reais(valor) for valor in por_projeto["Valor"]],
+            textposition="inside",
+            textfont=dict(color="#172b43", size=12),
+        )
+    )
+    figura.update_layout(
+        title="Custos acumulados por projeto",
+        xaxis_title="Custo acumulado",
+        paper_bgcolor="rgba(0,0,0,0)",
+        plot_bgcolor="rgba(0,0,0,0)",
+        font=dict(color="#f7f9fc"),
+        xaxis=dict(gridcolor="rgba(247,249,252,.18)", zerolinecolor="rgba(247,249,252,.18)"),
+        margin=dict(l=100, r=20, t=50, b=20),
+        height=max(300, 80 * len(por_projeto)),
+    )
+    st.plotly_chart(figura, width="stretch")
+
+
+def exibir_painel_organograma(arquivo):
+    df_semana, responsaveis_nao_identificados = construir_dataframe_organograma(arquivo)
+    if responsaveis_nao_identificados:
+        st.warning(
+            f"{responsaveis_nao_identificados} atividade(s) com horas foram ignoradas "
+            "porque o responsável não foi reconhecido como Nickolas, Giovana ou ambos."
+        )
+
+    st.subheader("Planejamento Semanal — Capacidade Industrial")
+    seletor_pessoa, seletor_dia = st.columns([1, 2])
+    with seletor_pessoa:
+        pessoa = st.selectbox(
+            "Recurso",
+            ["Equipe Total", "Giovana", "Nickolas"],
+            key="organograma_pessoa",
+        )
+    with seletor_dia:
+        dia = st.selectbox(
+            "Janela temporal",
+            ["Semana Completa", "Segunda", "Terça", "Quarta", "Quinta", "Sexta"],
+            key="organograma_dia",
+        )
+
+    df_pessoa = df_semana.copy()
+    if pessoa != "Equipe Total":
+        df_pessoa = df_pessoa[df_pessoa["Responsavel"] == pessoa]
+    df_grafico = df_pessoa.copy()
+    capacidade = 80.0 if pessoa == "Equipe Total" else 40.0
+    if dia != "Semana Completa":
+        df_grafico = df_grafico[df_grafico["Dia_Semana"] == dia]
+        capacidade = 16.0 if pessoa == "Equipe Total" else 8.0
+
+    total_horas = df_grafico["Horas"].sum()
+    percentual_ocupacao = total_horas / capacidade * 100 if capacidade else 0.0
+    saldo = capacidade - total_horas
+    total_atividades = df_grafico["Atividade"].nunique()
+    maior_carga = df_grafico["Horas"].max() if not df_grafico.empty else 0.0
+
+    metrica_horas, metrica_ocupacao, metrica_saldo, metrica_atividades, metrica_maior = st.columns(5)
+    metrica_horas.metric("Carga calculada", f"{total_horas:.1f} h")
+    metrica_ocupacao.metric("Taxa de ocupação", f"{percentual_ocupacao:.1f}%")
+    metrica_saldo.metric("Saldo de capacidade", f"{saldo:+.1f} h")
+    metrica_atividades.metric("Volumetria de tarefas", f"{total_atividades} itens")
+    metrica_maior.metric("Maior carga única", f"{maior_carga:.1f} h")
+
+    if pessoa == "Equipe Total":
+        y_labels = ["Nickolas", "Giovana", "Equipe Total"]
+        horas_por_recurso = [
+            df_grafico.loc[df_grafico["Responsavel"] == "Nickolas", "Horas"].sum(),
+            df_grafico.loc[df_grafico["Responsavel"] == "Giovana", "Horas"].sum(),
+            total_horas,
+        ]
+    else:
+        y_labels = [pessoa]
+        horas_por_recurso = [total_horas]
+
+    figura_barras = go.Figure(
+        go.Bar(
+            y=y_labels,
+            x=horas_por_recurso,
+            orientation="h",
+            marker_color="#e99a2b",
+            text=[f"{valor:.1f} h" if valor > 0 else "" for valor in horas_por_recurso],
+            textposition="inside",
+            textfont=dict(color="#172b43", size=12),
+        )
+    )
+    figura_barras.add_shape(
+        type="line",
+        x0=capacidade,
+        y0=-0.5,
+        x1=capacidade,
+        y1=len(y_labels) - 0.5,
+        line=dict(color="#f7f9fc", width=2, dash="dash"),
+    )
+    figura_barras.update_layout(
+        title="Carga de trabalho vs. meta de capacidade",
+        xaxis_title="Horas acumuladas",
+        paper_bgcolor="rgba(0,0,0,0)",
+        plot_bgcolor="rgba(0,0,0,0)",
+        font=dict(color="#f7f9fc"),
+        xaxis=dict(gridcolor="rgba(247,249,252,.18)", zerolinecolor="rgba(247,249,252,.18)"),
+        margin=dict(l=100, r=20, t=50, b=20),
+        height=300,
+        showlegend=False,
+    )
+
+    col_grafico_barras, col_grafico_dias = st.columns([3, 2])
+    with col_grafico_barras:
+        st.plotly_chart(figura_barras, width="stretch")
+    with col_grafico_dias:
+        ordem_dias = ["Segunda", "Terça", "Quarta", "Quinta", "Sexta"]
+        horas_por_dia = (
+            df_pessoa.groupby("Dia_Semana")["Horas"]
+            .sum()
+            .reindex(ordem_dias, fill_value=0)
+        )
+        figura_dias = go.Figure(
+            go.Pie(
+                labels=horas_por_dia.index,
+                values=horas_por_dia.values,
+                hole=0.4,
+                marker=dict(colors=["#e99a2b", "#f2b95f", "#82c7ff", "#4f8fc8", "#203a58"]),
+                textinfo="label+percent",
+                textfont=dict(color="#f7f9fc", size=11),
+            )
+        )
+        figura_dias.update_layout(
+            title="Distribuição da carga por dia",
+            paper_bgcolor="rgba(0,0,0,0)",
+            plot_bgcolor="rgba(0,0,0,0)",
+            font=dict(color="#f7f9fc"),
+            height=300,
+            margin=dict(l=20, r=20, t=50, b=20),
+            showlegend=False,
+        )
+        st.plotly_chart(figura_dias, width="stretch")
+
+
 with st.container(border=True):
     st.markdown(
         """
@@ -369,13 +747,56 @@ with st.container(border=True):
         """,
         unsafe_allow_html=True,
     )
+    tipo_painel = st.selectbox(
+        "Painel",
+        [
+            "Ações da Qualidade",
+            "Custos da não Qualidade",
+            "Organograma Semanal",
+        ],
+        key="tipo_painel",
+    )
+    configuracao_upload = {
+        "Ações da Qualidade": (
+            "Carregue a planilha de dados",
+            ["csv", "txt", "xlsx", "xlsm"],
+            "arquivo_forms",
+        ),
+        "Custos da não Qualidade": (
+            "Carregue a planilha de custos da não qualidade",
+            ["xlsx", "xlsm"],
+            "arquivo_custos",
+        ),
+        "Organograma Semanal": (
+            "Carregue a planilha do organograma semanal",
+            ["xlsx", "xlsm", "xlsb"],
+            "arquivo_organograma",
+        ),
+    }
+    rotulo_upload, extensoes_upload, chave_upload = configuracao_upload[tipo_painel]
     arquivo_usuario = st.file_uploader(
-        "Carregue a planilha de dados",
-        type=["csv", "txt", "xlsx", "xlsm"],
-        key="arquivo_forms",
+        rotulo_upload,
+        type=extensoes_upload,
+        key=chave_upload,
     )
 
-if arquivo_usuario is not None:
+if tipo_painel == "Custos da não Qualidade":
+    if arquivo_usuario is not None:
+        try:
+            exibir_painel_custos(arquivo_usuario)
+        except (ValueError, KeyError, TypeError, OSError, ImportError, zipfile.BadZipFile) as erro:
+            st.error(f"Erro ao processar a planilha de custos: {erro}")
+    else:
+        st.caption("Formatos aceitos: Excel (.xlsx, .xlsm).")
+elif tipo_painel == "Organograma Semanal":
+    if arquivo_usuario is not None:
+        try:
+            exibir_painel_organograma(arquivo_usuario)
+        except (ValueError, KeyError, TypeError, OSError, ImportError, zipfile.BadZipFile) as erro:
+            st.error(f"Erro ao processar a planilha do organograma: {erro}")
+    else:
+        st.caption("Formatos aceitos: Excel (.xlsx, .xlsm, .xlsb).")
+elif arquivo_usuario is not None:
     try:
         df_bruto, linhas_invalidas = tentar_ler_conteudo_do_arquivo(arquivo_usuario)
         df_forms, colunas = construir_dataframe_forms(df_bruto)
