@@ -739,7 +739,7 @@ with st.container(border=True):
     st.markdown(
         """
         <div class="welcome-hero">
-            <div class="welcome-kicker">Gestão da qualidade · Q-MAX</div>
+            <div class="welcome-kicker">Central de indicadores </div>
             <div class="welcome-title">Gestão avançada de indicadores da qualidade</div>
             <div class="welcome-accent"></div>
             <div class="welcome-copy">Acompanhe os indicadores, ações e resultados por mês em um só lugar.</div>
