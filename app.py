@@ -205,6 +205,11 @@ st.markdown(
         color: var(--qmax-white);
         font-weight: 700;
         transition: background 160ms ease, box-shadow 160ms ease;
+        height: auto;
+        min-height: 2.5rem;
+        max-width: 100%;
+        white-space: normal;
+        line-height: 1.25;
     }
     div.stButton > button:hover {
         border-color: var(--qmax-gold);
@@ -2303,16 +2308,13 @@ if tipo_painel == "Home":
                     st.rerun()
     st.stop()
 
-voltar_coluna, titulo_coluna = st.columns([1, 3])
-with voltar_coluna:
-    if st.button("⬅️ Voltar para a Central de Cards", key="voltar_central_cards"):
-        st.session_state.painel_ativo = "Home"
-        st.rerun()
-with titulo_coluna:
-    st.markdown(
-        f"<div class='header-blue'>{tipo_painel}</div>",
-        unsafe_allow_html=True,
-    )
+if st.button("⬅️ Voltar à Central de Cards", key="voltar_central_cards"):
+    st.session_state.painel_ativo = "Home"
+    st.rerun()
+st.markdown(
+    f"<div class='header-blue'>{tipo_painel}</div>",
+    unsafe_allow_html=True,
+)
 
 arquivo_usuario = None
 arquivo_certificado = []
