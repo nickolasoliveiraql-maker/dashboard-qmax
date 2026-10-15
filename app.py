@@ -1,9 +1,11 @@
 import io
+import hashlib
 import math
 import re
 import unicodedata
 import zipfile
 from difflib import get_close_matches
+from pathlib import Path
 
 import openpyxl
 import pandas as pd
@@ -34,6 +36,7 @@ MAX_CERTIFICATE_FILE_MB = 10
 MAX_CERTIFICATE_BATCH_MB = 30
 MAX_CERTIFICATE_PAGES = 50
 MAX_CERTIFICATE_TEXT_CHARS = 1_000_000
+CALIBRATION_CRITERIA_FILE = Path(__file__).with_name("criterios_calibracao.xlsx")
 
 st.markdown(
     """
@@ -340,21 +343,33 @@ def normalizar_mes(valor):
     return texto
 
 
-def parece_criterio_visual(*valores):
-    return any(
-        "VISUAL" in chave_coluna(valor)
-        for valor in valores
-        if valor is not None
+def parece_criterio_nao_numerico(*valores):
+    for valor in valores:
+        if valor is None:
+            continue
+        texto = chave_coluna(valor)
+        if any(tipo in texto for tipo in ("VISUAL", "SONOR", "AUDIT", "ACUST")):
+            return True
+        if re.search(r"\b(?:BIP|SOM)\b", texto):
+            return True
+    return False
+
+
+def limite_ausente(valor):
+    return (
+        valor is None
+        or (isinstance(valor, str) and not valor.strip())
+        or (not isinstance(valor, str) and pd.isna(valor))
     )
 
 
-def ler_criterios_calibracao(arquivo):
-    if arquivo is None:
-        raise ValueError("Carregue a planilha de critérios de calibração.")
-    if not str(arquivo.name or "").lower().endswith((".xlsx", ".xlsm")):
-        raise ValueError("A planilha de critérios deve estar no formato .xlsx ou .xlsm.")
+def ler_criterios_calibracao():
+    if not CALIBRATION_CRITERIA_FILE.is_file():
+        raise FileNotFoundError(
+            f"Arquivo interno de critérios não encontrado: {CALIBRATION_CRITERIA_FILE.name}."
+        )
 
-    conteudo = arquivo.getvalue()
+    conteudo = CALIBRATION_CRITERIA_FILE.read_bytes()
     workbook = openpyxl.load_workbook(
         io.BytesIO(conteudo),
         read_only=True,
@@ -414,6 +429,10 @@ def ler_criterios_calibracao(arquivo):
             limite_maximo = worksheet.cell(numero_linha, 3).value
             limite_minimo = worksheet.cell(numero_linha, 4).value
             observacoes = worksheet.cell(numero_linha, 5).value
+            if limite_ausente(limite_maximo):
+                limite_maximo = None
+            if limite_ausente(limite_minimo):
+                limite_minimo = None
             formulas_sem_cache = [
                 letra
                 for coluna, letra in [(2, "B"), (3, "C"), (4, "D"), (5, "E")]
@@ -421,7 +440,7 @@ def ler_criterios_calibracao(arquivo):
                 and worksheet.cell(numero_linha, coluna).value is None
             ]
 
-            avaliacao_visual = parece_criterio_visual(
+            avaliacao_visual = parece_criterio_nao_numerico(
                 criterio,
                 limite_maximo,
                 limite_minimo,
@@ -434,18 +453,13 @@ def ler_criterios_calibracao(arquivo):
                 )
             elif avaliacao_visual:
                 avisos.append(
-                    f"Linha {numero_linha} — {equipamento}: critério visual; "
+                    f"Linha {numero_linha} — {equipamento}: critério visual/sonoro; "
                     "sugiro avaliação do responsável."
                 )
-            elif limite_maximo is None or limite_minimo is None:
-                ausentes = []
-                if limite_maximo is None:
-                    ausentes.append("máximo (C)")
-                if limite_minimo is None:
-                    ausentes.append("mínimo (D)")
+            elif limite_maximo is None:
                 avisos.append(
-                    f"Linha {numero_linha} — {equipamento}: limite não informado para "
-                    f"{' e '.join(ausentes)}; não será presumido."
+                    f"Linha {numero_linha} — {equipamento}: máximo (C) não informado; "
+                    "não será presumido."
                 )
             else:
                 limites_textuais = [
@@ -454,6 +468,7 @@ def ler_criterios_calibracao(arquivo):
                         ("máximo (C)", limite_maximo),
                         ("mínimo (D)", limite_minimo),
                     ]
+                    if valor is not None
                     if limite_numerico(valor) is None
                     and not limite_comparador_valido(valor)
                 ]
@@ -470,6 +485,11 @@ def ler_criterios_calibracao(arquivo):
                             f"Linha {numero_linha} — {equipamento}: o mínimo excede o "
                             "máximo; confirme os limites antes de avaliar."
                         )
+                    elif maximo is not None and minimo is None:
+                        avisos.append(
+                            f"Linha {numero_linha} — {equipamento}: mínimo (D) não "
+                            "informado; será considerado somente o máximo (C)."
+                        )
 
             criterios.append(
                 {
@@ -480,7 +500,13 @@ def ler_criterios_calibracao(arquivo):
                     "Mínimo (D)": limite_minimo,
                     "Observações": observacoes,
                     "Tipo de avaliação": (
-                        "Visual / revisão humana" if avaliacao_visual else "Limites / confirmar no PDF"
+                        "Visual/sonoro / revisão humana"
+                        if avaliacao_visual
+                        else (
+                            "Revisão necessária / fórmula sem valor calculado"
+                            if formulas_sem_cache
+                            else "Limites / confirmar no PDF"
+                        )
                     ),
                 }
             )
@@ -502,7 +528,7 @@ def converter_numero_certificado(texto):
 
 
 def limite_numerico_criterio(valor):
-    if valor is None or isinstance(valor, bool):
+    if valor is None or isinstance(valor, bool) or pd.isna(valor):
         return None
     if isinstance(valor, (int, float)):
         return float(valor) if math.isfinite(float(valor)) else None
@@ -510,6 +536,29 @@ def limite_numerico_criterio(valor):
         return converter_numero_certificado(valor)
     except ValueError:
         return None
+
+
+def criterios_para_selecao_manual(criterios):
+    opcoes = {}
+    for _, criterio in criterios.iterrows():
+        if criterio["Tipo de avaliação"] != "Limites / confirmar no PDF":
+            continue
+        maximo = limite_numerico_criterio(criterio["Máximo (C)"])
+        minimo = limite_numerico_criterio(criterio["Mínimo (D)"])
+        if maximo is None or (
+            not limite_ausente(criterio["Mínimo (D)"]) and minimo is None
+        ):
+            continue
+        if minimo is not None and minimo > maximo:
+            continue
+        linha = int(criterio["Linha no Excel"])
+        minimo_texto = f"{minimo:g}" if minimo is not None else "não definido"
+        rotulo = (
+            f"{criterio['Equipamento']} — mín. {minimo_texto}, máx. {maximo:g} "
+            f"(linha {linha})"
+        )
+        opcoes[rotulo] = linha
+    return opcoes
 
 
 def parsear_linha_medicao_certificado(linha):
@@ -608,7 +657,7 @@ def localizar_criterio_certificado(equipamento, tipo, criterios):
     return None, "equipamento não encontrado na lista de critérios"
 
 
-def analisar_certificado_pdf(arquivo, criterios):
+def analisar_certificado_pdf(arquivo, criterios, linha_criterio_manual=None):
     nome_arquivo = str(arquivo.name or "PDF sem nome")
     conteudo = arquivo.getvalue()
     if len(conteudo) > MAX_CERTIFICATE_FILE_MB * 1024 * 1024:
@@ -751,15 +800,30 @@ def analisar_certificado_pdf(arquivo, criterios):
             campos["Tipo"],
             criterios,
         )
+        if criterio is None and linha_criterio_manual is not None:
+            selecoes_validas = criterios_para_selecao_manual(criterios)
+            if linha_criterio_manual in selecoes_validas.values():
+                criterio = criterios.loc[
+                    criterios["Linha no Excel"] == linha_criterio_manual
+                ].iloc[0]
+                forma_associacao = (
+                    f"selecionado manualmente pelo avaliador "
+                    f"(associação automática: {forma_associacao})"
+                )
         if criterio is not None:
             criterio_aplicado = str(criterio["Equipamento"])
             detalhe.append(
                 f"critério '{criterio_aplicado}' associado por {forma_associacao}"
             )
-            if criterio["Tipo de avaliação"] == "Visual / revisão humana":
-                resultado = "Revisão humana — critério visual"
+            if criterio["Tipo de avaliação"] == "Visual/sonoro / revisão humana":
+                resultado = "Revisão humana — critério visual/sonoro"
                 detalhe.append(
-                    "Critério visual; sugiro avaliação do responsável."
+                    "Critério visual/sonoro; sugiro avaliação do responsável."
+                )
+            elif criterio["Tipo de avaliação"] != "Limites / confirmar no PDF":
+                detalhe.append(
+                    "o critério contém fórmula sem valor calculado; requer revisão "
+                    "antes da avaliação numérica"
                 )
             elif not linhas_medicao:
                 detalhe.append(
@@ -784,12 +848,16 @@ def analisar_certificado_pdf(arquivo, criterios):
             else:
                 limite_maximo = limite_numerico_criterio(criterio["Máximo (C)"])
                 limite_minimo = limite_numerico_criterio(criterio["Mínimo (D)"])
-                if limite_maximo is None or limite_minimo is None:
+                minimo_nao_definido = limite_ausente(criterio["Mínimo (D)"])
+                if limite_maximo is None or (
+                    not minimo_nao_definido and limite_minimo is None
+                ):
                     detalhe.append(
-                        "um ou mais limites não são numéricos; avaliação automática "
-                        "interrompida para revisão"
+                        "um limite obrigatório não está definido numericamente; "
+                        "avaliação automática interrompida para revisão"
                     )
                 else:
+                    usar_limite_minimo = not minimo_nao_definido
                     fora_dos_limites = []
                     incerteza_indisponivel = []
                     for medicao in linhas_medicao:
@@ -803,12 +871,18 @@ def analisar_certificado_pdf(arquivo, criterios):
                         limite_inferior_com_incerteza = correcao - incerteza
                         limite_superior_com_incerteza = correcao + incerteza
                         aprovada = (
-                            limite_minimo <= limite_inferior_com_incerteza
+                            (
+                                limite_minimo <= limite_inferior_com_incerteza
+                                if usar_limite_minimo
+                                else True
+                            )
                             and limite_superior_com_incerteza <= limite_maximo
                         )
                         medicao["Correção - U"] = limite_inferior_com_incerteza
                         medicao["Correção + U"] = limite_superior_com_incerteza
-                        medicao["Limite mínimo"] = limite_minimo
+                        medicao["Limite mínimo"] = (
+                            limite_minimo if usar_limite_minimo else None
+                        )
                         medicao["Limite máximo"] = limite_maximo
                         medicao["Avaliação"] = (
                             "Aprovada" if aprovada else "Reprovada"
@@ -816,7 +890,10 @@ def analisar_certificado_pdf(arquivo, criterios):
                         if not aprovada:
                             fora_dos_limites.append(
                                 (
-                                    correcao < limite_minimo
+                                    (
+                                        usar_limite_minimo
+                                        and correcao < limite_minimo
+                                    )
                                     or correcao > limite_maximo,
                                     correcao,
                                 )
@@ -826,10 +903,14 @@ def analisar_certificado_pdf(arquivo, criterios):
                             correcao_fora for correcao_fora, _ in fora_dos_limites
                         )
                         resultado = "Reprovado — Correção ± U fora dos limites"
+                        limite_descricao = (
+                            f"[{limite_minimo:g}, {limite_maximo:g}]"
+                            if usar_limite_minimo
+                            else f"até o máximo {limite_maximo:g}"
+                        )
                         detalhe.append(
                             f"{len(fora_dos_limites)} medição(ões) não atendem ao "
-                            f"intervalo [{limite_minimo:g}, {limite_maximo:g}] após "
-                            "considerar U"
+                            f"limite {limite_descricao} após considerar U"
                         )
                         if correcoes_fora:
                             detalhe.append(
@@ -843,14 +924,26 @@ def analisar_certificado_pdf(arquivo, criterios):
                             f"{len(incerteza_indisponivel)} medição(ões)"
                         )
                     else:
-                        resultado = "Aprovado — Correção ± U dentro dos limites"
-                        detalhe.append(
-                            f"todas as faixas Correção ± U estão dentro de "
-                            f"[{limite_minimo:g}, {limite_maximo:g}]"
-                        )
+                        if usar_limite_minimo:
+                            resultado = "Aprovado — Correção ± U dentro dos limites"
+                            detalhe.append(
+                                f"todas as faixas Correção ± U estão dentro de "
+                                f"[{limite_minimo:g}, {limite_maximo:g}]"
+                            )
+                        else:
+                            resultado = "Aprovado — Correção + U abaixo do máximo"
+                            detalhe.append(
+                                f"todas as faixas Correção + U estão até o máximo "
+                                f"{limite_maximo:g}; mínimo não definido"
+                            )
                     detalhe.append(
-                        "decisão exige que Correção ± U permaneça integralmente "
-                        "dentro dos limites C/D"
+                        (
+                            "decisão exige que Correção ± U permaneça integralmente "
+                            "dentro dos limites C/D"
+                            if usar_limite_minimo
+                            else "decisão considera somente Correção + U frente ao "
+                            "máximo C, pois o mínimo D não está definido"
+                        )
                     )
         else:
             detalhe.append(forma_associacao)
@@ -878,7 +971,7 @@ def analisar_certificado_pdf(arquivo, criterios):
     }, pd.DataFrame(linhas_medicao)
 
 
-def analisar_lote_certificados(arquivos, criterios):
+def analisar_lote_certificados(arquivos, criterios, criterios_manuais=None):
     if not arquivos:
         return pd.DataFrame(), {}
 
@@ -936,7 +1029,16 @@ def analisar_lote_certificados(arquivos, criterios):
     resultados = []
     detalhes = {}
     for indice, arquivo in enumerate(arquivos, start=1):
-        resultado, medicoes = analisar_certificado_pdf(arquivo, criterios)
+        linha_criterio_manual = (
+            criterios_manuais.get(indice - 1)
+            if criterios_manuais is not None
+            else None
+        )
+        resultado, medicoes = analisar_certificado_pdf(
+            arquivo,
+            criterios,
+            linha_criterio_manual,
+        )
         resultados.append(resultado)
         detalhes[f"{indice}. {arquivo.name}"] = medicoes
     return pd.DataFrame(resultados), detalhes
@@ -1718,11 +1820,6 @@ with st.container(border=True):
     )
     arquivo_usuario = None
     if tipo_painel == "Certificados de Calibração":
-        arquivo_criterios = st.file_uploader(
-            "Carregue a planilha de critérios de calibração",
-            type=["xlsx", "xlsm"],
-            key="arquivo_criterios_calibracao",
-        )
         arquivo_certificado = st.file_uploader(
             "Carregue até 5 certificados de calibração em PDF",
             type=["pdf"],
@@ -1763,45 +1860,38 @@ with st.container(border=True):
 if tipo_painel == "Certificados de Calibração":
     st.subheader("Analisador de certificados de calibração")
     df_criterios = None
-    if arquivo_criterios is None:
-        st.info(
-            "Carregue o Excel de critérios para validar a estrutura e consultar os "
-            "limites de aceitação."
-        )
-    else:
-        try:
-            df_criterios, avisos_criterios = ler_criterios_calibracao(arquivo_criterios)
-            with st.container(border=True):
-                st.success(
-                    f"✓ Critérios carregados: {len(df_criterios)} equipamento(s)"
+    try:
+        df_criterios, avisos_criterios = ler_criterios_calibracao()
+        with st.container(border=True):
+            st.success(
+                f"✓ Critérios internos disponíveis: {len(df_criterios)} equipamento(s)"
+            )
+            if len(df_criterios) != 69:
+                st.warning(
+                    f"⚠️ A lista contém {len(df_criterios)} equipamentos; "
+                    "o total de referência informado é 69."
                 )
-                if len(df_criterios) != 69:
-                    st.warning(
-                        f"⚠️ A lista contém {len(df_criterios)} equipamentos; "
-                        "o total de referência informado é 69."
-                    )
-                if avisos_criterios:
-                    st.warning(
-                        f"⚠️ {len(avisos_criterios)} critério(s) precisam de atenção."
-                    )
-                    with st.expander("Ver critérios que exigem atenção"):
-                        for aviso in avisos_criterios:
-                            st.write(f"- {aviso}")
-                st.dataframe(
-                    df_criterios,
-                    hide_index=True,
-                    use_container_width=True,
+            if avisos_criterios:
+                st.warning(
+                    f"⚠️ {len(avisos_criterios)} critério(s) precisam de atenção."
                 )
-        except (
-            ValueError,
-            KeyError,
-            TypeError,
-            OSError,
-            InvalidFileException,
-            zipfile.BadZipFile,
-        ) as erro:
-            df_criterios = None
-            st.error(f"Erro ao carregar os critérios de calibração: {erro}")
+                with st.expander("Ver critérios que exigem atenção"):
+                    for aviso in avisos_criterios:
+                        st.write(f"- {aviso}")
+            st.dataframe(
+                df_criterios,
+                hide_index=True,
+                use_container_width=True,
+            )
+    except (
+        ValueError,
+        KeyError,
+        TypeError,
+        OSError,
+        InvalidFileException,
+        zipfile.BadZipFile,
+    ) as erro:
+        st.error(f"Erro ao carregar os critérios internos de calibração: {erro}")
 
     if not arquivo_certificado:
         st.caption("Envie um ou mais PDFs para extrair os dados disponíveis.")
@@ -1817,9 +1907,43 @@ if tipo_painel == "Certificados de Calibração":
             f"{MAX_CERTIFICATE_BATCH_MB} MB no total e "
             f"{MAX_CERTIFICATE_PAGES} páginas por PDF."
         )
+        resultados_iniciais, _ = analisar_lote_certificados(
+            arquivo_certificado,
+            df_criterios,
+        )
+        opcoes_criterios_manuais = criterios_para_selecao_manual(df_criterios)
+        criterios_manuais = {}
+        if opcoes_criterios_manuais:
+            for indice, arquivo in enumerate(arquivo_certificado):
+                resultado_inicial = resultados_iniciais.iloc[indice]
+                if (
+                    not resultado_inicial["Equipamento"]
+                    or resultado_inicial["Critério aplicado"]
+                    or not resultado_inicial["Medições extraídas"]
+                    or not str(resultado_inicial["Resultado"]).startswith(
+                        "Revisão necessária"
+                    )
+                ):
+                    continue
+                st.warning(
+                    f"{arquivo.name}: não foi possível associar automaticamente "
+                    f"“{resultado_inicial['Equipamento']}”. Selecione o critério "
+                    "numérico correto após conferir o certificado."
+                )
+                assinatura = hashlib.sha256(arquivo.getvalue()).hexdigest()[:12]
+                rotulos = ["— Selecione um critério —", *opcoes_criterios_manuais]
+                escolha = st.selectbox(
+                    f"Critério para {arquivo.name}",
+                    rotulos,
+                    key=f"criterio_manual_{indice}_{assinatura}",
+                )
+                if escolha != rotulos[0]:
+                    criterios_manuais[indice] = opcoes_criterios_manuais[escolha]
+
         df_resultados_pdf, detalhes_pdf = analisar_lote_certificados(
             arquivo_certificado,
             df_criterios,
+            criterios_manuais,
         )
         st.dataframe(
             df_resultados_pdf,
@@ -1840,8 +1964,10 @@ if tipo_painel == "Certificados de Calibração":
                     )
         st.warning(
             "A decisão considera Correção ± U frente aos limites C/D. "
-            "Equipamento sem associação inequívoca, critério visual, dado ilegível "
-            "ou limite não interpretável permanece em revisão."
+            "Quando o mínimo D não estiver definido, considera-se somente Correção + U "
+            "frente ao máximo C. Critérios visuais/sonoros não recebem avaliação numérica; "
+            "associação ambígua sem escolha do avaliador, dado ilegível ou limite "
+            "não interpretável permanece em revisão."
         )
 elif tipo_painel == "Custos da não Qualidade":
     if arquivo_usuario is not None:
