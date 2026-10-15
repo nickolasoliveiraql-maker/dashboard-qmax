@@ -1,7 +1,9 @@
 import io
+import math
 import re
 import unicodedata
 import zipfile
+from difflib import get_close_matches
 
 import openpyxl
 import pandas as pd
@@ -228,14 +230,16 @@ def tentar_ler_conteudo_do_arquivo(file_uploader):
             raise ValueError("O arquivo carregado está vazio.")
 
         linhas_validas = []
+        numeros_linha_origem = []
         linhas_invalidas = 0
         header = None
-        for linha in linhas:
+        for numero_linha, linha in enumerate(linhas, start=1):
             if not linha.strip():
                 continue
             if header is None:
                 header = linha
                 linhas_validas.append(linha)
+                numeros_linha_origem.append(numero_linha)
                 continue
             if linha.startswith(",,,,"):
                 continue
@@ -244,12 +248,19 @@ def tentar_ler_conteudo_do_arquivo(file_uploader):
                 linhas_invalidas += 1
                 continue
             linhas_validas.append(linha)
+            numeros_linha_origem.append(numero_linha)
 
         if len(linhas_validas) < 2:
             raise ValueError("Não foi possível localizar a tabela FORMS no arquivo CSV/TXT.")
 
         df = pd.read_csv(io.StringIO("\n".join(linhas_validas)))
         df.columns = [str(c).strip() for c in df.columns]
+        numeros_linhas_dados = numeros_linha_origem[1:]
+        if len(numeros_linhas_dados) != len(df):
+            raise ValueError(
+                "Não foi possível mapear com segurança as linhas de origem do arquivo CSV/TXT."
+            )
+        df.index = numeros_linhas_dados
         return df, linhas_invalidas
 
     if nome.endswith(".xls") and not nome.endswith((".xlsx", ".xlsm")):
@@ -299,6 +310,7 @@ def tentar_ler_conteudo_do_arquivo(file_uploader):
             for idx, valor in enumerate(linhas[header_row])
         ]
         df = pd.DataFrame(linhas[header_row + 1 :], columns=cabecalhos)
+        df.index = range(header_row + 2, header_row + 2 + len(df))
 
         if df.empty:
             raise ValueError("A planilha FORMS está vazia.")
@@ -318,6 +330,209 @@ def normalizar_mes(valor):
         if base == mes.replace(" ", "") or texto.startswith(mes[:3]):
             return mes
     return texto
+
+
+def validar_colunas_forms(df):
+    regras = {
+        "A": "texto",
+        "B": "registro",
+        "G": "mes",
+        "H": "numero",
+        "L": "texto",
+        "O": "texto",
+        "P": "texto",
+        "R": "texto",
+    }
+    meses_validos = set(MONTH_ORDER)
+    suspeitas = []
+    colunas_ausentes = []
+
+    def valor_presente(valor):
+        return not pd.isna(valor) and str(valor).strip() != ""
+
+    def parece_numero(valor):
+        if isinstance(valor, bool):
+            return False
+        if isinstance(valor, (int, float)):
+            return pd.notna(valor)
+
+        texto = str(valor).strip().replace("\u00a0", "").replace(" ", "")
+        if not texto:
+            return False
+        if "," in texto and "." in texto:
+            texto = texto.replace(".", "").replace(",", ".")
+        elif "," in texto:
+            texto = texto.replace(",", ".")
+        try:
+            return math.isfinite(float(texto))
+        except ValueError:
+            return False
+
+    def problema_para_valor(tipo, valor):
+        texto = str(valor).strip()
+        if tipo == "mes":
+            mes_informado = limpar_texto(valor).rstrip(".")
+            meses_aceitos = meses_validos | {mes[:3] for mes in meses_validos}
+            if mes_informado in meses_aceitos:
+                return None
+            sugestao = get_close_matches(
+                mes_informado,
+                sorted(meses_validos),
+                n=1,
+                cutoff=0.75,
+            )
+            if sugestao:
+                return f"valor não corresponde a um mês válido; sugestão: {sugestao[0]}"
+            return "valor não corresponde a um mês válido"
+        if tipo == "numero":
+            return None if parece_numero(valor) else "esperado um valor numérico"
+        if tipo == "registro":
+            if isinstance(valor, bool):
+                return "registro deve conter somente números"
+            if isinstance(valor, int):
+                return None if valor >= 0 else "registro deve conter somente números"
+            if isinstance(valor, float) and valor >= 0 and valor.is_integer():
+                return None
+            return None if texto.isdigit() else "registro deve conter somente números"
+        if tipo == "texto" and re.search(r"\d", texto):
+            return "contém números em uma coluna destinada a texto"
+        return None
+
+    for letra, tipo in regras.items():
+        posicao = ord(letra) - ord("A")
+        if posicao >= len(df.columns):
+            colunas_ausentes.append(letra)
+            continue
+
+        nome_coluna = str(df.columns[posicao]).strip()
+        for linha_origem, valor in df.iloc[:, posicao].items():
+            if not valor_presente(valor):
+                continue
+            motivo = problema_para_valor(tipo, valor)
+            if motivo:
+                suspeitas.append(
+                    {
+                        "Linha": linha_origem,
+                        "Coluna": f"{letra} — {nome_coluna}",
+                        "Valor encontrado": str(valor),
+                        "Verificação": motivo,
+                    }
+                )
+
+    return pd.DataFrame(suspeitas), colunas_ausentes
+
+
+def letra_coluna_excel(indice):
+    letra = ""
+    while indice >= 0:
+        indice, resto = divmod(indice, 26)
+        letra = chr(ord("A") + resto) + letra
+        indice -= 1
+    return letra
+
+
+def diagnosticar_estrutura_forms(df):
+    ancoras = [
+        ("A", lambda nome: "NOME" in nome, "Nome"),
+        ("B", lambda nome: "REGISTRO" in nome, "Registro"),
+        ("G", lambda nome: "MES" in nome, "Mês"),
+        (
+            "L",
+            lambda nome: "SETOR" in nome and "RESPONSAVEL" in nome,
+            "Setor responsável",
+        ),
+        ("O", lambda nome: "STATUS" in nome, "Status"),
+        (
+            "P",
+            lambda nome: "SITUACAO" in nome and ("PRAZO" in nome or nome == "SITUACAO"),
+            "Situação do prazo",
+        ),
+        ("R", lambda nome: "EMAIL" in nome or "E MAIL" in nome, "E-mail"),
+    ]
+    cabecalhos = [chave_coluna(coluna) for coluna in df.columns]
+    achados = []
+    diagnosticos = []
+    for coluna_esperada, reconhece, nome_campo in ancoras:
+        indice_esperado = ord(coluna_esperada) - ord("A")
+        correspondencias = [
+            indice for indice, cabecalho in enumerate(cabecalhos) if reconhece(cabecalho)
+        ]
+        indice_encontrado = correspondencias[0] if len(correspondencias) == 1 else None
+        achados.append(
+            (indice_esperado, indice_encontrado, coluna_esperada, nome_campo)
+        )
+        if indice_encontrado is None:
+            motivo = (
+                "cabeçalho duplicado ou ambíguo"
+                if len(correspondencias) > 1
+                else "cabeçalho esperado não encontrado"
+            )
+            diagnosticos.append(
+                {
+                    "Localização": coluna_esperada,
+                    "Esperado": nome_campo,
+                    "Encontrado": (
+                        ", ".join(
+                            f"{letra_coluna_excel(indice)} ({df.columns[indice]})"
+                            for indice in correspondencias
+                        )
+                        if correspondencias
+                        else str(df.columns[indice_esperado])
+                        if indice_esperado < len(df.columns)
+                        else "(coluna ausente)"
+                    ),
+                    "Diagnóstico": motivo,
+                }
+            )
+        elif indice_encontrado != indice_esperado:
+            diagnosticos.append(
+                {
+                    "Localização": (
+                        f"{coluna_esperada} → "
+                        f"{letra_coluna_excel(indice_encontrado)}"
+                    ),
+                    "Esperado": nome_campo,
+                    "Encontrado": str(df.columns[indice_encontrado]),
+                    "Diagnóstico": "coluna deslocada em relação ao modelo",
+                }
+            )
+
+    deslocadas = [item for item in achados if item[1] is not None and item[1] != item[0]]
+    if deslocadas:
+        primeira_deslocada = min(deslocadas, key=lambda item: item[0])
+        anteriores_alinhadas = [
+            item
+            for item in achados
+            if item[1] == item[0] and item[0] < primeira_deslocada[0]
+        ]
+        if anteriores_alinhadas:
+            anterior = max(anteriores_alinhadas, key=lambda item: item[0])
+            inicio_inspecao = anterior[0] + 1
+        else:
+            inicio_inspecao = 0
+        diagnostico = (
+            "possível coluna adicionada"
+            if primeira_deslocada[1] > primeira_deslocada[0]
+            else "possível coluna removida ou deslocada"
+        )
+        inicio_letra = letra_coluna_excel(inicio_inspecao)
+        fim_letra = letra_coluna_excel(primeira_deslocada[0])
+        encontrado = (
+            f"{primeira_deslocada[3]} deslocada para "
+            f"{letra_coluna_excel(primeira_deslocada[1])}"
+        )
+        diagnosticos.append(
+            {
+                "Localização": (
+                    f"entre {inicio_letra} e {fim_letra} (revisar)"
+                ),
+                "Esperado": "continuidade do modelo",
+                "Encontrado": encontrado,
+                "Diagnóstico": diagnostico,
+            }
+        )
+
+    return pd.DataFrame(diagnosticos)
 
 
 def construir_dataframe_forms(df_bruto):
@@ -410,6 +625,16 @@ def construir_dataframe_custos(arquivo):
             )
         colunas_encontradas[original] = coluna_canonica
 
+    colunas_reconhecidas = set(colunas_encontradas)
+    colunas_adicionais = [
+        {
+            "Localização": letra_coluna_excel(indice),
+            "Cabeçalho encontrado": str(coluna),
+            "Diagnóstico": "coluna não utilizada pelo painel",
+        }
+        for indice, coluna in enumerate(df.columns)
+        if coluna not in colunas_reconhecidas
+    ]
     df = df.rename(columns=colunas_encontradas)
     df = df[list(aliases)].copy()
     df = df.dropna(how="all")
@@ -440,7 +665,7 @@ def construir_dataframe_custos(arquivo):
     for coluna in ["Projeto", "Período Serviço", "EMPRESA", "CUSTO COM"]:
         df[coluna] = df[coluna].fillna("").astype(str).str.strip()
 
-    return df
+    return df, pd.DataFrame(colunas_adicionais)
 
 
 def construir_dataframe_organograma(arquivo):
@@ -457,12 +682,16 @@ def construir_dataframe_organograma(arquivo):
 
     workbook = ler_excel_bruto(arquivo, engine)
     linhas_brutas = None
+    linha_cabecalho = None
+    valores_cabecalho = None
     for nome_aba in workbook.sheet_names:
         candidato = workbook.parse(nome_aba, header=None)
         for idx, linha in candidato.iterrows():
             cabecalhos = [chave_coluna(valor) for valor in linha if pd.notna(valor)]
             if "ATIVIDADE" in cabecalhos and "HORAS" in cabecalhos:
                 linhas_brutas = candidato.iloc[idx + 1 :]
+                linha_cabecalho = int(idx) + 1
+                valores_cabecalho = linha.tolist()
                 break
         if linhas_brutas is not None:
             break
@@ -470,6 +699,61 @@ def construir_dataframe_organograma(arquivo):
 
     if linhas_brutas is None:
         raise ValueError("Não foi encontrado cabeçalho com as colunas ATIVIDADE e HORAS.")
+
+    diagnosticos_estrutura = []
+    colunas_atividade = {1, 4, 7, 10, 13}
+    colunas_horas = {2, 5, 8, 11, 14}
+    atividade_encontrada = []
+    horas_encontradas = []
+    for indice, valor in enumerate(valores_cabecalho):
+        cabecalho = chave_coluna(valor)
+        if cabecalho == "ATIVIDADE":
+            atividade_encontrada.append(indice)
+            if indice not in colunas_atividade:
+                diagnosticos_estrutura.append(
+                    {
+                        "Localização": f"{letra_coluna_excel(indice)}{linha_cabecalho}",
+                        "Esperado": "Atividade nos blocos semanais",
+                        "Encontrado": str(valor),
+                        "Diagnóstico": "cabeçalho deslocado; conferir coluna inserida ou movida",
+                    }
+                )
+        elif cabecalho == "HORAS":
+            horas_encontradas.append(indice)
+            if indice not in colunas_horas:
+                diagnosticos_estrutura.append(
+                    {
+                        "Localização": f"{letra_coluna_excel(indice)}{linha_cabecalho}",
+                        "Esperado": "Horas nos blocos semanais",
+                        "Encontrado": str(valor),
+                        "Diagnóstico": "cabeçalho deslocado; conferir coluna inserida ou movida",
+                    }
+                )
+
+    if not any(indice in colunas_atividade for indice in atividade_encontrada):
+        diagnosticos_estrutura.append(
+            {
+                "Localização": "B",
+                "Esperado": "Atividade",
+                "Encontrado": ", ".join(
+                    letra_coluna_excel(indice) for indice in atividade_encontrada
+                ),
+                "Diagnóstico": "nenhum cabeçalho de atividade está na posição esperada",
+            }
+        )
+    if not any(indice in colunas_horas for indice in horas_encontradas):
+        diagnosticos_estrutura.append(
+            {
+                "Localização": "C",
+                "Esperado": "Horas",
+                "Encontrado": ", ".join(
+                    letra_coluna_excel(indice) for indice in horas_encontradas
+                ),
+                "Diagnóstico": "nenhum cabeçalho de horas está na posição esperada",
+            }
+        )
+    if diagnosticos_estrutura:
+        return None, 0, pd.DataFrame(diagnosticos_estrutura)
 
     dias_mapeamento = [
         ("Segunda", 1, 2, 3),
@@ -480,11 +764,35 @@ def construir_dataframe_organograma(arquivo):
     ]
     linhas_estruturadas = []
     responsaveis_nao_identificados = 0
+    colunas_adicionais = {}
+    for indice_coluna in range(16, len(valores_cabecalho)):
+        valor_cabecalho = valores_cabecalho[indice_coluna]
+        if pd.notna(valor_cabecalho) and str(valor_cabecalho).strip():
+            localizacao = letra_coluna_excel(indice_coluna)
+            colunas_adicionais[localizacao] = {
+                "Localização": f"{localizacao}{linha_cabecalho}",
+                "Esperado": "colunas utilizadas pelo modelo semanal",
+                "Encontrado": str(valor_cabecalho),
+                "Diagnóstico": "cabeçalho em coluna não utilizada pelo painel",
+            }
 
-    for _, linha in linhas_brutas.iterrows():
+    for indice_linha, linha in linhas_brutas.iterrows():
         primeira_coluna = str(linha.iloc[0]).strip().upper() if len(linha) else ""
         if "TOTAL" in primeira_coluna or "HORAS PREVISTAS" in primeira_coluna:
             break
+
+        for indice_coluna in range(16, len(linha)):
+            if pd.notna(linha.iloc[indice_coluna]) and str(linha.iloc[indice_coluna]).strip():
+                localizacao = letra_coluna_excel(indice_coluna)
+                colunas_adicionais.setdefault(
+                    localizacao,
+                    {
+                        "Localização": f"{localizacao}{int(indice_linha) + 1}",
+                        "Esperado": "colunas utilizadas pelo modelo semanal",
+                        "Encontrado": str(linha.iloc[indice_coluna]),
+                        "Diagnóstico": "conteúdo em coluna não utilizada pelo painel",
+                    },
+                )
 
         for dia, col_atividade, col_horas, col_responsavel in dias_mapeamento:
             if max(col_atividade, col_horas, col_responsavel) >= len(linha):
@@ -534,7 +842,7 @@ def construir_dataframe_organograma(arquivo):
         linhas_estruturadas,
         columns=["Atividade", "Horas", "Responsavel", "Dia_Semana"],
     )
-    return df, responsaveis_nao_identificados
+    return df, responsaveis_nao_identificados, pd.DataFrame(colunas_adicionais.values())
 
 
 def formatar_reais(valor):
@@ -543,7 +851,23 @@ def formatar_reais(valor):
 
 
 def exibir_painel_custos(arquivo):
-    df_custos = construir_dataframe_custos(arquivo)
+    df_custos, colunas_adicionais = construir_dataframe_custos(arquivo)
+    with st.container(border=True):
+        st.subheader("Validação da planilha de custos")
+        st.success("✓ Colunas obrigatórias encontradas")
+        if colunas_adicionais.empty:
+            st.success("✓ Nenhuma coluna adicional detectada")
+        else:
+            st.warning(
+                f"⚠️ {len(colunas_adicionais)} coluna(s) fora do modelo; "
+                "não são utilizadas pelo painel."
+            )
+            with st.expander("Ver localização das colunas adicionais"):
+                st.dataframe(
+                    colunas_adicionais,
+                    hide_index=True,
+                    use_container_width=True,
+                )
     st.subheader("Custos da não Qualidade Cliente")
     filtro_empresa, filtro_periodo, filtro_custo = st.columns(3)
 
@@ -617,7 +941,32 @@ def exibir_painel_custos(arquivo):
 
 
 def exibir_painel_organograma(arquivo):
-    df_semana, responsaveis_nao_identificados = construir_dataframe_organograma(arquivo)
+    df_semana, responsaveis_nao_identificados, diagnosticos_estrutura = (
+        construir_dataframe_organograma(arquivo)
+    )
+    with st.container(border=True):
+        st.subheader("Validação do organograma semanal")
+        if df_semana is None:
+            st.error("✗ Estrutura semanal incompatível; o painel não foi calculado.")
+            st.dataframe(
+                diagnosticos_estrutura,
+                hide_index=True,
+                use_container_width=True,
+            )
+            return
+        st.success("✓ Cabeçalhos dos blocos semanais encontrados")
+        if diagnosticos_estrutura.empty:
+            st.success("✓ Nenhuma coluna adicional detectada")
+        else:
+            st.warning(
+                f"⚠️ {len(diagnosticos_estrutura)} conteúdo(s) em colunas não utilizadas"
+            )
+            with st.expander("Ver localização dos conteúdos adicionais"):
+                st.dataframe(
+                    diagnosticos_estrutura,
+                    hide_index=True,
+                    use_container_width=True,
+                )
     if responsaveis_nao_identificados:
         st.warning(
             f"{responsaveis_nao_identificados} atividade(s) com horas foram ignoradas "
@@ -799,7 +1148,44 @@ elif tipo_painel == "Organograma Semanal":
 elif arquivo_usuario is not None:
     try:
         df_bruto, linhas_invalidas = tentar_ler_conteudo_do_arquivo(arquivo_usuario)
+        df_estrutura = diagnosticar_estrutura_forms(df_bruto)
         df_forms, colunas = construir_dataframe_forms(df_bruto)
+        if df_estrutura.empty:
+            df_suspeitas, colunas_sem_validacao = validar_colunas_forms(df_bruto)
+        else:
+            df_suspeitas = pd.DataFrame()
+            colunas_sem_validacao = []
+
+        with st.container(border=True):
+            st.subheader("Validação do arquivo de ações")
+            if df_estrutura.empty:
+                st.success("✓ Estrutura de colunas correta")
+            else:
+                st.warning("⚠️ Possível alteração na estrutura das colunas")
+                with st.expander("Ver colunas deslocadas ou cabeçalhos suspeitos", expanded=True):
+                    st.dataframe(
+                        df_estrutura,
+                        hide_index=True,
+                        use_container_width=True,
+                    )
+            st.success("✓ Colunas obrigatórias do painel encontradas")
+            if not df_estrutura.empty:
+                st.info(
+                    "A validação dos tipos foi pausada para evitar alertas incorretos "
+                    "enquanto a estrutura das colunas é revisada."
+                )
+            if colunas_sem_validacao:
+                st.warning(
+                    "⚠️ Não foi possível validar as colunas "
+                    f"{', '.join(colunas_sem_validacao)}: elas não existem na planilha."
+                )
+            if df_suspeitas.empty:
+                st.success("✓ Tipos válidos nas colunas verificadas")
+            else:
+                registros_suspeitos = int(df_suspeitas["Linha"].nunique())
+                st.warning(f"⚠️ {registros_suspeitos} registro(s) suspeito(s)")
+                with st.expander("Ver registros para revisar"):
+                    st.dataframe(df_suspeitas, hide_index=True, use_container_width=True)
 
         if linhas_invalidas > 0:
             st.warning(f"⚠️ {linhas_invalidas} linha(s) foram ignoradas por inconsistência de estrutura para garantir a apuração correta dos indicadores.")
