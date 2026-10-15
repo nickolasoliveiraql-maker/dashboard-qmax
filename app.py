@@ -2,6 +2,7 @@ import io
 import hashlib
 import math
 import re
+import sqlite3
 import unicodedata
 import zipfile
 from difflib import get_close_matches
@@ -23,6 +24,7 @@ from config.settings import (
     MONTH_ORDER,
 )
 from core.pdf_batch import analisar_lote_certificados
+from database.connection import carregar_dataframe, salvar_dataframe
 
 st.set_page_config(page_title="Gestão avançada de indicadores da qualidade", layout="wide", page_icon="🎯")
 
@@ -179,6 +181,36 @@ st.markdown(
         background: var(--qmax-gold);
         border-radius: 999px;
         margin: 1.1rem 0;
+    }
+    .hub-card {
+        min-height: 12rem;
+        padding: 1.5rem;
+        border: 1px solid rgba(233, 154, 43, .42);
+        border-radius: 1rem;
+        background: linear-gradient(145deg, rgba(12, 28, 47, .92), rgba(32, 58, 88, .84));
+        box-shadow: 0 8px 24px rgba(0, 0, 0, .18);
+        transition: transform 160ms ease, border-color 160ms ease, box-shadow 160ms ease;
+    }
+    .hub-card:hover {
+        transform: translateY(-3px);
+        border-color: var(--qmax-gold);
+        box-shadow: 0 0 22px rgba(233, 154, 43, .24);
+    }
+    .hub-icon { font-size: 2rem; }
+    .hub-title { color: var(--qmax-gold); font-size: 1.2rem; font-weight: 800; margin: .6rem 0; }
+    .hub-copy { color: rgba(247, 249, 252, .82); line-height: 1.5; }
+    div.stButton > button {
+        border: 1px solid rgba(233, 154, 43, .65);
+        background: rgba(233, 154, 43, .12);
+        color: var(--qmax-white);
+        font-weight: 700;
+        transition: background 160ms ease, box-shadow 160ms ease;
+    }
+    div.stButton > button:hover {
+        border-color: var(--qmax-gold);
+        background: rgba(233, 154, 43, .24);
+        box-shadow: 0 0 14px rgba(233, 154, 43, .22);
+        color: var(--qmax-white);
     }
     .header-blue {
         background-color: rgba(12, 28, 47, .88); color: white; padding: 15px; text-align: center;
@@ -1950,11 +1982,26 @@ def formatar_reais(valor):
     return "R$ " + formatado.replace(",", "X").replace(".", ",").replace("X", ".")
 
 
-def exibir_painel_custos(arquivo):
-    df_custos, colunas_adicionais = construir_dataframe_custos(arquivo)
+def salvar_upload_se_necessario(arquivo, tabela, dataframe):
+    assinatura = hashlib.sha256(arquivo.getvalue()).hexdigest()
+    uploads_salvos = st.session_state.setdefault("_uploads_historicos_salvos", set())
+    chave_upload = (tabela, assinatura)
+    if chave_upload in uploads_salvos:
+        return False
+    salvar_dataframe(tabela, dataframe, arquivo.name)
+    uploads_salvos.add(chave_upload)
+    return True
+
+
+def exibir_painel_custos(df_custos, colunas_adicionais=None):
+    colunas_adicionais = (
+        colunas_adicionais
+        if colunas_adicionais is not None
+        else pd.DataFrame()
+    )
     with st.container(border=True):
-        st.subheader("Validação da planilha de custos")
-        st.success("✓ Colunas obrigatórias encontradas")
+        st.subheader("Histórico de custos da qualidade")
+        st.success(f"✓ {len(df_custos)} lançamento(s) carregado(s) do banco de dados")
         if colunas_adicionais.empty:
             st.success("✓ Nenhuma coluna adicional detectada")
         else:
@@ -2184,66 +2231,132 @@ def exibir_painel_organograma(arquivo):
         st.plotly_chart(figura_dias, width="stretch")
 
 
-with st.container(border=True):
+PAINEIS = [
+    (
+        "Ações da Qualidade",
+        "📋",
+        "Ações da Qualidade",
+        "Acompanhe metas, andamento mensal e ações em aberto ou vencidas.",
+    ),
+    (
+        "Custos da não Qualidade",
+        "💰",
+        "Custos da não Qualidade",
+        "Explore lançamentos históricos, despesas por projeto e indicadores de custo.",
+    ),
+    (
+        "Organograma Semanal",
+        "🗓️",
+        "Organograma Semanal",
+        "Visualize a capacidade semanal, atividades e distribuição das horas.",
+    ),
+    (
+        "Certificados de Calibração",
+        "🔬",
+        "Certificados de Calibração",
+        "Analise certificados PDF com os critérios internos de calibração.",
+    ),
+]
+
+if st.session_state.get("painel_ativo") not in {
+    painel[0] for painel in PAINEIS
+}:
+    st.session_state.painel_ativo = "Home"
+
+tipo_painel = st.session_state.painel_ativo
+if tipo_painel == "Home":
+    with st.container(border=True):
+        st.markdown(
+            """
+            <div class="welcome-hero">
+                <div class="welcome-kicker">Central de indicadores</div>
+                <div class="welcome-title">Gestão avançada de indicadores da qualidade</div>
+                <div class="welcome-accent"></div>
+                <div class="welcome-copy">Acompanhe indicadores, ações e resultados em um só lugar.</div>
+            </div>
+            """,
+            unsafe_allow_html=True,
+        )
+    st.subheader("Central de ferramentas")
+    for inicio in range(0, len(PAINEIS), 2):
+        colunas_cards = st.columns(2)
+        for coluna, (painel, icone, titulo, descricao) in zip(
+            colunas_cards, PAINEIS[inicio : inicio + 2]
+        ):
+            with coluna:
+                st.markdown(
+                    f"""
+                    <div class="hub-card">
+                        <div class="hub-icon">{icone}</div>
+                        <div class="hub-title">{titulo}</div>
+                        <div class="hub-copy">{descricao}</div>
+                    </div>
+                    """,
+                    unsafe_allow_html=True,
+                )
+                if st.button(
+                    "Acessar ferramenta →",
+                    key=f"acessar_{inicio}_{painel}",
+                    use_container_width=True,
+                ):
+                    st.session_state.painel_ativo = painel
+                    st.rerun()
+    st.stop()
+
+voltar_coluna, titulo_coluna = st.columns([1, 3])
+with voltar_coluna:
+    if st.button("⬅️ Voltar para a Central de Cards", key="voltar_central_cards"):
+        st.session_state.painel_ativo = "Home"
+        st.rerun()
+with titulo_coluna:
     st.markdown(
-        """
-        <div class="welcome-hero">
-            <div class="welcome-kicker">Central de indicadores </div>
-            <div class="welcome-title">Gestão avançada de indicadores da qualidade</div>
-            <div class="welcome-accent"></div>
-            <div class="welcome-copy">Acompanhe os indicadores, ações e resultados por mês em um só lugar.</div>
-        </div>
-        """,
+        f"<div class='header-blue'>{tipo_painel}</div>",
         unsafe_allow_html=True,
     )
-    tipo_painel = st.selectbox(
-        "Painel",
-        [
-            "Ações da Qualidade",
-            "Custos da não Qualidade",
-            "Organograma Semanal",
-            "Certificados de Calibração",
-        ],
-        key="tipo_painel",
+
+arquivo_usuario = None
+arquivo_certificado = []
+if tipo_painel == "Certificados de Calibração":
+    arquivo_certificado = st.file_uploader(
+        "Carregue até 5 certificados de calibração em PDF",
+        type=["pdf"],
+        accept_multiple_files=True,
+        max_upload_size=MAX_CERTIFICATE_FILE_MB,
+        help=(
+            f"Processamento sequencial; até {MAX_CERTIFICATE_FILES} arquivos, "
+            f"{MAX_CERTIFICATE_FILE_MB} MB por PDF e "
+            f"{MAX_CERTIFICATE_BATCH_MB} MB por lote."
+        ),
+        key="arquivo_certificado_calibracao",
     )
-    arquivo_usuario = None
-    if tipo_painel == "Certificados de Calibração":
-        arquivo_certificado = st.file_uploader(
-            "Carregue até 5 certificados de calibração em PDF",
-            type=["pdf"],
-            accept_multiple_files=True,
-            max_upload_size=MAX_CERTIFICATE_FILE_MB,
-            help=(
-                f"Processamento sequencial; até {MAX_CERTIFICATE_FILES} arquivos, "
-                f"{MAX_CERTIFICATE_FILE_MB} MB por PDF e "
-                f"{MAX_CERTIFICATE_BATCH_MB} MB por lote."
-            ),
-            key="arquivo_certificado_calibracao",
-        )
-    else:
-        configuracao_upload = {
-            "Ações da Qualidade": (
-                "Carregue a planilha de dados",
-                ["csv", "txt", "xlsx", "xlsm"],
-                "arquivo_forms",
-            ),
-            "Custos da não Qualidade": (
-                "Carregue a planilha de custos da não qualidade",
-                ["xlsx", "xlsm"],
-                "arquivo_custos",
-            ),
-            "Organograma Semanal": (
-                "Carregue a planilha do organograma semanal",
-                ["xlsx", "xlsm", "xlsb"],
-                "arquivo_organograma",
-            ),
-        }
-        rotulo_upload, extensoes_upload, chave_upload = configuracao_upload[tipo_painel]
-        arquivo_usuario = st.file_uploader(
-            rotulo_upload,
-            type=extensoes_upload,
-            key=chave_upload,
-        )
+elif tipo_painel in {
+    "Ações da Qualidade",
+    "Custos da não Qualidade",
+    "Organograma Semanal",
+}:
+    configuracao_upload = {
+        "Ações da Qualidade": (
+            "Carregue a planilha de dados",
+            ["csv", "txt", "xlsx", "xlsm"],
+            "arquivo_forms",
+        ),
+        "Custos da não Qualidade": (
+            "Carregue a planilha de custos da não qualidade",
+            ["xlsx", "xlsm"],
+            "arquivo_custos",
+        ),
+        "Organograma Semanal": (
+            "Carregue a planilha do organograma semanal",
+            ["xlsx", "xlsm", "xlsb"],
+            "arquivo_organograma",
+        ),
+    }
+    rotulo_upload, extensoes_upload, chave_upload = configuracao_upload[tipo_painel]
+    arquivo_usuario = st.file_uploader(
+        rotulo_upload,
+        type=extensoes_upload,
+        key=chave_upload,
+    )
 
 if tipo_painel == "Certificados de Calibração":
     st.subheader("Analisador de certificados de calibração")
@@ -2444,13 +2557,38 @@ if tipo_painel == "Certificados de Calibração":
             "não interpretável permanece em revisão."
         )
 elif tipo_painel == "Custos da não Qualidade":
-    if arquivo_usuario is not None:
-        try:
-            exibir_painel_custos(arquivo_usuario)
-        except (ValueError, KeyError, TypeError, OSError, ImportError, zipfile.BadZipFile) as erro:
-            st.error(f"Erro ao processar a planilha de custos: {erro}")
-    else:
-        st.caption("Formatos aceitos: Excel (.xlsx, .xlsm).")
+    try:
+        colunas_adicionais = None
+        if arquivo_usuario is not None:
+            df_custos_upload, colunas_adicionais = construir_dataframe_custos(
+                arquivo_usuario
+            )
+            if salvar_upload_se_necessario(
+                arquivo_usuario,
+                "custos_qualidade",
+                df_custos_upload,
+            ):
+                st.success(
+                    f"✓ {len(df_custos_upload)} lançamento(s) adicionados ao histórico."
+                )
+            else:
+                st.info("Este arquivo já foi registrado durante esta sessão.")
+
+        df_custos_historico = carregar_dataframe("custos_qualidade")
+        if df_custos_historico.empty:
+            st.info("Ainda não há custos salvos. Carregue uma planilha para iniciar o histórico.")
+        else:
+            exibir_painel_custos(df_custos_historico, colunas_adicionais)
+    except (
+        ValueError,
+        KeyError,
+        TypeError,
+        OSError,
+        ImportError,
+        sqlite3.Error,
+        zipfile.BadZipFile,
+    ) as erro:
+        st.error(f"Erro ao processar a planilha de custos: {erro}")
 elif tipo_painel == "Organograma Semanal":
     if arquivo_usuario is not None:
         try:
@@ -2459,50 +2597,99 @@ elif tipo_painel == "Organograma Semanal":
             st.error(f"Erro ao processar a planilha do organograma: {erro}")
     else:
         st.caption("Formatos aceitos: Excel (.xlsx, .xlsm, .xlsb).")
-elif arquivo_usuario is not None:
+elif tipo_painel == "Ações da Qualidade":
     try:
-        df_bruto, linhas_invalidas = tentar_ler_conteudo_do_arquivo(arquivo_usuario)
-        df_estrutura = diagnosticar_estrutura_forms(df_bruto)
-        df_forms, colunas = construir_dataframe_forms(df_bruto)
-        if df_estrutura.empty:
-            df_suspeitas, colunas_sem_validacao = validar_colunas_forms(df_bruto)
-        else:
-            df_suspeitas = pd.DataFrame()
-            colunas_sem_validacao = []
-
-        with st.container(border=True):
-            st.subheader("Validação do arquivo de ações")
-            if df_estrutura.empty:
-                st.success("✓ Estrutura de colunas correta")
-            else:
-                st.warning("⚠️ Possível alteração na estrutura das colunas")
-                with st.expander("Ver colunas deslocadas ou cabeçalhos suspeitos", expanded=True):
-                    st.dataframe(
-                        df_estrutura,
-                        hide_index=True,
-                        use_container_width=True,
+        if arquivo_usuario is not None:
+            try:
+                df_bruto, linhas_invalidas = tentar_ler_conteudo_do_arquivo(
+                    arquivo_usuario
+                )
+                df_estrutura = diagnosticar_estrutura_forms(df_bruto)
+                df_forms_upload, _ = construir_dataframe_forms(df_bruto)
+                if df_estrutura.empty:
+                    df_suspeitas, colunas_sem_validacao = validar_colunas_forms(
+                        df_bruto
                     )
-            st.success("✓ Colunas obrigatórias do painel encontradas")
-            if not df_estrutura.empty:
-                st.info(
-                    "A validação dos tipos foi pausada para evitar alertas incorretos "
-                    "enquanto a estrutura das colunas é revisada."
-                )
-            if colunas_sem_validacao:
-                st.warning(
-                    "⚠️ Não foi possível validar as colunas "
-                    f"{', '.join(colunas_sem_validacao)}: elas não existem na planilha."
-                )
-            if df_suspeitas.empty:
-                st.success("✓ Tipos válidos nas colunas verificadas")
-            else:
-                registros_suspeitos = int(df_suspeitas["Linha"].nunique())
-                st.warning(f"⚠️ {registros_suspeitos} registro(s) suspeito(s)")
-                with st.expander("Ver registros para revisar"):
-                    st.dataframe(df_suspeitas, hide_index=True, use_container_width=True)
+                else:
+                    df_suspeitas = pd.DataFrame()
+                    colunas_sem_validacao = []
 
-        if linhas_invalidas > 0:
-            st.warning(f"⚠️ {linhas_invalidas} linha(s) foram ignoradas por inconsistência de estrutura para garantir a apuração correta dos indicadores.")
+                with st.container(border=True):
+                    st.subheader("Validação do arquivo de ações")
+                    if df_estrutura.empty:
+                        st.success("✓ Estrutura de colunas correta")
+                    else:
+                        st.warning("⚠️ Possível alteração na estrutura das colunas")
+                        with st.expander(
+                            "Ver colunas deslocadas ou cabeçalhos suspeitos",
+                            expanded=True,
+                        ):
+                            st.dataframe(
+                                df_estrutura,
+                                hide_index=True,
+                                use_container_width=True,
+                            )
+                    st.success("✓ Colunas obrigatórias do painel encontradas")
+                    if not df_estrutura.empty:
+                        st.info(
+                            "A validação dos tipos foi pausada para evitar alertas "
+                            "incorretos enquanto a estrutura das colunas é revisada."
+                        )
+                    if colunas_sem_validacao:
+                        st.warning(
+                            "⚠️ Não foi possível validar as colunas "
+                            f"{', '.join(colunas_sem_validacao)}: elas não existem "
+                            "na planilha."
+                        )
+                    if df_suspeitas.empty:
+                        st.success("✓ Tipos válidos nas colunas verificadas")
+                    else:
+                        registros_suspeitos = int(df_suspeitas["Linha"].nunique())
+                        st.warning(f"⚠️ {registros_suspeitos} registro(s) suspeito(s)")
+                        with st.expander("Ver registros para revisar"):
+                            st.dataframe(
+                                df_suspeitas,
+                                hide_index=True,
+                                use_container_width=True,
+                            )
+
+                if linhas_invalidas > 0:
+                    st.warning(
+                        f"⚠️ {linhas_invalidas} linha(s) foram ignoradas por "
+                        "inconsistência de estrutura para garantir a apuração correta "
+                        "dos indicadores."
+                    )
+                if salvar_upload_se_necessario(
+                    arquivo_usuario,
+                    "acoes_qualidade",
+                    df_forms_upload,
+                ):
+                    st.success(
+                        f"✓ {len(df_forms_upload)} ação(ões) adicionadas ao histórico."
+                    )
+                else:
+                    st.info("Este arquivo já foi registrado durante esta sessão.")
+            except (
+                ValueError,
+                KeyError,
+                TypeError,
+                OSError,
+                ImportError,
+                InvalidFileException,
+                zipfile.BadZipFile,
+            ) as erro:
+                st.error(f"Erro ao processar o arquivo de ações: {erro}")
+
+        df_forms_historico = carregar_dataframe("acoes_qualidade")
+        if df_forms_historico.empty:
+            st.info(
+                "Ainda não há ações salvas. Carregue uma planilha para iniciar o histórico."
+            )
+            st.stop()
+        df_forms, colunas = construir_dataframe_forms(df_forms_historico)
+        st.caption(
+            f"Histórico consolidado: {len(df_forms)} ação(ões) carregadas do SQLite."
+        )
 
         meta_base = 560
         meses_disponiveis = sorted(
@@ -2531,7 +2718,11 @@ elif arquivo_usuario is not None:
             "NOVEMBER": "NOVEMBRO",
             "DECEMBER": "DEZEMBRO",
         }.get(mes_atual, mes_atual)
-        mes_vigente = mes_atual if mes_atual in [normalizar_mes(m) for m in meses_disponiveis] else meses_disponiveis[0]
+        mes_vigente = (
+            mes_atual
+            if mes_atual in [normalizar_mes(m) for m in meses_disponiveis]
+            else meses_disponiveis[0]
+        )
 
         seletor_mes_col, _ = st.columns([1, 2])
         with seletor_mes_col:
@@ -2611,14 +2802,29 @@ elif arquivo_usuario is not None:
                     key=lambda mes: MONTH_ORDER.get(mes, 999),
                 )
                 ordem_situacoes = ["Concluído", "Aberto e vencido", "Aberto no prazo"]
+                st.subheader("📈 Ações por mês e situação")
+                mes_grafico = st.selectbox(
+                    "Filtrar gráfico por mês",
+                    ["Todos os meses", *ordem_meses],
+                    key="historico_mes_grafico",
+                )
+                historico_grafico = historico_dados
+                if mes_grafico != "Todos os meses":
+                    historico_grafico = historico_dados[
+                        historico_dados["_mes_normalizado"] == mes_grafico
+                    ]
+                meses_grafico = (
+                    [mes_grafico]
+                    if mes_grafico != "Todos os meses"
+                    else ordem_meses
+                )
                 historico_por_mes = (
-                    historico_dados.groupby(["_mes_normalizado", "_situacao"])
+                    historico_grafico.groupby(["_mes_normalizado", "_situacao"])
                     .size()
                     .unstack(fill_value=0)
-                    .reindex(index=ordem_meses, columns=ordem_situacoes, fill_value=0)
+                    .reindex(index=meses_grafico, columns=ordem_situacoes, fill_value=0)
                 )
 
-                st.subheader("📈 Ações por mês e situação")
                 historico_fig = go.Figure()
                 cores_situacoes = {
                     "Concluído": "#00a65a",
@@ -2644,7 +2850,7 @@ elif arquivo_usuario is not None:
                     )
                 historico_fig.update_layout(
                     barmode="group",
-                    xaxis=dict(categoryorder="array", categoryarray=ordem_meses),
+                    xaxis=dict(categoryorder="array", categoryarray=meses_grafico),
                     yaxis_title="Quantidade de ações",
                     legend_title="Situação",
                     paper_bgcolor="rgba(0,0,0,0)",
@@ -2654,7 +2860,9 @@ elif arquivo_usuario is not None:
                     height=400,
                 )
                 st.plotly_chart(historico_fig, use_container_width=True)
-                total_nao_classificado = int((historico_dados["_situacao"] == "Não classificado").sum())
+                total_nao_classificado = int(
+                    (historico_grafico["_situacao"] == "Não classificado").sum()
+                )
                 if total_nao_classificado:
                     st.warning(
                         f"⚠️ {total_nao_classificado} lançamento(s) do histórico não entraram nas três "
@@ -2789,5 +2997,3 @@ elif arquivo_usuario is not None:
 
     except Exception as e:
         st.error(f"Erro ao processar dados do arquivo: {e}")
-else:
-    st.caption("Formatos aceitos: Excel (.xlsx, .xlsm), CSV ou TXT. Os indicadores são apurados a partir da aba FORMS.")
