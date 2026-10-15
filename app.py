@@ -14,27 +14,18 @@ from openpyxl.utils.exceptions import InvalidFileException
 from pypdf import PdfReader
 from pypdf.errors import PdfReadError
 
+from config.settings import (
+    MAX_CERTIFICATE_BATCH_MB,
+    MAX_CERTIFICATE_FILES,
+    MAX_CERTIFICATE_FILE_MB,
+    MAX_CERTIFICATE_PAGES,
+    MAX_CERTIFICATE_TEXT_CHARS,
+    MONTH_ORDER,
+)
+from core.pdf_batch import analisar_lote_certificados
+
 st.set_page_config(page_title="Gestão avançada de indicadores da qualidade", layout="wide", page_icon="🎯")
 
-MONTH_ORDER = {
-    "JANEIRO": 1,
-    "FEVEREIRO": 2,
-    "MARCO": 3,
-    "ABRIL": 4,
-    "MAIO": 5,
-    "JUNHO": 6,
-    "JULHO": 7,
-    "AGOSTO": 8,
-    "SETEMBRO": 9,
-    "OUTUBRO": 10,
-    "NOVEMBRO": 11,
-    "DEZEMBRO": 12,
-}
-MAX_CERTIFICATE_FILES = 5
-MAX_CERTIFICATE_FILE_MB = 10
-MAX_CERTIFICATE_BATCH_MB = 30
-MAX_CERTIFICATE_PAGES = 50
-MAX_CERTIFICATE_TEXT_CHARS = 1_000_000
 CRITERIOS_CALIBRACAO = (
     ("Aquecedor", 10, 10, -10, "± 10% do ponto medido"),
     ("Aquecedor arapuca", 10, 10, -10, "± 10% do ponto medido"),
@@ -564,19 +555,254 @@ def criterios_para_selecao_manual(criterios):
     return opcoes
 
 
-def parsear_linha_medicao_certificado(linha):
+UNIDADES_FATOR_BASE = {
+    "%": ("percentual", 1.0),
+    "m": ("comprimento", 1.0),
+    "km": ("comprimento", 1000.0),
+    "cm": ("comprimento", 0.01),
+    "mm": ("comprimento", 0.001),
+    "um": ("comprimento", 0.000001),
+    "µm": ("comprimento", 0.000001),
+    "μm": ("comprimento", 0.000001),
+    "in": ("comprimento", 0.0254),
+    "inch": ("comprimento", 0.0254),
+    "inches": ("comprimento", 0.0254),
+    "kg": ("massa", 1.0),
+    "g": ("massa", 0.001),
+    "mg": ("massa", 0.000001),
+    "n": ("força", 1.0),
+    "kn": ("força", 1000.0),
+    "kgf": ("força", 9.80665),
+    "s": ("tempo", 1.0),
+    "ms": ("tempo", 0.001),
+    "min": ("tempo", 60.0),
+    "h": ("tempo", 3600.0),
+    "pa": ("pressão", 1.0),
+    "kpa": ("pressão", 1000.0),
+    "mpa": ("pressão", 1_000_000.0),
+    "bar": ("pressão", 100_000.0),
+    "mmhg": ("pressão", 133.322387415),
+    "db": ("nível sonoro", 1.0),
+    "hz": ("frequência", 1.0),
+    "khz": ("frequência", 1000.0),
+    "mhz": ("frequência", 1_000_000.0),
+}
+
+PADRAO_UNIDADE = re.compile(
+    r"(?<![^\W\d_])(?<!_)"
+    r"(%|inches|inch|mmhg|kgf|µm|μm|um|km|cm|mm|m|kg|mg|g|kn|n|"
+    r"mpa|kpa|pa|bar|db|khz|mhz|hz|ms|min|h|s|°c|ºc|°f|ºf|rpm|"
+    r"mω|ω|ohms?)"
+    r"(?![^\W\d_])(?!_)",
+    re.IGNORECASE,
+)
+
+
+def normalizar_unidade(unidade):
+    valor = str(unidade or "").strip().casefold().replace("º", "°")
+    if valor in {"μm"}:
+        return "µm"
+    if valor in {"ohm", "ohms", "ω"}:
+        return "ω"
+    if valor == "mω":
+        return "mω"
+    return valor
+
+
+def converter_unidade_valor(valor, unidade_origem, unidade_destino):
+    origem = normalizar_unidade(unidade_origem)
+    destino = normalizar_unidade(unidade_destino)
+    if not origem or not destino:
+        return None
+    if origem == destino:
+        return valor
+    fator_origem = UNIDADES_FATOR_BASE.get(origem)
+    fator_destino = UNIDADES_FATOR_BASE.get(destino)
+    if (
+        fator_origem is None
+        or fator_destino is None
+        or fator_origem[0] != fator_destino[0]
+    ):
+        return None
+    return valor * fator_origem[1] / fator_destino[1]
+
+
+def extrair_unidade(texto):
+    if texto is None:
+        return ""
+    correspondencia = PADRAO_UNIDADE.search(str(texto))
+    return (
+        normalizar_unidade(correspondencia.group(1))
+        if correspondencia
+        else ""
+    )
+
+
+def extrair_unidade_resultados(texto):
+    inicio = re.search(
+        r"(?im)^\s*(?:Resultados|Results)(?:\s*\([^)]*\))?\s*$",
+        texto,
+    )
+    if inicio is None:
+        return ""
+    secao = texto[inicio.start() : inicio.start() + 5000]
+    unidade_resultados = re.search(
+        r"(?im)^\s*(?:Resultados|Results)\s*\(\s*([^()\r\n]+)\s*\)\s*$",
+        texto,
+    )
+    if unidade_resultados:
+        return extrair_unidade(unidade_resultados.group(1))
+    return extrair_unidade(secao)
+
+
+def extrair_valores_numericos_linha(linha):
+    valores = []
+    for token in linha.split():
+        if token in {"-", "–", "—"}:
+            continue
+        try:
+            valores.append(converter_numero_certificado(token))
+        except ValueError:
+            continue
+    return valores
+
+
+def parsear_linha_medicao_certificado(linha, contexto=""):
     valores = linha.split()
-    if len(valores) != 6:
+    valores_numericos = extrair_valores_numericos_linha(linha)
+    cabecalho = chave_coluna(contexto)
+
+    if (
+        "VALOR MEDIDO NO CENTRO" in cabecalho
+        and "DESVIO" in cabecalho
+        and len(valores_numericos) == 6
+    ):
+        nominal, medido, _, fator_k, incerteza_um, veff = valores_numericos
+        unidade_medicao = extrair_unidade(contexto)
+        unidade_incerteza = extrair_unidade(
+            re.search(r"(?is)\bU\s*\(([^)]+)\)", contexto).group(1)
+            if re.search(r"(?is)\bU\s*\(([^)]+)\)", contexto)
+            else unidade_medicao
+        )
+        correcao = medido - nominal
+        incerteza = converter_unidade_valor(
+            incerteza_um,
+            unidade_incerteza,
+            unidade_medicao,
+        )
+        if incerteza is None:
+            return None
+        return {
+            "Valor indicado": medido,
+            "Valor de referência": nominal,
+            "Correção": correcao,
+            "Fator k": fator_k,
+            "Incerteza": incerteza,
+            "Veff": veff,
+            "Unidade da correção": unidade_medicao,
+            "Unidade da incerteza": unidade_medicao,
+        }
+
+    if (
+        "ERRO RELATIVO DE REPETITIVIDADE" in cabecalho
+        and "VALOR DA REFERENCIA" in cabecalho
+        and len(valores_numericos) in {10, 11}
+    ):
+        valor_indicado = valores_numericos[1]
+        valor_referencia = valores_numericos[3]
+        correcao = valor_referencia - valor_indicado
+        fator_k = valores_numericos[-2]
+        incerteza = valores_numericos[-3]
+        unidade = extrair_unidade(contexto)
+        return {
+            "Valor indicado": valor_indicado,
+            "Valor de referência": valor_referencia,
+            "Correção": correcao,
+            "Fator k": fator_k,
+            "Incerteza": incerteza,
+            "Veff": float("inf"),
+            "Unidade da correção": unidade,
+            "Unidade da incerteza": unidade,
+        }
+
+    if (
+        "VALOR INDICADO APOS AJUSTE" in cabecalho
+        and "CORRECAO" in cabecalho
+        and len(valores_numericos) in {7, 8}
+    ):
+        deslocamento = 1 if len(valores_numericos) == 8 else 0
+        unidade = extrair_unidade(contexto)
+        return {
+            "Valor indicado": valores_numericos[deslocamento + 2],
+            "Valor de referência": valores_numericos[deslocamento],
+            "Correção": valores_numericos[deslocamento + 3],
+            "Fator k": valores_numericos[deslocamento + 4],
+            "Incerteza": valores_numericos[deslocamento + 5],
+            "Veff": valores_numericos[deslocamento + 6],
+            "Unidade da correção": unidade,
+            "Unidade da incerteza": unidade,
+        }
+
+    if (
+        "ERRO RELATIVO DE INDICACAO" in cabecalho
+        and "VALOR REFERENCIA" in cabecalho
+        and "S I" in cabecalho
+        and len(valores_numericos) in {6, 7}
+    ):
+        unidade = extrair_unidade(contexto)
+        return {
+            "Valor indicado": valores_numericos[2],
+            "Valor de referência": valores_numericos[1],
+            "Correção": valores_numericos[1] - valores_numericos[2],
+            "Fator k": valores_numericos[5],
+            "Incerteza": valores_numericos[4],
+            "Veff": (
+                valores_numericos[6]
+                if len(valores_numericos) == 7
+                else float("inf")
+            ),
+            "Unidade da correção": unidade,
+            "Unidade da incerteza": unidade,
+        }
+
+    if (
+        "INSTRUMENTO CORRECAO" in cabecalho
+        and len(valores) == 6
+        and valores[1].casefold() in {"s", "min", "h"}
+        and len(valores_numericos) == 5
+    ):
+        unidade = extrair_unidade(contexto) or valores[1].casefold()
+        escalas_tempo = {"s": 1.0, "min": 60.0, "h": 3600.0}
+        referencia = valores_numericos[0] * escalas_tempo[valores[1].casefold()]
+        if unidade != "s":
+            referencia = valores_numericos[0]
+        return {
+            "Valor indicado": referencia,
+            "Valor de referência": referencia,
+            "Correção": valores_numericos[1],
+            "Fator k": valores_numericos[2],
+            "Incerteza": valores_numericos[3],
+            "Veff": valores_numericos[4],
+            "Unidade da correção": unidade,
+            "Unidade da incerteza": unidade,
+        }
+
+    valores_sem_separadores = [
+        token for token in valores if token not in {"-", "–", "—"}
+    ]
+    if len(valores_sem_separadores) != 6 or len(valores_numericos) != 5:
         return None
     try:
-        numeros = [converter_numero_certificado(valor) for valor in valores[:5]]
+        numeros = [converter_numero_certificado(valor) for valor in valores_sem_separadores[:5]]
+        veff_token = valores_sem_separadores[5]
         veff = (
             float("inf")
-            if chave_coluna(valores[5]) in {"INFINITO", "INF"} or valores[5] == "∞"
-            else converter_numero_certificado(valores[5])
+            if chave_coluna(veff_token) in {"INFINITO", "INF"} or veff_token == "∞"
+            else converter_numero_certificado(veff_token)
         )
     except ValueError:
         return None
+    unidade = extrair_unidade(contexto)
     return {
         "Valor indicado": numeros[0],
         "Valor de referência": numeros[1],
@@ -584,22 +810,9 @@ def parsear_linha_medicao_certificado(linha):
         "Fator k": numeros[3],
         "Incerteza": numeros[4],
         "Veff": veff,
+        "Unidade da correção": unidade,
+        "Unidade da incerteza": unidade,
     }
-
-
-def extrair_unidade(texto):
-    if texto is None:
-        return ""
-    unidades = (
-        r"(%|mm|cm|km|um|µm|inches|inch|in|kg|mg|g|mpa|kpa|bar|db|"
-        r"khz|mhz|hz|mv|v|ma|a|rpm|min|h|s|n|m)"
-    )
-    correspondencia = re.search(
-        rf"(?<![a-z]){unidades}(?![a-z])",
-        str(texto),
-        flags=re.IGNORECASE,
-    )
-    return correspondencia.group(1).casefold() if correspondencia else ""
 
 
 def localizar_criterio_certificado(equipamento, tipo, criterios):
@@ -615,10 +828,28 @@ def localizar_criterio_certificado(equipamento, tipo, criterios):
     if len(indices_exatos) > 1:
         return None, "há mais de um critério com o mesmo nome"
 
+    qualificadores_genericos = {
+        "ANALOGICA",
+        "ANALOGICO",
+        "DIGITAL",
+        "ELETRONICA",
+        "ELETRONICO",
+        "MECANICA",
+        "MECANICO",
+        "PADRAO",
+    }
     indices_candidatos = [
         indice
         for indice, nome in nomes_criterios.items()
-        if equipamento_normalizado in chave_coluna(nome)
+        if (
+            equipamento_normalizado in chave_coluna(nome)
+            or (
+                chave_coluna(nome) in equipamento_normalizado
+                and set(equipamento_normalizado.split())
+                - set(chave_coluna(nome).split())
+                <= qualificadores_genericos
+            )
+        )
     ]
     tipo_normalizado = chave_coluna(tipo)
     if "ANAL" in tipo_normalizado:
@@ -763,10 +994,15 @@ def analisar_certificado_pdf(arquivo, criterios, linha_criterio_manual=None):
         }, pd.DataFrame()
 
     padroes_campos = {
-        "Equipamento": r"(?im)^\s*Objeto\s+da\s+calibra[^\r\n:]{0,12}:\s*(.+?)\s*$",
-        "Tipo": r"(?im)^\s*Tipo\s*:\s*([^\s\r\n]+)",
-        "Faixa nominal": r"(?im)^\s*Faixa\s+nominal\s*:\s*([^\s\r\n]+(?:\s*[^\s\r\n]+)?)",
-        "Unidade": r"(?i)RESULTADOS\s*\(\s*([^)]+)\s*\)",
+        "Equipamento": (
+            r"(?im)^\s*Objeto\s+da\s+calibra[^\r\n:]{0,12}:\s*(.+?)"
+            r"(?=\s+(?:Protocolo|Faixa\s+nominal|Valor\s+nominal)\s*:|$)"
+        ),
+        "Tipo": r"(?i)\bTipo\s*:\s*([^\s\r\n]+)",
+        "Faixa nominal": (
+            r"(?i)\bFaixa\s+nominal\s*:\s*([^\s\r\n]+"
+            r"(?:\s+(?!Protocolo\b)[^\s\r\n]+)?)"
+        ),
         "Identificação": r"(?im)^\s*Identifica[^\r\n:]{0,12}:\s*([A-Z]\s*\d[\d./_-]*|[A-Z0-9][A-Z0-9./_-]*)",
         "Certificado": r"(?im)^\s*N[^\d\r\n]{0,5}(\d{4,}-\d+)\s*$",
     }
@@ -774,23 +1010,56 @@ def analisar_certificado_pdf(arquivo, criterios, linha_criterio_manual=None):
     for nome, padrao in padroes_campos.items():
         correspondencia = re.search(padrao, texto)
         campos[nome] = correspondencia.group(1).strip() if correspondencia else ""
+    if not campos["Equipamento"]:
+        correspondencia = re.search(
+            r"(?im)^\s*:\s*(Cron[oô]metro(?:\s+Digital)?)\s*$",
+            texto,
+        )
+        campos["Equipamento"] = (
+            correspondencia.group(1).strip() if correspondencia else ""
+        )
     campos["Identificação"] = re.sub(r"\s+", "", campos["Identificação"])
+    campos["Unidade"] = extrair_unidade_resultados(texto)
     linhas_medicao = []
-    inicio_resultados = re.search(r"(?i)RESULTADOS\s*\(", texto)
-    fim_resultados = re.search(
-        r"(?i)VALORES\s+M.{0,5}XIMOS\s+OBTIDOS",
+    inicio_resultados = re.search(
+        r"(?im)^\s*(?:Resultados|Results)(?:\s*\([^)]*\))?\s*$",
         texto,
     )
     if inicio_resultados:
-        secao_resultados = texto[
-            inicio_resultados.end() : fim_resultados.start()
-            if fim_resultados and fim_resultados.start() > inicio_resultados.end()
+        fim_resultados = re.search(
+            r"(?im)^\s*(?:"
+            r"Resultados\s+finais|"
+            r"Last\s+results|"
+            r"Valores\s+m.{0,5}ximos\s+obtidos|"
+            r"Corre[cç][aã]o\s+m.{0,5}xima\s+na\s+faixa\s+calibrada|"
+            r"An.{0,4}lise\s+dos?\s+resultados?|"
+            r"Erro\s+relativo\s+de\s+zero|"
+            r"Classifica[cç][aã]o\s+conforme\s+norma|"
+            r"Item\s+Corre[cç][aã]o\s*\+\s*U|"
+            r"P.{0,3}gina\s+\d+\s+de\s+\d+"
+            r")\b",
+            texto[inicio_resultados.end() :],
+        )
+        fim_posicao = (
+            inicio_resultados.end() + fim_resultados.start()
+            if fim_resultados
             else len(texto)
-        ]
+        )
+        secao_resultados = texto[inicio_resultados.end() : fim_posicao]
+        contexto_medicao = (
+            f"Resultados ({campos['Unidade']})\n"
+            if campos["Unidade"]
+            else ""
+        ) + secao_resultados
         for linha in secao_resultados.splitlines():
-            medicao = parsear_linha_medicao_certificado(linha)
+            medicao = parsear_linha_medicao_certificado(
+                linha,
+                contexto_medicao,
+            )
             if medicao is not None:
                 linhas_medicao.append(medicao)
+    if not campos["Unidade"] and linhas_medicao:
+        campos["Unidade"] = linhas_medicao[0]["Unidade da correção"]
 
     detalhe = []
     resultado = "Revisão necessária — aprovação/reprovação ainda não determinada"
@@ -832,122 +1101,311 @@ def analisar_certificado_pdf(arquivo, criterios, linha_criterio_manual=None):
                 detalhe.append(
                     "não há medições numéricas suficientes para aplicar o critério"
                 )
-            elif not campos["Unidade"] or not extrair_unidade(
-                criterio["Observações"]
-            ):
+            elif not campos["Unidade"]:
                 resultado = "Revisão necessária — unidade ausente"
                 detalhe.append(
-                    "unidade de medição ausente no PDF ou na observação do critério"
-                )
-            elif extrair_unidade(campos["Unidade"]) != extrair_unidade(
-                criterio["Observações"]
-            ):
-                resultado = "Revisão necessária — unidades incompatíveis"
-                detalhe.append(
-                    f"unidade do PDF ({extrair_unidade(campos['Unidade'])}) "
-                    "difere da unidade do critério "
-                    f"({extrair_unidade(criterio['Observações'])})"
+                    "unidade de medição não foi localizada nos resultados do PDF"
                 )
             else:
-                limite_maximo = limite_numerico_criterio(criterio["Máximo (C)"])
-                limite_minimo = limite_numerico_criterio(criterio["Mínimo (D)"])
-                minimo_nao_definido = limite_ausente(criterio["Mínimo (D)"])
-                if limite_maximo is None or (
-                    not minimo_nao_definido and limite_minimo is None
-                ):
-                    detalhe.append(
-                        "um limite obrigatório não está definido numericamente; "
-                        "avaliação automática interrompida para revisão"
+                observacoes_criterio = str(criterio["Observações"] or "")
+                observacoes_normalizadas = chave_coluna(observacoes_criterio)
+                unidades_observacao = [
+                    normalizar_unidade(unidade)
+                    for unidade in PADRAO_UNIDADE.findall(observacoes_criterio)
+                ]
+                percentual = re.search(
+                    r"(\d+(?:[.,]\d+)?)\s*%",
+                    observacoes_criterio,
+                )
+                percentual_valor = (
+                    float(percentual.group(1).replace(",", "."))
+                    if percentual
+                    else None
+                )
+                usar_percentual = (
+                    percentual is not None
+                    and (
+                        "PONTO MEDIDO" in observacoes_normalizadas
+                        or "DA MASSA" in observacoes_normalizadas
+                        or "FINAL DE ESCALA" in observacoes_normalizadas
                     )
-                else:
-                    usar_limite_minimo = not minimo_nao_definido
-                    fora_dos_limites = []
-                    incerteza_indisponivel = []
-                    for medicao in linhas_medicao:
-                        correcao = medicao["Correção"]
-                        incerteza = medicao["Incerteza"]
-                        if not math.isfinite(incerteza) or incerteza < 0:
-                            medicao["Avaliação"] = "Revisão necessária"
-                            incerteza_indisponivel.append(correcao)
-                            continue
-
-                        limite_inferior_com_incerteza = correcao - incerteza
-                        limite_superior_com_incerteza = correcao + incerteza
-                        aprovada = (
-                            (
-                                limite_minimo <= limite_inferior_com_incerteza
-                                if usar_limite_minimo
-                                else True
-                            )
-                            and limite_superior_com_incerteza <= limite_maximo
+                )
+                limite_maximo_criterio = limite_numerico_criterio(
+                    criterio["Máximo (C)"]
+                )
+                limite_minimo_criterio = limite_numerico_criterio(
+                    criterio["Mínimo (D)"]
+                )
+                limites_percentuais_coerentes = (
+                    not usar_percentual
+                    or (
+                        percentual_valor is not None
+                        and limite_maximo_criterio is not None
+                        and math.isclose(
+                            abs(limite_maximo_criterio),
+                            percentual_valor,
                         )
-                        medicao["Correção - U"] = limite_inferior_com_incerteza
-                        medicao["Correção + U"] = limite_superior_com_incerteza
-                        medicao["Limite mínimo"] = (
-                            limite_minimo if usar_limite_minimo else None
-                        )
-                        medicao["Limite máximo"] = limite_maximo
-                        medicao["Avaliação"] = (
-                            "Aprovada" if aprovada else "Reprovada"
-                        )
-                        if not aprovada:
-                            fora_dos_limites.append(
-                                (
-                                    (
-                                        usar_limite_minimo
-                                        and correcao < limite_minimo
-                                    )
-                                    or correcao > limite_maximo,
-                                    correcao,
+                        and (
+                            limite_ausente(criterio["Mínimo (D)"])
+                            or (
+                                limite_minimo_criterio is not None
+                                and math.isclose(
+                                    abs(limite_minimo_criterio),
+                                    percentual_valor,
                                 )
                             )
-                    if fora_dos_limites:
-                        correcoes_fora = sum(
-                            correcao_fora for correcao_fora, _ in fora_dos_limites
                         )
-                        resultado = "Reprovado — Correção ± U fora dos limites"
-                        limite_descricao = (
-                            f"[{limite_minimo:g}, {limite_maximo:g}]"
-                            if usar_limite_minimo
-                            else f"até o máximo {limite_maximo:g}"
-                        )
+                    )
+                )
+                percentual_composto = (
+                    percentual is not None
+                    and " OU " in f" {observacoes_normalizadas} "
+                    and any(unidade not in {"%"} for unidade in unidades_observacao)
+                )
+                if percentual_composto:
+                    resultado = "Revisão necessária — critério percentual composto"
+                    detalhe.append(
+                        "a observação do critério combina percentual e outro limite; "
+                        "a regra precisa ser confirmada pelo responsável"
+                    )
+                elif usar_percentual and not limites_percentuais_coerentes:
+                    resultado = "Revisão necessária — percentuais divergentes"
+                    detalhe.append(
+                        "o percentual da observação não coincide com os limites "
+                        "numéricos do critério"
+                    )
+                elif percentual is not None and not usar_percentual:
+                    detalhe.append(
+                        "base da tolerância percentual não está definida para cálculo "
+                        "automático"
+                    )
+                elif not usar_percentual and not extrair_unidade(
+                    observacoes_criterio
+                ):
+                    resultado = "Revisão necessária — unidade ausente no critério"
+                    detalhe.append(
+                        "a unidade do critério não foi identificada"
+                    )
+                elif (
+                    not usar_percentual
+                    and converter_unidade_valor(
+                        1.0,
+                        campos["Unidade"],
+                        extrair_unidade(observacoes_criterio),
+                    )
+                    is None
+                ):
+                    resultado = "Revisão necessária — unidades incompatíveis"
+                    detalhe.append(
+                        f"unidade do PDF ({campos['Unidade']}) "
+                        "não é compatível com a unidade do critério "
+                        f"({extrair_unidade(observacoes_criterio)})"
+                    )
+                else:
+                    limite_maximo = limite_numerico_criterio(criterio["Máximo (C)"])
+                    limite_minimo = limite_numerico_criterio(criterio["Mínimo (D)"])
+                    minimo_nao_definido = limite_ausente(criterio["Mínimo (D)"])
+                    if limite_maximo is None or (
+                        not minimo_nao_definido and limite_minimo is None
+                    ):
                         detalhe.append(
-                            f"{len(fora_dos_limites)} medição(ões) não atendem ao "
-                            f"limite {limite_descricao} após considerar U"
-                        )
-                        if correcoes_fora:
-                            detalhe.append(
-                                f"{correcoes_fora} correção(ões) centrais já estão "
-                                "fora dos limites"
-                            )
-                    elif incerteza_indisponivel:
-                        resultado = "Revisão necessária — incerteza U indisponível"
-                        detalhe.append(
-                            f"não foi possível validar U em "
-                            f"{len(incerteza_indisponivel)} medição(ões)"
+                            "um limite obrigatório não está definido numericamente; "
+                            "avaliação automática interrompida para revisão"
                         )
                     else:
-                        if usar_limite_minimo:
+                        usar_limite_minimo = not minimo_nao_definido
+                        fora_dos_limites = []
+                        incerteza_indisponivel = []
+                        unidade_incompativel = []
+                        referencia_indisponivel = []
+                        unidade_destino = (
+                            campos["Unidade"]
+                            if usar_percentual
+                            else extrair_unidade(observacoes_criterio)
+                        )
+                        faixa_escala = None
+                        unidade_faixa = extrair_unidade(campos["Faixa nominal"])
+                        if usar_percentual and "FINAL DE ESCALA" in observacoes_normalizadas:
+                            faixa_match = re.search(
+                                r"[-+]?\d+(?:[.,]\d+)?",
+                                campos["Faixa nominal"],
+                            )
+                            if faixa_match and unidade_faixa:
+                                faixa_escala = converter_numero_certificado(
+                                    faixa_match.group(0)
+                                )
+                                faixa_escala = converter_unidade_valor(
+                                    faixa_escala,
+                                    unidade_faixa,
+                                    unidade_destino,
+                                )
+                        for medicao in linhas_medicao:
+                            unidade_correcao = (
+                                medicao["Unidade da correção"] or campos["Unidade"]
+                            )
+                            unidade_incerteza = (
+                                medicao["Unidade da incerteza"] or campos["Unidade"]
+                            )
+                            correcao = converter_unidade_valor(
+                                medicao["Correção"],
+                                unidade_correcao,
+                                unidade_destino,
+                            )
+                            incerteza = converter_unidade_valor(
+                                medicao["Incerteza"],
+                                unidade_incerteza,
+                                unidade_destino,
+                            )
+                            if correcao is None or incerteza is None:
+                                medicao["Avaliação"] = "Revisão necessária"
+                                unidade_incompativel.append(medicao["Correção"])
+                                continue
+                            if not math.isfinite(incerteza) or incerteza < 0:
+                                medicao["Avaliação"] = "Revisão necessária"
+                                incerteza_indisponivel.append(correcao)
+                                continue
+
+                            if usar_percentual:
+                                if "FINAL DE ESCALA" in observacoes_normalizadas:
+                                    referencia = faixa_escala
+                                else:
+                                    referencia_bruta = medicao.get(
+                                        "Valor de referência"
+                                    )
+                                    if referencia_bruta is None:
+                                        referencia_bruta = medicao.get("Valor indicado")
+                                    referencia = (
+                                        converter_unidade_valor(
+                                            abs(referencia_bruta),
+                                            unidade_correcao,
+                                            unidade_destino,
+                                        )
+                                        if referencia_bruta is not None
+                                        else None
+                                    )
+                                if referencia is None:
+                                    medicao["Avaliação"] = "Revisão necessária"
+                                    referencia_indisponivel.append(correcao)
+                                    continue
+                                fator_percentual = percentual_valor / 100
+                                maximo_medicao = fator_percentual * referencia
+                                minimo_medicao = (
+                                    limite_minimo / 100 * referencia
+                                    if usar_limite_minimo
+                                    else None
+                                )
+                            else:
+                                maximo_medicao = converter_unidade_valor(
+                                    limite_maximo,
+                                    unidade_destino,
+                                    campos["Unidade"],
+                                )
+                                minimo_medicao = (
+                                    converter_unidade_valor(
+                                        limite_minimo,
+                                        unidade_destino,
+                                        campos["Unidade"],
+                                    )
+                                    if usar_limite_minimo
+                                    else None
+                                )
+                                if maximo_medicao is None or (
+                                    usar_limite_minimo and minimo_medicao is None
+                                ):
+                                    medicao["Avaliação"] = "Revisão necessária"
+                                    unidade_incompativel.append(correcao)
+                                    continue
+
+                            limite_inferior_com_incerteza = correcao - incerteza
+                            limite_superior_com_incerteza = correcao + incerteza
+                            aprovada = (
+                                (
+                                    minimo_medicao
+                                    <= limite_inferior_com_incerteza
+                                    if usar_limite_minimo
+                                    else True
+                                )
+                                and limite_superior_com_incerteza <= maximo_medicao
+                            )
+                            medicao["Correção"] = correcao
+                            medicao["Incerteza"] = incerteza
+                            medicao["Correção - U"] = limite_inferior_com_incerteza
+                            medicao["Correção + U"] = limite_superior_com_incerteza
+                            medicao["Limite mínimo"] = (
+                                minimo_medicao if usar_limite_minimo else None
+                            )
+                            medicao["Limite máximo"] = maximo_medicao
+                            medicao["Avaliação"] = (
+                                "Aprovada" if aprovada else "Reprovada"
+                            )
+                            if not aprovada:
+                                fora_dos_limites.append(
+                                    (
+                                        (
+                                            usar_limite_minimo
+                                            and correcao < minimo_medicao
+                                        )
+                                        or correcao > maximo_medicao,
+                                        correcao,
+                                    )
+                                )
+                        if fora_dos_limites:
+                            correcoes_fora = sum(
+                                correcao_fora for correcao_fora, _ in fora_dos_limites
+                            )
+                            resultado = "Reprovado — Correção ± U fora dos limites"
+                            detalhe.append(
+                                f"{len(fora_dos_limites)} medição(ões) não atendem "
+                                "aos limites após considerar U"
+                            )
+                            if correcoes_fora:
+                                detalhe.append(
+                                    f"{correcoes_fora} correção(ões) centrais já estão "
+                                    "fora dos limites"
+                                )
+                        elif unidade_incompativel:
+                            resultado = "Revisão necessária — unidades incompatíveis"
+                            detalhe.append(
+                                f"não foi possível converter a unidade de "
+                                f"{len(unidade_incompativel)} medição(ões)"
+                            )
+                        elif referencia_indisponivel:
+                            resultado = "Revisão necessária — referência percentual ausente"
+                            detalhe.append(
+                                f"não foi possível determinar a base percentual de "
+                                f"{len(referencia_indisponivel)} medição(ões)"
+                            )
+                        elif incerteza_indisponivel:
+                            resultado = "Revisão necessária — incerteza U indisponível"
+                            detalhe.append(
+                                f"não foi possível validar U em "
+                                f"{len(incerteza_indisponivel)} medição(ões)"
+                            )
+                        elif usar_limite_minimo:
                             resultado = "Aprovado — Correção ± U dentro dos limites"
                             detalhe.append(
-                                f"todas as faixas Correção ± U estão dentro de "
-                                f"[{limite_minimo:g}, {limite_maximo:g}]"
+                                "todas as faixas Correção ± U estão dentro dos limites"
                             )
                         else:
                             resultado = "Aprovado — Correção + U abaixo do máximo"
                             detalhe.append(
-                                f"todas as faixas Correção + U estão até o máximo "
-                                f"{limite_maximo:g}; mínimo não definido"
+                                "todas as faixas Correção + U estão até o máximo; "
+                                "mínimo não definido"
                             )
-                    detalhe.append(
-                        (
-                            "decisão exige que Correção ± U permaneça integralmente "
-                            "dentro dos limites C/D"
-                            if usar_limite_minimo
-                            else "decisão considera somente Correção + U frente ao "
-                            "máximo C, pois o mínimo D não está definido"
-                        )
-                    )
+                        if usar_percentual:
+                            base_percentual = (
+                                "final de escala"
+                                if "FINAL DE ESCALA" in observacoes_normalizadas
+                                else "valor de referência"
+                            )
+                            detalhe.append(
+                                f"tolerância percentual calculada sobre {base_percentual}"
+                            )
+                        else:
+                            detalhe.append(
+                                "limites e medições convertidos para a unidade "
+                                f"{unidade_destino}"
+                            )
         else:
             detalhe.append(forma_associacao)
 
@@ -972,79 +1430,6 @@ def analisar_certificado_pdf(arquivo, criterios, linha_criterio_manual=None):
         "Medições extraídas": len(linhas_medicao),
         "Detalhe": "; ".join(detalhe),
     }, pd.DataFrame(linhas_medicao)
-
-
-def analisar_lote_certificados(arquivos, criterios, criterios_manuais=None):
-    if not arquivos:
-        return pd.DataFrame(), {}
-
-    if len(arquivos) > MAX_CERTIFICATE_FILES:
-        return (
-            pd.DataFrame(
-                [
-                    {
-                        "Arquivo": arquivo.name,
-                        "Resultado": "Lote não analisado — quantidade máxima excedida",
-                        "Equipamento": "",
-                        "Tipo": "",
-                        "Faixa nominal": "",
-                        "Unidade": "",
-                        "Critério aplicado": "",
-                        "Identificação": "",
-                        "Certificado": "",
-                        "Medições extraídas": 0,
-                        "Detalhe": (
-                            f"Envie no máximo {MAX_CERTIFICATE_FILES} PDFs por lote."
-                        ),
-                    }
-                    for arquivo in arquivos
-                ]
-            ),
-            {},
-        )
-
-    tamanho_lote = sum(arquivo.size for arquivo in arquivos)
-    if tamanho_lote > MAX_CERTIFICATE_BATCH_MB * 1024 * 1024:
-        return (
-            pd.DataFrame(
-                [
-                    {
-                        "Arquivo": arquivo.name,
-                        "Resultado": "Lote não analisado — tamanho total excedido",
-                        "Equipamento": "",
-                        "Tipo": "",
-                        "Faixa nominal": "",
-                        "Unidade": "",
-                        "Critério aplicado": "",
-                        "Identificação": "",
-                        "Certificado": "",
-                        "Medições extraídas": 0,
-                        "Detalhe": (
-                            f"Limite total do lote: {MAX_CERTIFICATE_BATCH_MB} MB."
-                        ),
-                    }
-                    for arquivo in arquivos
-                ]
-            ),
-            {},
-        )
-
-    resultados = []
-    detalhes = {}
-    for indice, arquivo in enumerate(arquivos, start=1):
-        linha_criterio_manual = (
-            criterios_manuais.get(indice - 1)
-            if criterios_manuais is not None
-            else None
-        )
-        resultado, medicoes = analisar_certificado_pdf(
-            arquivo,
-            criterios,
-            linha_criterio_manual,
-        )
-        resultados.append(resultado)
-        detalhes[f"{indice}. {arquivo.name}"] = medicoes
-    return pd.DataFrame(resultados), detalhes
 
 
 def validar_colunas_forms(df):
@@ -1904,16 +2289,58 @@ if tipo_painel == "Certificados de Calibração":
         )
     else:
         st.caption(
-            "Os arquivos são processados sequencialmente. Limites: "
+            "Até 2 PDFs são processados em paralelo, com progresso por arquivo. Limites: "
             f"{MAX_CERTIFICATE_FILES} PDFs por lote, "
             f"{MAX_CERTIFICATE_FILE_MB} MB por arquivo, "
             f"{MAX_CERTIFICATE_BATCH_MB} MB no total e "
             f"{MAX_CERTIFICATE_PAGES} páginas por PDF."
         )
-        resultados_iniciais, _ = analisar_lote_certificados(
-            arquivo_certificado,
-            df_criterios,
+        assinatura_lote = hashlib.sha256()
+        for arquivo in arquivo_certificado:
+            conteudo = arquivo.getvalue()
+            assinatura_lote.update(arquivo.name.encode("utf-8"))
+            assinatura_lote.update(len(conteudo).to_bytes(8, "big"))
+            assinatura_lote.update(conteudo)
+        assinatura_lote.update(
+            pd.util.hash_pandas_object(df_criterios, index=True).values.tobytes()
         )
+        assinatura_lote = assinatura_lote.hexdigest()
+
+        cache_inicial = st.session_state.get("_cache_analise_pdf_inicial")
+        if (
+            not isinstance(cache_inicial, dict)
+            or cache_inicial.get("assinatura") != assinatura_lote
+        ):
+            progresso_inicial = st.progress(
+                0.0,
+                text="Preparando análise dos certificados...",
+            )
+
+            def atualizar_progresso_inicial(concluidos, total, nome_arquivo):
+                progresso_inicial.progress(
+                    concluidos / total,
+                    text=f"PDF {concluidos} de {total} concluído: {nome_arquivo}",
+                )
+
+            try:
+                resultados_iniciais, detalhes_iniciais = analisar_lote_certificados(
+                    arquivo_certificado,
+                    df_criterios,
+                    analisar_certificado_pdf,
+                    ao_progresso=atualizar_progresso_inicial,
+                )
+            finally:
+                progresso_inicial.empty()
+            cache_inicial = {
+                "assinatura": assinatura_lote,
+                "resultados": resultados_iniciais,
+                "detalhes": detalhes_iniciais,
+            }
+            st.session_state["_cache_analise_pdf_inicial"] = cache_inicial
+        else:
+            resultados_iniciais = cache_inicial["resultados"]
+            detalhes_iniciais = cache_inicial["detalhes"]
+
         opcoes_criterios_manuais = criterios_para_selecao_manual(df_criterios)
         criterios_manuais = {}
         if opcoes_criterios_manuais:
@@ -1943,11 +2370,55 @@ if tipo_painel == "Certificados de Calibração":
                 if escolha != rotulos[0]:
                     criterios_manuais[indice] = opcoes_criterios_manuais[escolha]
 
-        df_resultados_pdf, detalhes_pdf = analisar_lote_certificados(
-            arquivo_certificado,
-            df_criterios,
-            criterios_manuais,
+        chave_cache_final = (
+            assinatura_lote,
+            tuple(sorted(criterios_manuais.items())),
         )
+        cache_final = st.session_state.get("_cache_analise_pdf_final")
+        if (
+            isinstance(cache_final, dict)
+            and cache_final.get("chave") == chave_cache_final
+        ):
+            df_resultados_pdf = cache_final["resultados"]
+            detalhes_pdf = cache_final["detalhes"]
+        else:
+            progresso_manual = None
+            if criterios_manuais:
+                progresso_manual = st.progress(
+                    0.0,
+                    text="Reavaliando certificados com os critérios selecionados...",
+                )
+
+            def atualizar_progresso_manual(concluidos, total, nome_arquivo):
+                if progresso_manual is not None:
+                    progresso_manual.progress(
+                        concluidos / total,
+                        text=(
+                            f"PDF {concluidos} de {total} reavaliado: "
+                            f"{nome_arquivo}"
+                        ),
+                    )
+
+            try:
+                df_resultados_pdf, detalhes_pdf = analisar_lote_certificados(
+                    arquivo_certificado,
+                    df_criterios,
+                    analisar_certificado_pdf,
+                    criterios_manuais,
+                    ao_progresso=atualizar_progresso_manual,
+                    resultados_precalculados=(
+                        resultados_iniciais,
+                        detalhes_iniciais,
+                    ),
+                )
+            finally:
+                if progresso_manual is not None:
+                    progresso_manual.empty()
+            st.session_state["_cache_analise_pdf_final"] = {
+                "chave": chave_cache_final,
+                "resultados": df_resultados_pdf,
+                "detalhes": detalhes_pdf,
+            }
         st.dataframe(
             df_resultados_pdf,
             hide_index=True,
