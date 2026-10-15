@@ -9,6 +9,9 @@ import openpyxl
 import pandas as pd
 import plotly.graph_objects as go
 import streamlit as st
+from openpyxl.utils.exceptions import InvalidFileException
+from pypdf import PdfReader
+from pypdf.errors import PdfReadError
 
 st.set_page_config(page_title="Gestão avançada de indicadores da qualidade", layout="wide", page_icon="🎯")
 
@@ -26,6 +29,11 @@ MONTH_ORDER = {
     "NOVEMBRO": 11,
     "DEZEMBRO": 12,
 }
+MAX_CERTIFICATE_FILES = 5
+MAX_CERTIFICATE_FILE_MB = 10
+MAX_CERTIFICATE_BATCH_MB = 30
+MAX_CERTIFICATE_PAGES = 50
+MAX_CERTIFICATE_TEXT_CHARS = 1_000_000
 
 st.markdown(
     """
@@ -330,6 +338,608 @@ def normalizar_mes(valor):
         if base == mes.replace(" ", "") or texto.startswith(mes[:3]):
             return mes
     return texto
+
+
+def parece_criterio_visual(*valores):
+    return any(
+        "VISUAL" in chave_coluna(valor)
+        for valor in valores
+        if valor is not None
+    )
+
+
+def ler_criterios_calibracao(arquivo):
+    if arquivo is None:
+        raise ValueError("Carregue a planilha de critérios de calibração.")
+    if not str(arquivo.name or "").lower().endswith((".xlsx", ".xlsm")):
+        raise ValueError("A planilha de critérios deve estar no formato .xlsx ou .xlsm.")
+
+    conteudo = arquivo.getvalue()
+    workbook = openpyxl.load_workbook(
+        io.BytesIO(conteudo),
+        read_only=True,
+        data_only=True,
+    )
+    workbook_formulas = openpyxl.load_workbook(
+        io.BytesIO(conteudo),
+        read_only=True,
+        data_only=False,
+    )
+    try:
+        worksheet = next(
+            (
+                sheet
+                for sheet in workbook.worksheets
+                if chave_coluna(sheet["A2"].value) == "EQUIPAMENTO"
+                and chave_coluna(sheet["C2"].value).startswith("MAX")
+                and chave_coluna(sheet["D2"].value).startswith("MIN")
+            ),
+            None,
+        )
+        if worksheet is None:
+            raise ValueError(
+                "Não encontrei uma aba com 'Equipamento' em A2, máximo em C2 e mínimo em D2."
+            )
+
+        worksheet_formulas = workbook_formulas[worksheet.title]
+        criterios = []
+        avisos = []
+
+        def limite_numerico(valor):
+            if isinstance(valor, bool) or valor is None:
+                return None
+            if isinstance(valor, (int, float)):
+                return float(valor) if math.isfinite(float(valor)) else None
+            texto = str(valor).strip().replace(",", ".")
+            try:
+                numero = float(texto)
+                return numero if math.isfinite(numero) else None
+            except ValueError:
+                return None
+
+        def limite_comparador_valido(valor):
+            if not isinstance(valor, str):
+                return False
+            return re.fullmatch(
+                r"(?:<=|>=|<|>|≤|≥)\s*-?\d+(?:[.,]\d+)?",
+                valor.strip(),
+            ) is not None
+
+        for numero_linha in range(3, worksheet.max_row + 1):
+            equipamento = worksheet.cell(numero_linha, 1).value
+            if equipamento is None or not str(equipamento).strip():
+                continue
+
+            criterio = worksheet.cell(numero_linha, 2).value
+            limite_maximo = worksheet.cell(numero_linha, 3).value
+            limite_minimo = worksheet.cell(numero_linha, 4).value
+            observacoes = worksheet.cell(numero_linha, 5).value
+            formulas_sem_cache = [
+                letra
+                for coluna, letra in [(2, "B"), (3, "C"), (4, "D"), (5, "E")]
+                if worksheet_formulas.cell(numero_linha, coluna).data_type == "f"
+                and worksheet.cell(numero_linha, coluna).value is None
+            ]
+
+            avaliacao_visual = parece_criterio_visual(
+                criterio,
+                limite_maximo,
+                limite_minimo,
+                observacoes,
+            )
+            if formulas_sem_cache:
+                avisos.append(
+                    f"Linha {numero_linha} — {equipamento}: fórmula sem valor calculado "
+                    f"em {', '.join(formulas_sem_cache)}."
+                )
+            elif avaliacao_visual:
+                avisos.append(
+                    f"Linha {numero_linha} — {equipamento}: critério visual; "
+                    "sugiro avaliação do responsável."
+                )
+            elif limite_maximo is None or limite_minimo is None:
+                ausentes = []
+                if limite_maximo is None:
+                    ausentes.append("máximo (C)")
+                if limite_minimo is None:
+                    ausentes.append("mínimo (D)")
+                avisos.append(
+                    f"Linha {numero_linha} — {equipamento}: limite não informado para "
+                    f"{' e '.join(ausentes)}; não será presumido."
+                )
+            else:
+                limites_textuais = [
+                    nome_limite
+                    for nome_limite, valor in [
+                        ("máximo (C)", limite_maximo),
+                        ("mínimo (D)", limite_minimo),
+                    ]
+                    if limite_numerico(valor) is None
+                    and not limite_comparador_valido(valor)
+                ]
+                if limites_textuais:
+                    avisos.append(
+                        f"Linha {numero_linha} — {equipamento}: conteúdo não numérico "
+                        f"em {' e '.join(limites_textuais)}; requer revisão."
+                    )
+                else:
+                    maximo = limite_numerico(limite_maximo)
+                    minimo = limite_numerico(limite_minimo)
+                    if maximo is not None and minimo is not None and minimo > maximo:
+                        avisos.append(
+                            f"Linha {numero_linha} — {equipamento}: o mínimo excede o "
+                            "máximo; confirme os limites antes de avaliar."
+                        )
+
+            criterios.append(
+                {
+                    "Linha no Excel": numero_linha,
+                    "Equipamento": str(equipamento).strip(),
+                    "Critério": criterio,
+                    "Máximo (C)": limite_maximo,
+                    "Mínimo (D)": limite_minimo,
+                    "Observações": observacoes,
+                    "Tipo de avaliação": (
+                        "Visual / revisão humana" if avaliacao_visual else "Limites / confirmar no PDF"
+                    ),
+                }
+            )
+    finally:
+        workbook.close()
+        workbook_formulas.close()
+
+    if not criterios:
+        raise ValueError("A planilha foi localizada, mas não contém equipamentos a partir da linha 3.")
+
+    return pd.DataFrame(criterios), avisos
+
+
+def converter_numero_certificado(texto):
+    valor = str(texto).strip().replace(" ", "")
+    if "," in valor:
+        valor = valor.replace(".", "").replace(",", ".")
+    return float(valor)
+
+
+def limite_numerico_criterio(valor):
+    if valor is None or isinstance(valor, bool):
+        return None
+    if isinstance(valor, (int, float)):
+        return float(valor) if math.isfinite(float(valor)) else None
+    try:
+        return converter_numero_certificado(valor)
+    except ValueError:
+        return None
+
+
+def parsear_linha_medicao_certificado(linha):
+    valores = linha.split()
+    if len(valores) != 6:
+        return None
+    try:
+        numeros = [converter_numero_certificado(valor) for valor in valores[:5]]
+        veff = (
+            float("inf")
+            if chave_coluna(valores[5]) in {"INFINITO", "INF"} or valores[5] == "∞"
+            else converter_numero_certificado(valores[5])
+        )
+    except ValueError:
+        return None
+    return {
+        "Valor indicado": numeros[0],
+        "Valor de referência": numeros[1],
+        "Correção": numeros[2],
+        "Fator k": numeros[3],
+        "Incerteza": numeros[4],
+        "Veff": veff,
+    }
+
+
+def extrair_unidade(texto):
+    if texto is None:
+        return ""
+    unidades = (
+        r"(%|mm|cm|km|um|µm|inches|inch|in|kg|mg|g|mpa|kpa|bar|db|"
+        r"khz|mhz|hz|mv|v|ma|a|rpm|min|h|s|n|m)"
+    )
+    correspondencia = re.search(
+        rf"(?<![a-z]){unidades}(?![a-z])",
+        str(texto),
+        flags=re.IGNORECASE,
+    )
+    return correspondencia.group(1).casefold() if correspondencia else ""
+
+
+def localizar_criterio_certificado(equipamento, tipo, criterios):
+    equipamento_normalizado = chave_coluna(equipamento)
+    nomes_criterios = criterios["Equipamento"].fillna("").astype(str)
+    indices_exatos = [
+        indice
+        for indice, nome in nomes_criterios.items()
+        if chave_coluna(nome) == equipamento_normalizado
+    ]
+    if len(indices_exatos) == 1:
+        return criterios.loc[indices_exatos[0]], "nome exato"
+    if len(indices_exatos) > 1:
+        return None, "há mais de um critério com o mesmo nome"
+
+    indices_candidatos = [
+        indice
+        for indice, nome in nomes_criterios.items()
+        if equipamento_normalizado in chave_coluna(nome)
+    ]
+    tipo_normalizado = chave_coluna(tipo)
+    if "ANAL" in tipo_normalizado:
+        indices_candidatos = [
+            indice
+            for indice in indices_candidatos
+            if "DIGITAL" not in chave_coluna(nomes_criterios.loc[indice])
+        ]
+    elif "DIGITAL" in tipo_normalizado:
+        indices_candidatos = [
+            indice
+            for indice in indices_candidatos
+            if "DIGITAL" in chave_coluna(nomes_criterios.loc[indice])
+        ]
+
+    if len(indices_candidatos) == 1:
+        return criterios.loc[indices_candidatos[0]], (
+            f"objeto '{equipamento}' associado pelo tipo '{tipo}'"
+        )
+    if indices_candidatos:
+        alternativas = ", ".join(
+            str(nomes_criterios.loc[indice]) for indice in indices_candidatos
+        )
+        return None, f"associação ambígua entre: {alternativas}"
+
+    alternativas = get_close_matches(
+        equipamento_normalizado,
+        [chave_coluna(nome) for nome in nomes_criterios if nome.strip()],
+        n=3,
+        cutoff=0.45,
+    )
+    if alternativas:
+        nomes_sugeridos = [
+            str(nome)
+            for nome in nomes_criterios
+            if chave_coluna(nome) in alternativas
+        ]
+        return None, "possíveis critérios: " + ", ".join(nomes_sugeridos)
+    return None, "equipamento não encontrado na lista de critérios"
+
+
+def analisar_certificado_pdf(arquivo, criterios):
+    nome_arquivo = str(arquivo.name or "PDF sem nome")
+    conteudo = arquivo.getvalue()
+    if len(conteudo) > MAX_CERTIFICATE_FILE_MB * 1024 * 1024:
+        return {
+            "Arquivo": nome_arquivo,
+            "Resultado": "Não analisado — arquivo excede o limite individual",
+            "Equipamento": "",
+            "Tipo": "",
+            "Faixa nominal": "",
+            "Unidade": "",
+            "Critério aplicado": "",
+            "Identificação": "",
+            "Certificado": "",
+            "Medições extraídas": 0,
+            "Detalhe": f"Limite individual: {MAX_CERTIFICATE_FILE_MB} MB.",
+        }, pd.DataFrame()
+
+    try:
+        pdf = PdfReader(io.BytesIO(conteudo), strict=True)
+        if pdf.is_encrypted:
+            return {
+                "Arquivo": nome_arquivo,
+                "Resultado": "Não analisado — PDF protegido por senha",
+                "Equipamento": "",
+                "Tipo": "",
+                "Faixa nominal": "",
+                "Unidade": "",
+                "Critério aplicado": "",
+                "Identificação": "",
+                "Certificado": "",
+                "Medições extraídas": 0,
+                "Detalhe": "Remova a proteção ou envie uma cópia autorizada sem senha.",
+            }, pd.DataFrame()
+        if len(pdf.pages) > MAX_CERTIFICATE_PAGES:
+            return {
+                "Arquivo": nome_arquivo,
+                "Resultado": "Não analisado — PDF excede o limite de páginas",
+                "Equipamento": "",
+                "Tipo": "",
+                "Faixa nominal": "",
+                "Unidade": "",
+                "Critério aplicado": "",
+                "Identificação": "",
+                "Certificado": "",
+                "Medições extraídas": 0,
+                "Detalhe": f"Limite: {MAX_CERTIFICATE_PAGES} páginas por arquivo.",
+            }, pd.DataFrame()
+
+        paginas = []
+        total_caracteres = 0
+        for pagina in pdf.pages:
+            texto_pagina = pagina.extract_text() or ""
+            total_caracteres += len(texto_pagina)
+            if total_caracteres > MAX_CERTIFICATE_TEXT_CHARS:
+                return {
+                    "Arquivo": nome_arquivo,
+                    "Resultado": "Não analisado — extração excedeu o limite de texto",
+                    "Equipamento": "",
+                    "Tipo": "",
+                    "Faixa nominal": "",
+                    "Unidade": "",
+                    "Critério aplicado": "",
+                    "Identificação": "",
+                    "Certificado": "",
+                    "Medições extraídas": 0,
+                    "Detalhe": (
+                        f"Limite: {MAX_CERTIFICATE_TEXT_CHARS:,} caracteres extraídos."
+                    ),
+                }, pd.DataFrame()
+            paginas.append(texto_pagina)
+    except (PdfReadError, ValueError, OSError, NotImplementedError) as erro:
+        return {
+            "Arquivo": nome_arquivo,
+            "Resultado": "Não analisado — falha na leitura do PDF",
+            "Equipamento": "",
+            "Tipo": "",
+            "Faixa nominal": "",
+            "Unidade": "",
+            "Critério aplicado": "",
+            "Identificação": "",
+            "Certificado": "",
+            "Medições extraídas": 0,
+            "Detalhe": str(erro),
+        }, pd.DataFrame()
+
+    texto = "\n".join(paginas)
+    if not texto.strip():
+        return {
+            "Arquivo": nome_arquivo,
+            "Resultado": "Revisão necessária — não foi possível extrair texto",
+            "Equipamento": "",
+            "Tipo": "",
+            "Faixa nominal": "",
+            "Unidade": "",
+            "Critério aplicado": "",
+            "Identificação": "",
+            "Certificado": "",
+            "Medições extraídas": 0,
+            "Detalhe": "O PDF pode ser digitalizado como imagem; OCR não está habilitado.",
+        }, pd.DataFrame()
+
+    padroes_campos = {
+        "Equipamento": r"(?im)^\s*Objeto\s+da\s+calibra[^\r\n:]{0,12}:\s*(.+?)\s*$",
+        "Tipo": r"(?im)^\s*Tipo\s*:\s*([^\s\r\n]+)",
+        "Faixa nominal": r"(?im)^\s*Faixa\s+nominal\s*:\s*([^\s\r\n]+(?:\s*[^\s\r\n]+)?)",
+        "Unidade": r"(?i)RESULTADOS\s*\(\s*([^)]+)\s*\)",
+        "Identificação": r"(?im)^\s*Identifica[^\r\n:]{0,12}:\s*([A-Z]\s*\d[\d./_-]*|[A-Z0-9][A-Z0-9./_-]*)",
+        "Certificado": r"(?im)^\s*N[^\d\r\n]{0,5}(\d{4,}-\d+)\s*$",
+    }
+    campos = {}
+    for nome, padrao in padroes_campos.items():
+        correspondencia = re.search(padrao, texto)
+        campos[nome] = correspondencia.group(1).strip() if correspondencia else ""
+    campos["Identificação"] = re.sub(r"\s+", "", campos["Identificação"])
+    linhas_medicao = []
+    inicio_resultados = re.search(r"(?i)RESULTADOS\s*\(", texto)
+    fim_resultados = re.search(
+        r"(?i)VALORES\s+M.{0,5}XIMOS\s+OBTIDOS",
+        texto,
+    )
+    if inicio_resultados:
+        secao_resultados = texto[
+            inicio_resultados.end() : fim_resultados.start()
+            if fim_resultados and fim_resultados.start() > inicio_resultados.end()
+            else len(texto)
+        ]
+        for linha in secao_resultados.splitlines():
+            medicao = parsear_linha_medicao_certificado(linha)
+            if medicao is not None:
+                linhas_medicao.append(medicao)
+
+    detalhe = []
+    resultado = "Revisão necessária — aprovação/reprovação ainda não determinada"
+    criterio_aplicado = ""
+    if not campos["Equipamento"]:
+        detalhe.append("não foi possível identificar o equipamento no certificado")
+    else:
+        criterio, forma_associacao = localizar_criterio_certificado(
+            campos["Equipamento"],
+            campos["Tipo"],
+            criterios,
+        )
+        if criterio is not None:
+            criterio_aplicado = str(criterio["Equipamento"])
+            detalhe.append(
+                f"critério '{criterio_aplicado}' associado por {forma_associacao}"
+            )
+            if criterio["Tipo de avaliação"] == "Visual / revisão humana":
+                resultado = "Revisão humana — critério visual"
+                detalhe.append(
+                    "Critério visual; sugiro avaliação do responsável."
+                )
+            elif not linhas_medicao:
+                detalhe.append(
+                    "não há medições numéricas suficientes para aplicar o critério"
+                )
+            elif not campos["Unidade"] or not extrair_unidade(
+                criterio["Observações"]
+            ):
+                resultado = "Revisão necessária — unidade ausente"
+                detalhe.append(
+                    "unidade de medição ausente no PDF ou na observação do critério"
+                )
+            elif extrair_unidade(campos["Unidade"]) != extrair_unidade(
+                criterio["Observações"]
+            ):
+                resultado = "Revisão necessária — unidades incompatíveis"
+                detalhe.append(
+                    f"unidade do PDF ({extrair_unidade(campos['Unidade'])}) "
+                    "difere da unidade do critério "
+                    f"({extrair_unidade(criterio['Observações'])})"
+                )
+            else:
+                limite_maximo = limite_numerico_criterio(criterio["Máximo (C)"])
+                limite_minimo = limite_numerico_criterio(criterio["Mínimo (D)"])
+                if limite_maximo is None or limite_minimo is None:
+                    detalhe.append(
+                        "um ou mais limites não são numéricos; avaliação automática "
+                        "interrompida para revisão"
+                    )
+                else:
+                    fora_dos_limites = []
+                    incerteza_indisponivel = []
+                    for medicao in linhas_medicao:
+                        correcao = medicao["Correção"]
+                        incerteza = medicao["Incerteza"]
+                        if not math.isfinite(incerteza) or incerteza < 0:
+                            medicao["Avaliação"] = "Revisão necessária"
+                            incerteza_indisponivel.append(correcao)
+                            continue
+
+                        limite_inferior_com_incerteza = correcao - incerteza
+                        limite_superior_com_incerteza = correcao + incerteza
+                        aprovada = (
+                            limite_minimo <= limite_inferior_com_incerteza
+                            and limite_superior_com_incerteza <= limite_maximo
+                        )
+                        medicao["Correção - U"] = limite_inferior_com_incerteza
+                        medicao["Correção + U"] = limite_superior_com_incerteza
+                        medicao["Limite mínimo"] = limite_minimo
+                        medicao["Limite máximo"] = limite_maximo
+                        medicao["Avaliação"] = (
+                            "Aprovada" if aprovada else "Reprovada"
+                        )
+                        if not aprovada:
+                            fora_dos_limites.append(
+                                (
+                                    correcao < limite_minimo
+                                    or correcao > limite_maximo,
+                                    correcao,
+                                )
+                            )
+                    if fora_dos_limites:
+                        correcoes_fora = sum(
+                            correcao_fora for correcao_fora, _ in fora_dos_limites
+                        )
+                        resultado = "Reprovado — Correção ± U fora dos limites"
+                        detalhe.append(
+                            f"{len(fora_dos_limites)} medição(ões) não atendem ao "
+                            f"intervalo [{limite_minimo:g}, {limite_maximo:g}] após "
+                            "considerar U"
+                        )
+                        if correcoes_fora:
+                            detalhe.append(
+                                f"{correcoes_fora} correção(ões) centrais já estão "
+                                "fora dos limites"
+                            )
+                    elif incerteza_indisponivel:
+                        resultado = "Revisão necessária — incerteza U indisponível"
+                        detalhe.append(
+                            f"não foi possível validar U em "
+                            f"{len(incerteza_indisponivel)} medição(ões)"
+                        )
+                    else:
+                        resultado = "Aprovado — Correção ± U dentro dos limites"
+                        detalhe.append(
+                            f"todas as faixas Correção ± U estão dentro de "
+                            f"[{limite_minimo:g}, {limite_maximo:g}]"
+                        )
+                    detalhe.append(
+                        "decisão exige que Correção ± U permaneça integralmente "
+                        "dentro dos limites C/D"
+                    )
+        else:
+            detalhe.append(forma_associacao)
+
+    if not campos["Identificação"]:
+        detalhe.append("identificação do instrumento não foi localizada")
+    if not campos["Certificado"]:
+        detalhe.append("número do certificado não foi localizado")
+    if not linhas_medicao:
+        detalhe.append(
+            "nenhuma linha de medição compatível foi extraída; conferir manualmente"
+        )
+    return {
+        "Arquivo": nome_arquivo,
+        "Resultado": resultado,
+        "Equipamento": campos["Equipamento"],
+        "Tipo": campos["Tipo"],
+        "Faixa nominal": campos["Faixa nominal"],
+        "Unidade": campos["Unidade"],
+        "Critério aplicado": criterio_aplicado,
+        "Identificação": campos["Identificação"],
+        "Certificado": campos["Certificado"],
+        "Medições extraídas": len(linhas_medicao),
+        "Detalhe": "; ".join(detalhe),
+    }, pd.DataFrame(linhas_medicao)
+
+
+def analisar_lote_certificados(arquivos, criterios):
+    if not arquivos:
+        return pd.DataFrame(), {}
+
+    if len(arquivos) > MAX_CERTIFICATE_FILES:
+        return (
+            pd.DataFrame(
+                [
+                    {
+                        "Arquivo": arquivo.name,
+                        "Resultado": "Lote não analisado — quantidade máxima excedida",
+                        "Equipamento": "",
+                        "Tipo": "",
+                        "Faixa nominal": "",
+                        "Unidade": "",
+                        "Critério aplicado": "",
+                        "Identificação": "",
+                        "Certificado": "",
+                        "Medições extraídas": 0,
+                        "Detalhe": (
+                            f"Envie no máximo {MAX_CERTIFICATE_FILES} PDFs por lote."
+                        ),
+                    }
+                    for arquivo in arquivos
+                ]
+            ),
+            {},
+        )
+
+    tamanho_lote = sum(arquivo.size for arquivo in arquivos)
+    if tamanho_lote > MAX_CERTIFICATE_BATCH_MB * 1024 * 1024:
+        return (
+            pd.DataFrame(
+                [
+                    {
+                        "Arquivo": arquivo.name,
+                        "Resultado": "Lote não analisado — tamanho total excedido",
+                        "Equipamento": "",
+                        "Tipo": "",
+                        "Faixa nominal": "",
+                        "Unidade": "",
+                        "Critério aplicado": "",
+                        "Identificação": "",
+                        "Certificado": "",
+                        "Medições extraídas": 0,
+                        "Detalhe": (
+                            f"Limite total do lote: {MAX_CERTIFICATE_BATCH_MB} MB."
+                        ),
+                    }
+                    for arquivo in arquivos
+                ]
+            ),
+            {},
+        )
+
+    resultados = []
+    detalhes = {}
+    for indice, arquivo in enumerate(arquivos, start=1):
+        resultado, medicoes = analisar_certificado_pdf(arquivo, criterios)
+        resultados.append(resultado)
+        detalhes[f"{indice}. {arquivo.name}"] = medicoes
+    return pd.DataFrame(resultados), detalhes
 
 
 def validar_colunas_forms(df):
@@ -1102,34 +1712,138 @@ with st.container(border=True):
             "Ações da Qualidade",
             "Custos da não Qualidade",
             "Organograma Semanal",
+            "Certificados de Calibração",
         ],
         key="tipo_painel",
     )
-    configuracao_upload = {
-        "Ações da Qualidade": (
-            "Carregue a planilha de dados",
-            ["csv", "txt", "xlsx", "xlsm"],
-            "arquivo_forms",
-        ),
-        "Custos da não Qualidade": (
-            "Carregue a planilha de custos da não qualidade",
-            ["xlsx", "xlsm"],
-            "arquivo_custos",
-        ),
-        "Organograma Semanal": (
-            "Carregue a planilha do organograma semanal",
-            ["xlsx", "xlsm", "xlsb"],
-            "arquivo_organograma",
-        ),
-    }
-    rotulo_upload, extensoes_upload, chave_upload = configuracao_upload[tipo_painel]
-    arquivo_usuario = st.file_uploader(
-        rotulo_upload,
-        type=extensoes_upload,
-        key=chave_upload,
-    )
+    arquivo_usuario = None
+    if tipo_painel == "Certificados de Calibração":
+        arquivo_criterios = st.file_uploader(
+            "Carregue a planilha de critérios de calibração",
+            type=["xlsx", "xlsm"],
+            key="arquivo_criterios_calibracao",
+        )
+        arquivo_certificado = st.file_uploader(
+            "Carregue até 5 certificados de calibração em PDF",
+            type=["pdf"],
+            accept_multiple_files=True,
+            max_upload_size=MAX_CERTIFICATE_FILE_MB,
+            help=(
+                f"Processamento sequencial; até {MAX_CERTIFICATE_FILES} arquivos, "
+                f"{MAX_CERTIFICATE_FILE_MB} MB por PDF e "
+                f"{MAX_CERTIFICATE_BATCH_MB} MB por lote."
+            ),
+            key="arquivo_certificado_calibracao",
+        )
+    else:
+        configuracao_upload = {
+            "Ações da Qualidade": (
+                "Carregue a planilha de dados",
+                ["csv", "txt", "xlsx", "xlsm"],
+                "arquivo_forms",
+            ),
+            "Custos da não Qualidade": (
+                "Carregue a planilha de custos da não qualidade",
+                ["xlsx", "xlsm"],
+                "arquivo_custos",
+            ),
+            "Organograma Semanal": (
+                "Carregue a planilha do organograma semanal",
+                ["xlsx", "xlsm", "xlsb"],
+                "arquivo_organograma",
+            ),
+        }
+        rotulo_upload, extensoes_upload, chave_upload = configuracao_upload[tipo_painel]
+        arquivo_usuario = st.file_uploader(
+            rotulo_upload,
+            type=extensoes_upload,
+            key=chave_upload,
+        )
 
-if tipo_painel == "Custos da não Qualidade":
+if tipo_painel == "Certificados de Calibração":
+    st.subheader("Analisador de certificados de calibração")
+    df_criterios = None
+    if arquivo_criterios is None:
+        st.info(
+            "Carregue o Excel de critérios para validar a estrutura e consultar os "
+            "limites de aceitação."
+        )
+    else:
+        try:
+            df_criterios, avisos_criterios = ler_criterios_calibracao(arquivo_criterios)
+            with st.container(border=True):
+                st.success(
+                    f"✓ Critérios carregados: {len(df_criterios)} equipamento(s)"
+                )
+                if len(df_criterios) != 69:
+                    st.warning(
+                        f"⚠️ A lista contém {len(df_criterios)} equipamentos; "
+                        "o total de referência informado é 69."
+                    )
+                if avisos_criterios:
+                    st.warning(
+                        f"⚠️ {len(avisos_criterios)} critério(s) precisam de atenção."
+                    )
+                    with st.expander("Ver critérios que exigem atenção"):
+                        for aviso in avisos_criterios:
+                            st.write(f"- {aviso}")
+                st.dataframe(
+                    df_criterios,
+                    hide_index=True,
+                    use_container_width=True,
+                )
+        except (
+            ValueError,
+            KeyError,
+            TypeError,
+            OSError,
+            InvalidFileException,
+            zipfile.BadZipFile,
+        ) as erro:
+            df_criterios = None
+            st.error(f"Erro ao carregar os critérios de calibração: {erro}")
+
+    if not arquivo_certificado:
+        st.caption("Envie um ou mais PDFs para extrair os dados disponíveis.")
+    elif df_criterios is None:
+        st.warning(
+            "Os PDFs não foram analisados porque os critérios não puderam ser carregados."
+        )
+    else:
+        st.caption(
+            "Os arquivos são processados sequencialmente. Limites: "
+            f"{MAX_CERTIFICATE_FILES} PDFs por lote, "
+            f"{MAX_CERTIFICATE_FILE_MB} MB por arquivo, "
+            f"{MAX_CERTIFICATE_BATCH_MB} MB no total e "
+            f"{MAX_CERTIFICATE_PAGES} páginas por PDF."
+        )
+        df_resultados_pdf, detalhes_pdf = analisar_lote_certificados(
+            arquivo_certificado,
+            df_criterios,
+        )
+        st.dataframe(
+            df_resultados_pdf,
+            hide_index=True,
+            use_container_width=True,
+        )
+        for titulo, df_medicoes in detalhes_pdf.items():
+            with st.expander(f"Detalhes extraídos — {titulo}"):
+                if df_medicoes.empty:
+                    st.warning(
+                        "Não foi possível extrair uma tabela de medições confiável."
+                    )
+                else:
+                    st.dataframe(
+                        df_medicoes,
+                        hide_index=True,
+                        use_container_width=True,
+                    )
+        st.warning(
+            "A decisão considera Correção ± U frente aos limites C/D. "
+            "Equipamento sem associação inequívoca, critério visual, dado ilegível "
+            "ou limite não interpretável permanece em revisão."
+        )
+elif tipo_painel == "Custos da não Qualidade":
     if arquivo_usuario is not None:
         try:
             exibir_painel_custos(arquivo_usuario)
