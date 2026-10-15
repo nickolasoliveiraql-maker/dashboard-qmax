@@ -5,7 +5,6 @@ import re
 import unicodedata
 import zipfile
 from difflib import get_close_matches
-from pathlib import Path
 
 import openpyxl
 import pandas as pd
@@ -36,7 +35,77 @@ MAX_CERTIFICATE_FILE_MB = 10
 MAX_CERTIFICATE_BATCH_MB = 30
 MAX_CERTIFICATE_PAGES = 50
 MAX_CERTIFICATE_TEXT_CHARS = 1_000_000
-CALIBRATION_CRITERIA_FILE = Path(__file__).with_name("criterios_calibracao.xlsx")
+CRITERIOS_CALIBRACAO = (
+    ("Aquecedor", 10, 10, -10, "± 10% do ponto medido"),
+    ("Aquecedor arapuca", 10, 10, -10, "± 10% do ponto medido"),
+    ("Aquecedor Toaster Oven", 10, 10, -10, "± 10% do ponto medido"),
+    ("Balança", 1, 1, -1, "± 1% do ponto medido"),
+    ("Balança Ambulatorial", 5, 5, -5, "± 5% do ponto medido"),
+    ("Bip", "Visual/sonoro", "Visual/sonoro", None, "Visual/sonoro"),
+    ("Bloco Padrão", 0.002, 0.002, -0.002, "± 0,002mm"),
+    ("Cabine Audiométrica", 2, 2, -2, "± 2mm"),
+    ("Calibrador de Dosímetro", 3, 3, -3, "± 3db"),
+    ("Cálibre", 0.2, 0.2, -0.2, "± 0,2mm"),
+    ("Controlador de temperatura", 5, 5, -5, "± 5% do ponto medido ou 5ºC"),
+    ("Cronômetro", 10, 10, -10, "± 10s"),
+    ("Decibelímetro", 5, 5, -5, "± 5% Ponto medido"),
+    ("Dip Solder", 2, 2, -2, "± 2mm"),
+    ("Dispositivo Estanqueidade", 10, 10, -10, "± 10% Ponto medido"),
+    ("Dispositivo Medição", 0.01, 0.01, -0.01, "± 0,01mm"),
+    ("Dispositivo Padrão", 0.1, 0.1, -0.1, "± 0,1mm"),
+    ("Dosímetro", 3, 3, -3, "± 3db"),
+    ("Durometro HRC", 10, 10, -10, "± 10% do ponto medido"),
+    ("Escala Metálica", 1.5, 1.5, -1.5, "± 1,5mm"),
+    ("Esfigmomanômetro", 5, 5, -5, "+/- 5mmHg"),
+    ("Estufa", 5, 5, -5, "± 5°C"),
+    ("Extensiômetro", 1, 1, -1, "± 1 mm"),
+    ("Fonte Alta Tensão (Hi pot)", 10, 10, -10, "± 10% do ponto medido"),
+    ("HYPOT", 20, 20, -20, "± 20% do ponto medido"),
+    ("HYPOT III", 20, 20, -20, "± 20% do ponto medido"),
+    ("leak master", 0.33, 0.33, None, "0,33Sccm e KPA 5% do ponto medido"),
+    ("Lump Neck (Detector de Falha)", 5, 5, -5, "± 5% Do ponto medido"),
+    ("Lupa de medição", 0.1, 0.1, -0.1, "± 0.1mm"),
+    ("Luximetro", 5, 5, -5, "± 5% do ponto medido"),
+    ("Manômetro", 0.5, 0.5, -0.5, "± 0,5bar,  0,51Kgf, 5% do ponto medido"),
+    ("Manômetro (Padrão)", 5, 5, -5, "± 5% do ponto medido"),
+    ("Máquina de Tração", 5, 5, -5, "± 5% ponto medido / < 50mm/min."),
+    ("Máquina de Tração", 5, 5, -5, "± 5% Final de escala / < 50mm/min."),
+    ("Massa Padrão", 1, 1, -1, "± 1% da massa"),
+    ("Medidor de Diametro", 5, 5, -5, "± 5% Do ponto medido"),
+    ("Medidor de Diametro", 5, 5, -5, "± 5% final de escala"),
+    ("Medidor de Gás", 1, 1, -1, "± 1% do ponto medido"),
+    ("Medidor de Vazão", 0.33, 0.33, None, "0,33Sccm e KPA 5% do ponto medido"),
+    ("Megohmetro", 10, 10, 10, "± 10% do ponto medido"),
+    ("Metrador", 5, 5, -5, "± 5% do ponto medido"),
+    ("Micrômetro", 0.01, 0.01, -0.01, "± 0,01mm"),
+    ("Micrômetro de Face", 0.01, 0.01, -0.01, "± 0,01mm"),
+    ("Micrômetro Digital", 0.01, 0.01, -0.01, "± 0,01mm"),
+    ("Microscópio", 0.02, 0.02, -0.02, "± 0,02mm"),
+    ("Mufla", 10, 10, -10, "± 10°C"),
+    ("Multimetro", 10, 10, -10, "± 10%  do ponto medido"),
+    ("Ohmimetro", 10, 10, -10, "± 10% do ponto medido"),
+    ("Paquímetro", 0.03, 0.03, -0.03, "± 0,03mm"),
+    ("Parafusadeira", 10, 10, -10, "± 10 % do Ponto medido."),
+    ("Phmetro", 0.15, 0.15, -0.15, "± 0,15pH"),
+    ("Pipeta Graduada", 2, 2, -2, "± 2% do ponto medido"),
+    ("Ponte Kelvin", 3, 3, -3, "± 3mΩ e 0,3ohms "),
+    ("Projetor de Perfil", 0.005, 0.005, -0.005, "± 0,005mm / 0°30' / 5% de X e de Y"),
+    ("Relógio comparador (medidor de altura)", 0.015, 0.015, -0.015, "± 0.015mm"),
+    ("Revolver p/ Presilha", "Visual", "Visual", None, "Visual"),
+    ("Spark Tester", 5, 5, -5, "± 5% do ponto medido"),
+    ("Suporte Dinamometro", 1, 1, "<1", "< 1 seg."),
+    ("Tensiômetro", 3, 3, -3, "± 3% do ponto medido"),
+    ("Termohigrometro Digital", 5, 5, -5, "± 5ºC Do Ponto Medido"),
+    ("Termômetro", 5, 5, -5, "± 5ºC Do Ponto Medido"),
+    ("Termômetro de Imersão", 5, 5, -5, "± 5ºC Do Ponto Medido"),
+    ("Termômetro de Imersão (Padrão)", 5, 5, -5, "± 5ºC Do Ponto Medido"),
+    ("Termopar J", 5, 5, -5, "± 5ºC Do Ponto Medido"),
+    ("Torquímetro", 10, 10, -10, "± 10% do ponto medido"),
+    ("Trena Digital (Padrão)", 1, 1, -1, "± 1mm"),
+    ("Trena Metálica", 1.5, 1.5, -1.5, "± 1,5mm"),
+    ("Válvula de Segurança", 0.5, 0.5, -0.5, "± 0,5bar ou 0,51Kgf"),
+    ("Dinamometro Ambulatorial", 5, 5, -5, "± 5% do ponto medido"),
+)
 
 st.markdown(
     """
@@ -364,158 +433,92 @@ def limite_ausente(valor):
 
 
 def ler_criterios_calibracao():
-    if not CALIBRATION_CRITERIA_FILE.is_file():
-        raise FileNotFoundError(
-            f"Arquivo interno de critérios não encontrado: {CALIBRATION_CRITERIA_FILE.name}."
-        )
+    criterios = []
+    avisos = []
 
-    conteudo = CALIBRATION_CRITERIA_FILE.read_bytes()
-    workbook = openpyxl.load_workbook(
-        io.BytesIO(conteudo),
-        read_only=True,
-        data_only=True,
-    )
-    workbook_formulas = openpyxl.load_workbook(
-        io.BytesIO(conteudo),
-        read_only=True,
-        data_only=False,
-    )
-    try:
-        worksheet = next(
-            (
-                sheet
-                for sheet in workbook.worksheets
-                if chave_coluna(sheet["A2"].value) == "EQUIPAMENTO"
-                and chave_coluna(sheet["C2"].value).startswith("MAX")
-                and chave_coluna(sheet["D2"].value).startswith("MIN")
-            ),
-            None,
+    def limite_numerico(valor):
+        if isinstance(valor, bool) or valor is None:
+            return None
+        if isinstance(valor, (int, float)):
+            return float(valor) if math.isfinite(float(valor)) else None
+        texto = str(valor).strip().replace(",", ".")
+        try:
+            numero = float(texto)
+            return numero if math.isfinite(numero) else None
+        except ValueError:
+            return None
+
+    def limite_comparador_valido(valor):
+        if not isinstance(valor, str):
+            return False
+        return re.fullmatch(
+            r"(?:<=|>=|<|>|≤|≥)\s*-?\d+(?:[.,]\d+)?",
+            valor.strip(),
+        ) is not None
+
+    for numero_linha, registro in enumerate(CRITERIOS_CALIBRACAO, start=3):
+        equipamento, criterio, limite_maximo, limite_minimo, observacoes = registro
+        avaliacao_visual = parece_criterio_nao_numerico(
+            criterio,
+            limite_maximo,
+            limite_minimo,
+            observacoes,
         )
-        if worksheet is None:
-            raise ValueError(
-                "Não encontrei uma aba com 'Equipamento' em A2, máximo em C2 e mínimo em D2."
+        if avaliacao_visual:
+            avisos.append(
+                f"Linha {numero_linha} — {equipamento}: critério visual/sonoro; "
+                "sugiro avaliação do responsável."
             )
-
-        worksheet_formulas = workbook_formulas[worksheet.title]
-        criterios = []
-        avisos = []
-
-        def limite_numerico(valor):
-            if isinstance(valor, bool) or valor is None:
-                return None
-            if isinstance(valor, (int, float)):
-                return float(valor) if math.isfinite(float(valor)) else None
-            texto = str(valor).strip().replace(",", ".")
-            try:
-                numero = float(texto)
-                return numero if math.isfinite(numero) else None
-            except ValueError:
-                return None
-
-        def limite_comparador_valido(valor):
-            if not isinstance(valor, str):
-                return False
-            return re.fullmatch(
-                r"(?:<=|>=|<|>|≤|≥)\s*-?\d+(?:[.,]\d+)?",
-                valor.strip(),
-            ) is not None
-
-        for numero_linha in range(3, worksheet.max_row + 1):
-            equipamento = worksheet.cell(numero_linha, 1).value
-            if equipamento is None or not str(equipamento).strip():
-                continue
-
-            criterio = worksheet.cell(numero_linha, 2).value
-            limite_maximo = worksheet.cell(numero_linha, 3).value
-            limite_minimo = worksheet.cell(numero_linha, 4).value
-            observacoes = worksheet.cell(numero_linha, 5).value
-            if limite_ausente(limite_maximo):
-                limite_maximo = None
-            if limite_ausente(limite_minimo):
-                limite_minimo = None
-            formulas_sem_cache = [
-                letra
-                for coluna, letra in [(2, "B"), (3, "C"), (4, "D"), (5, "E")]
-                if worksheet_formulas.cell(numero_linha, coluna).data_type == "f"
-                and worksheet.cell(numero_linha, coluna).value is None
+        elif limite_ausente(limite_maximo):
+            avisos.append(
+                f"Linha {numero_linha} — {equipamento}: máximo (C) não informado; "
+                "não será presumido."
+            )
+        else:
+            limites_textuais = [
+                nome_limite
+                for nome_limite, valor in [
+                    ("máximo (C)", limite_maximo),
+                    ("mínimo (D)", limite_minimo),
+                ]
+                if not limite_ausente(valor)
+                and limite_numerico(valor) is None
+                and not limite_comparador_valido(valor)
             ]
-
-            avaliacao_visual = parece_criterio_nao_numerico(
-                criterio,
-                limite_maximo,
-                limite_minimo,
-                observacoes,
-            )
-            if formulas_sem_cache:
+            if limites_textuais:
                 avisos.append(
-                    f"Linha {numero_linha} — {equipamento}: fórmula sem valor calculado "
-                    f"em {', '.join(formulas_sem_cache)}."
-                )
-            elif avaliacao_visual:
-                avisos.append(
-                    f"Linha {numero_linha} — {equipamento}: critério visual/sonoro; "
-                    "sugiro avaliação do responsável."
-                )
-            elif limite_maximo is None:
-                avisos.append(
-                    f"Linha {numero_linha} — {equipamento}: máximo (C) não informado; "
-                    "não será presumido."
+                    f"Linha {numero_linha} — {equipamento}: conteúdo não numérico "
+                    f"em {' e '.join(limites_textuais)}; requer revisão."
                 )
             else:
-                limites_textuais = [
-                    nome_limite
-                    for nome_limite, valor in [
-                        ("máximo (C)", limite_maximo),
-                        ("mínimo (D)", limite_minimo),
-                    ]
-                    if valor is not None
-                    if limite_numerico(valor) is None
-                    and not limite_comparador_valido(valor)
-                ]
-                if limites_textuais:
+                maximo = limite_numerico(limite_maximo)
+                minimo = limite_numerico(limite_minimo)
+                if maximo is not None and minimo is not None and minimo > maximo:
                     avisos.append(
-                        f"Linha {numero_linha} — {equipamento}: conteúdo não numérico "
-                        f"em {' e '.join(limites_textuais)}; requer revisão."
+                        f"Linha {numero_linha} — {equipamento}: o mínimo excede o "
+                        "máximo; confirme os limites antes de avaliar."
                     )
-                else:
-                    maximo = limite_numerico(limite_maximo)
-                    minimo = limite_numerico(limite_minimo)
-                    if maximo is not None and minimo is not None and minimo > maximo:
-                        avisos.append(
-                            f"Linha {numero_linha} — {equipamento}: o mínimo excede o "
-                            "máximo; confirme os limites antes de avaliar."
-                        )
-                    elif maximo is not None and minimo is None:
-                        avisos.append(
-                            f"Linha {numero_linha} — {equipamento}: mínimo (D) não "
-                            "informado; será considerado somente o máximo (C)."
-                        )
+                elif maximo is not None and limite_ausente(limite_minimo):
+                    avisos.append(
+                        f"Linha {numero_linha} — {equipamento}: mínimo (D) não "
+                        "informado; será considerado somente o máximo (C)."
+                    )
 
-            criterios.append(
-                {
-                    "Linha no Excel": numero_linha,
-                    "Equipamento": str(equipamento).strip(),
-                    "Critério": criterio,
-                    "Máximo (C)": limite_maximo,
-                    "Mínimo (D)": limite_minimo,
-                    "Observações": observacoes,
-                    "Tipo de avaliação": (
-                        "Visual/sonoro / revisão humana"
-                        if avaliacao_visual
-                        else (
-                            "Revisão necessária / fórmula sem valor calculado"
-                            if formulas_sem_cache
-                            else "Limites / confirmar no PDF"
-                        )
-                    ),
-                }
-            )
-    finally:
-        workbook.close()
-        workbook_formulas.close()
-
-    if not criterios:
-        raise ValueError("A planilha foi localizada, mas não contém equipamentos a partir da linha 3.")
+        criterios.append(
+            {
+                "Linha no Excel": numero_linha,
+                "Equipamento": equipamento,
+                "Critério": criterio,
+                "Máximo (C)": limite_maximo,
+                "Mínimo (D)": limite_minimo,
+                "Observações": observacoes,
+                "Tipo de avaliação": (
+                    "Visual/sonoro / revisão humana"
+                    if avaliacao_visual
+                    else "Limites / confirmar no PDF"
+                ),
+            }
+        )
 
     return pd.DataFrame(criterios), avisos
 
