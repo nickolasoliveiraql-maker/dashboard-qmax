@@ -1,0 +1,101 @@
+import inspect
+import sqlite3
+import tempfile
+import unittest
+from pathlib import Path
+
+import pandas as pd
+
+import database.connection as database
+from database.connection import carregar_dataframe, inicializar_banco, salvar_dataframe
+
+
+class DatabasePersistenceTests(unittest.TestCase):
+    def setUp(self):
+        self.temp_dir = tempfile.TemporaryDirectory()
+        self.database_path = Path(self.temp_dir.name) / "qualidade.db"
+        self.database_path_original = database.DATABASE_PATH
+        database.DATABASE_PATH = self.database_path
+        inicializar_banco(self.database_path)
+
+    def tearDown(self):
+        database.DATABASE_PATH = self.database_path_original
+        self.temp_dir.cleanup()
+
+    def test_initializes_both_history_tables(self):
+        connection = sqlite3.connect(self.database_path)
+        try:
+            tables = {
+                row[0]
+                for row in connection.execute(
+                    "SELECT name FROM sqlite_master WHERE type='table'"
+                )
+            }
+        finally:
+            connection.close()
+        self.assertTrue({"acoes_qualidade", "custos_qualidade"}.issubset(tables))
+
+    def test_save_function_accepts_exactly_three_arguments(self):
+        self.assertEqual(
+            list(inspect.signature(salvar_dataframe).parameters),
+            ["tabela", "dataframe", "nome_arquivo"],
+        )
+
+    def test_appends_rows_and_preserves_numeric_values(self):
+        first_upload = pd.DataFrame({"Projeto": ["A"], "Valor": [12.5]})
+        second_upload = pd.DataFrame({"Projeto": ["B"], "Valor": [7.0]})
+
+        self.assertEqual(
+            salvar_dataframe(
+                "custos_qualidade",
+                first_upload,
+                "custos.xlsx",
+            ),
+            1,
+        )
+        salvar_dataframe(
+            "custos_qualidade",
+            second_upload,
+            "custos-2.xlsx",
+        )
+
+        history = carregar_dataframe("custos_qualidade")
+        self.assertEqual(history["Projeto"].tolist(), ["A", "B"])
+        self.assertEqual(history["Valor"].tolist(), [12.5, 7.0])
+        self.assertEqual(
+            history["origem_arquivo"].tolist(),
+            ["custos.xlsx", "custos-2.xlsx"],
+        )
+
+    def test_adds_new_columns_without_losing_existing_history(self):
+        salvar_dataframe(
+            "acoes_qualidade",
+            pd.DataFrame({"Status": ["Aberto"]}),
+            "acoes.xlsx",
+        )
+        salvar_dataframe(
+            "acoes_qualidade",
+            pd.DataFrame({"Status": ["Concluído"], "Mês": ["Outubro"]}),
+            "acoes-outubro.xlsx",
+        )
+
+        history = carregar_dataframe("acoes_qualidade")
+        self.assertEqual(history["Status"].tolist(), ["Aberto", "Concluído"])
+        self.assertTrue(pd.isna(history.loc[0, "Mês"]))
+        self.assertEqual(history.loc[1, "Mês"], "Outubro")
+        self.assertEqual(
+            history["origem_arquivo"].tolist(),
+            ["acoes.xlsx", "acoes-outubro.xlsx"],
+        )
+
+    def test_rejects_internal_column_names(self):
+        with self.assertRaisesRegex(ValueError, "reservados"):
+            salvar_dataframe(
+                "acoes_qualidade",
+                pd.DataFrame({"__qmax_id": [1]}),
+                "acoes.xlsx",
+            )
+
+
+if __name__ == "__main__":
+    unittest.main()

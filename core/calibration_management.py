@@ -2,11 +2,11 @@ from __future__ import annotations
 
 from datetime import date, datetime, timedelta
 from io import BytesIO
+import hashlib
 import logging
 import re
 import unicodedata
 import warnings
-from collections import Counter
 from typing import Any, Iterable
 
 import openpyxl
@@ -20,6 +20,27 @@ from pypdf.generic import (
     DecodedStreamObject,
     DictionaryObject,
     NameObject,
+)
+from sqlalchemy.exc import SQLAlchemyError
+
+from database.calibration_store import (
+    PAPEIS_AUDITORIA,
+    PERFIS_USUARIO,
+    alterar_perfil_usuario,
+    aprovar_solicitacao,
+    autenticar_usuario,
+    carregar_auditoria_alteracoes,
+    carregar_auditoria_eventos,
+    carregar_equipamentos,
+    carregar_historico_equipamento,
+    criar_usuario,
+    exportar_dataframe_csv,
+    exportar_dataframe_excel,
+    importar_equipamentos,
+    listar_usuarios,
+    normalizar_codigo,
+    rejeitar_solicitacao,
+    usuario_ativo,
 )
 
 
@@ -92,6 +113,24 @@ ROTULOS_COLUNAS = {
 }
 STATUS_CALIBRACAO = ("VENCIDO", "A VENCER", "NO PRAZO", "SEM PRÓXIMA CALIBRAÇÃO")
 STATUS_INATIVOS = {"RETIRADO DE USO", "EXTRAVIADO"}
+CORES_STATUS_CALIBRACAO = {
+    "VENCIDO": "#e74c3c",
+    "A VENCER": "#f39c12",
+    "NO PRAZO": "#2ecc71",
+    "SEM PRÓXIMA CALIBRAÇÃO": "#95a5a6",
+}
+PALETA_GRAFICOS_CALIBRACAO = (
+    "#e99a2b",
+    "#4da3ff",
+    "#2ecc71",
+    "#b07ce8",
+    "#f06f68",
+    "#32c5c0",
+    "#f4cf58",
+    "#7189ff",
+    "#ed7db7",
+    "#9abf45",
+)
 
 
 class ErroEstruturaCalibracao(ValueError):
@@ -105,12 +144,6 @@ def _normalizar_cabecalho(valor: Any) -> str:
     texto = "".join(caractere for caractere in texto if not unicodedata.combining(caractere))
     texto = texto.replace("º", " ").replace("°", " ")
     return " ".join(re.sub(r"[^A-Z0-9]+", " ", texto.upper()).split())
-
-
-def normalizar_codigo(codigo: Any) -> str:
-    if codigo is None or pd.isna(codigo):
-        return ""
-    return re.sub(r"[\s-]+", "", str(codigo)).upper()
 
 
 def _indice_cabecalhos(valores: Iterable[Any]) -> dict[str, int]:
@@ -390,6 +423,11 @@ def carregar_calibracao(arquivo: Any) -> pd.DataFrame:
         ) from erro
 
 
+def importar_planilha_cal(arquivo: Any, usuario: str) -> dict[str, int]:
+    dataframe = carregar_calibracao(arquivo)
+    return importar_equipamentos(dataframe, usuario)
+
+
 def _valor_legivel(valor: Any) -> str:
     if valor is None or (not isinstance(valor, str) and pd.isna(valor)):
         return ""
@@ -413,6 +451,61 @@ def _top_contagens(dataframe: pd.DataFrame, coluna: str, top: int = 10) -> pd.Da
     )
     contagens = valores.value_counts().head(top).rename_axis(coluna).reset_index(name="Quantidade")
     return contagens.sort_values("Quantidade", ascending=True)
+
+
+def _figura_barras_categoricas(dataframe: pd.DataFrame, coluna: str) -> go.Figure:
+    figura = px.bar(
+        dataframe,
+        x="Quantidade",
+        y=coluna,
+        color=coluna,
+        orientation="h",
+        color_discrete_sequence=PALETA_GRAFICOS_CALIBRACAO,
+    )
+    figura.update_layout(
+        showlegend=False,
+        paper_bgcolor="rgba(0,0,0,0)",
+        plot_bgcolor="rgba(0,0,0,0)",
+        font_color="#f7f9fc",
+        margin=dict(l=20, r=20, t=20, b=20),
+    )
+    return figura
+
+
+def _figura_vencimentos_mensais(dataframe: pd.DataFrame) -> go.Figure:
+    vencimentos = dataframe.loc[
+        dataframe["Próxima Calibração"].notna(),
+        ["Próxima Calibração", "Status Calibração"],
+    ].copy()
+    vencimentos["Mês"] = (
+        vencimentos["Próxima Calibração"].dt.to_period("M").dt.to_timestamp()
+    )
+    mensal = (
+        vencimentos.groupby(["Mês", "Status Calibração"])
+        .size()
+        .rename("Equipamentos")
+        .reset_index()
+        .sort_values("Mês")
+    )
+    figura = px.line(
+        mensal,
+        x="Mês",
+        y="Equipamentos",
+        color="Status Calibração",
+        markers=True,
+        category_orders={"Status Calibração": list(STATUS_CALIBRACAO)},
+        color_discrete_map=CORES_STATUS_CALIBRACAO,
+    )
+    figura.update_layout(
+        paper_bgcolor="rgba(0,0,0,0)",
+        plot_bgcolor="rgba(0,0,0,0)",
+        font_color="#f7f9fc",
+        hovermode="x unified",
+        xaxis_title="Mês da próxima calibração",
+        yaxis_title="Quantidade de equipamentos",
+        legend_title_text="Status",
+    )
+    return figura
 
 
 def _exibir_kpi(coluna: Any, titulo: str, valor: Any, ajuda: str | None = None) -> None:
@@ -466,55 +559,34 @@ def gerar_dashboard_calibracao(dataframe: pd.DataFrame) -> None:
     por_fabricante = _top_contagens(dataframe, "Fabricante", 20)
     setor.write("Equipamentos por Setor")
     setor.plotly_chart(
-        px.bar(por_setor, x="Quantidade", y="Setor", orientation="h"),
+        _figura_barras_categoricas(por_setor, "Setor"),
         use_container_width=True,
     )
     fabricante.write("Equipamentos por Fabricante")
     fabricante.plotly_chart(
-        px.bar(por_fabricante, x="Quantidade", y="Fabricante", orientation="h"),
+        _figura_barras_categoricas(por_fabricante, "Fabricante"),
         use_container_width=True,
     )
 
-    vencimentos = dataframe.loc[
-        dataframe["Próxima Calibração"].notna(),
-        ["Próxima Calibração"],
-    ].copy()
+    vencimentos = dataframe.loc[dataframe["Próxima Calibração"].notna()]
     if vencimentos.empty:
         st.info("Não há datas de calibração disponíveis para o gráfico mensal.")
     else:
-        vencimentos["Mês"] = vencimentos["Próxima Calibração"].dt.to_period("M").dt.to_timestamp()
-        vencimentos = (
-            vencimentos.groupby("Mês")
-            .size()
-            .rename("Equipamentos")
-            .reset_index()
-            .sort_values("Mês")
-        )
         st.subheader("Vencimentos por Mês")
         st.plotly_chart(
-            px.bar(vencimentos, x="Mês", y="Equipamentos"),
+            _figura_vencimentos_mensais(dataframe),
             use_container_width=True,
         )
 
     extra_esquerda, extra_direita = st.columns(2)
     extra_esquerda.subheader("Top 10 Equipamentos por Tipo")
     extra_esquerda.plotly_chart(
-        px.bar(
-            _top_contagens(dataframe, "Descrição"),
-            x="Quantidade",
-            y="Descrição",
-            orientation="h",
-        ),
+        _figura_barras_categoricas(_top_contagens(dataframe, "Descrição"), "Descrição"),
         use_container_width=True,
     )
     extra_direita.subheader("Top 10 Setores com mais Equipamentos")
     extra_direita.plotly_chart(
-        px.bar(
-            _top_contagens(dataframe, "Setor"),
-            x="Quantidade",
-            y="Setor",
-            orientation="h",
-        ),
+        _figura_barras_categoricas(_top_contagens(dataframe, "Setor"), "Setor"),
         use_container_width=True,
     )
 
@@ -724,7 +796,7 @@ def gerar_relatorio_calibracao(dataframe: pd.DataFrame) -> None:
     )
     filtrado = dataframe.copy()
     if criterio in {"Vencidos", "A Vencer", "No Prazo"}:
-        filtrado = filtrado[filtrado["Status Calibração"] == criterio.upper()]
+        filtrado = _filtrar_status_relatorio(filtrado, criterio)
     elif criterio == "Por Setor":
         setor = st.selectbox(
             "Setor",
@@ -780,6 +852,20 @@ def gerar_relatorio_calibracao(dataframe: pd.DataFrame) -> None:
     )
 
 
+def _filtrar_status_relatorio(
+    dataframe: pd.DataFrame,
+    criterio: str,
+) -> pd.DataFrame:
+    status = {
+        "Vencidos": "VENCIDO",
+        "A Vencer": "A VENCER",
+        "No Prazo": "NO PRAZO",
+    }.get(criterio)
+    if status is None:
+        raise ValueError(f"Filtro de relatório desconhecido: {criterio}.")
+    return dataframe[dataframe["Status Calibração"] == status]
+
+
 def _gerar_tela_equipamentos(dataframe: pd.DataFrame) -> None:
     filtrado = _filtrar_equipamentos(dataframe, "equipamentos_cal")
     st.caption(f"{len(filtrado)} equipamento(s) encontrado(s).")
@@ -795,60 +881,512 @@ def _gerar_tela_equipamentos(dataframe: pd.DataFrame) -> None:
         "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
         key="exportar_equipamentos_cal",
     )
+    if dataframe.empty:
+        return
+    equipamentos_disponiveis = dataframe[
+        ["Nº Equipamento", "Descrição", "Código Normalizado"]
+    ].copy()
+    equipamentos_disponiveis["Opção"] = (
+        equipamentos_disponiveis["Nº Equipamento"].astype(str)
+        + " — "
+        + equipamentos_disponiveis["Descrição"].astype(str)
+    )
+    opcoes = dict(
+        zip(
+            equipamentos_disponiveis["Opção"],
+            equipamentos_disponiveis["Código Normalizado"],
+        )
+    )
+    escolha = st.selectbox(
+        "Abrir equipamento para ver detalhes e histórico",
+        list(opcoes),
+        key="equipamento_cal_historico",
+    )
+    selecionado = dataframe[
+        dataframe["Código Normalizado"] == opcoes[escolha]
+    ].drop(columns=["Código Normalizado"], errors="ignore")
+    aba_dados, aba_historico = st.tabs(["Equipamento", "📜 Histórico"])
+    with aba_dados:
+        st.dataframe(
+            selecionado.T.rename(columns={selecionado.index[0]: "Valor"}),
+            use_container_width=True,
+        )
+    with aba_historico:
+        historico = carregar_historico_equipamento(opcoes[escolha])
+        if historico.empty:
+            st.info("Ainda não há alterações registradas para este equipamento.")
+        else:
+            st.dataframe(
+                _formatar_data_hora_local(historico, "Data"),
+                hide_index=True,
+                use_container_width=True,
+            )
+
+
+def _filtrar_por_periodo(
+    dataframe: pd.DataFrame,
+    inicio: date,
+    fim: date,
+) -> pd.DataFrame:
+    if dataframe.empty or "Data/Hora" not in dataframe:
+        return dataframe.copy()
+    datas = (
+        pd.to_datetime(dataframe["Data/Hora"], errors="coerce", utc=True)
+        .dt.tz_convert("America/Sao_Paulo")
+        .dt.date
+    )
+    return dataframe.loc[(datas >= inicio) & (datas <= fim)].copy()
+
+
+def _formatar_data_hora_local(dataframe: pd.DataFrame, coluna: str) -> pd.DataFrame:
+    resultado = dataframe.copy()
+    if coluna in resultado and not resultado.empty:
+        resultado[coluna] = (
+            pd.to_datetime(resultado[coluna], errors="coerce", utc=True)
+            .dt.tz_convert("America/Sao_Paulo")
+            .dt.strftime("%d/%m/%Y %H:%M:%S")
+        )
+    return resultado
+
+
+def _filtrar_valor(
+    dataframe: pd.DataFrame,
+    coluna: str,
+    valor: str,
+) -> pd.DataFrame:
+    if valor == "Todos" or coluna not in dataframe:
+        return dataframe
+    return dataframe[dataframe[coluna].astype(str) == valor]
+
+
+def _gerar_tela_auditoria(usuario: dict[str, Any]) -> None:
+    if usuario["perfil"] not in PAPEIS_AUDITORIA:
+        st.error("Seu perfil não tem permissão para acessar a auditoria.")
+        return
+    st.subheader("📜 Auditoria de alterações")
+    try:
+        alteracoes = carregar_auditoria_alteracoes()
+        eventos = carregar_auditoria_eventos()
+    except SQLAlchemyError as erro:
+        logger.exception("Falha ao consultar auditoria de calibração.")
+        st.error(f"Não foi possível carregar a auditoria: {erro}")
+        return
+
+    data_fim = date.today()
+    data_inicio = data_fim - timedelta(days=365)
+    periodo = st.date_input(
+        "Período",
+        value=(data_inicio, data_fim),
+        key="periodo_auditoria_cal",
+    )
+    if not isinstance(periodo, tuple) or len(periodo) != 2:
+        st.info("Selecione a data inicial e final para filtrar a auditoria.")
+        return
+    inicio, fim = periodo
+    if inicio > fim:
+        st.warning("A data inicial deve ser anterior à data final.")
+        return
+
+    aba_alteracoes, aba_eventos = st.tabs(
+        ["Alterações por campo", "Eventos do sistema"]
+    )
+    with aba_alteracoes:
+        filtrado = _filtrar_por_periodo(alteracoes, inicio, fim)
+        filtros = st.columns(3)
+        for coluna, rotulo in (
+            ("Usuário", "Usuário"),
+            ("Equipamento", "Equipamento"),
+            ("Campo Alterado", "Campo"),
+            ("Tipo de Alteração", "Tipo de Alteração"),
+        ):
+            valores = (
+                ["Todos", *sorted(filtrado[coluna].dropna().astype(str).unique())]
+                if coluna in filtrado
+                else ["Todos"]
+            )
+            indice = (
+                ("Usuário", "Equipamento", "Campo Alterado", "Tipo de Alteração")
+                .index(coluna)
+            )
+            escolha = filtros[indice % len(filtros)].selectbox(
+                rotulo,
+                valores,
+                key=f"filtro_auditoria_cal_{coluna}",
+            )
+            filtrado = _filtrar_valor(filtrado, coluna, escolha)
+        alteracoes_exibicao = _formatar_data_hora_local(filtrado, "Data/Hora")
+        st.caption(f"{len(filtrado)} alteração(ões) encontrada(s).")
+        st.dataframe(alteracoes_exibicao, hide_index=True, use_container_width=True)
+        exportacoes = st.columns(2)
+        exportacoes[0].download_button(
+            "Exportar alterações para Excel",
+            exportar_dataframe_excel(alteracoes_exibicao, "Auditoria"),
+            "auditoria_calibracao.xlsx",
+            "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+            key="exportar_auditoria_cal_excel",
+        )
+        exportacoes[1].download_button(
+            "Exportar alterações para CSV",
+            exportar_dataframe_csv(alteracoes_exibicao),
+            "auditoria_calibracao.csv",
+            "text/csv",
+            key="exportar_auditoria_cal_csv",
+        )
+
+    with aba_eventos:
+        filtrado_eventos = eventos.copy()
+        if not filtrado_eventos.empty:
+            datas_eventos = pd.to_datetime(
+                filtrado_eventos["Data/Hora"],
+                errors="coerce",
+                utc=True,
+            ).dt.tz_convert("America/Sao_Paulo").dt.date
+            filtrado_eventos = filtrado_eventos.loc[
+                (datas_eventos >= inicio) & (datas_eventos <= fim)
+            ]
+        filtros_eventos = st.columns(3)
+        for coluna, rotulo in (
+            ("Usuário", "Usuário"),
+            ("Equipamento", "Equipamento"),
+            ("Tipo de Evento", "Tipo de Alteração"),
+        ):
+            valores = (
+                ["Todos", *sorted(filtrado_eventos[coluna].dropna().astype(str).unique())]
+                if coluna in filtrado_eventos
+                else ["Todos"]
+            )
+            escolha = filtros_eventos[
+                ("Usuário", "Equipamento", "Tipo de Evento").index(coluna)
+            ].selectbox(
+                rotulo,
+                valores,
+                key=f"filtro_eventos_cal_{coluna}",
+            )
+            filtrado_eventos = _filtrar_valor(
+                filtrado_eventos,
+                coluna,
+                escolha,
+            )
+        eventos_exibicao = _formatar_data_hora_local(
+            filtrado_eventos,
+            "Data/Hora",
+        )
+        st.caption(f"{len(filtrado_eventos)} evento(s) encontrado(s).")
+        st.dataframe(eventos_exibicao, hide_index=True, use_container_width=True)
+        exportacoes = st.columns(2)
+        exportacoes[0].download_button(
+            "Exportar eventos para Excel",
+            exportar_dataframe_excel(eventos_exibicao, "Eventos"),
+            "eventos_auditoria_calibracao.xlsx",
+            "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+            key="exportar_eventos_cal_excel",
+        )
+        exportacoes[1].download_button(
+            "Exportar eventos para CSV",
+            exportar_dataframe_csv(eventos_exibicao),
+            "eventos_auditoria_calibracao.csv",
+            "text/csv",
+            key="exportar_eventos_cal_csv",
+        )
+
+
+def _gerar_tela_administracao_usuarios(usuario: dict[str, Any]) -> None:
+    if usuario["perfil"] != "ADMIN":
+        st.error("Somente o perfil ADMIN pode administrar acessos.")
+        return
+    st.subheader("Solicitações de acesso")
+    try:
+        pendentes = listar_usuarios("PENDENTE")
+        if pendentes.empty:
+            st.info("Não há solicitações pendentes.")
+        else:
+            st.dataframe(
+                pendentes[["nome", "email", "criado_em"]],
+                hide_index=True,
+                use_container_width=True,
+            )
+            rotulos = {
+                f"{linha.id} — {linha.nome} ({linha.email})": int(linha.id)
+                for linha in pendentes.itertuples(index=False)
+            }
+            escolha = st.selectbox(
+                "Solicitação",
+                list(rotulos),
+                key="solicitacao_cal_pendente",
+            )
+            perfil = st.selectbox(
+                "Perfil a conceder",
+                ["QUALIDADE", "LEITOR", "ADMIN"],
+                key="perfil_solicitacao_cal",
+            )
+            aprovar, rejeitar = st.columns(2)
+            if aprovar.button(
+                "Aprovar solicitação",
+                type="primary",
+                key="aprovar_usuario_cal",
+                use_container_width=True,
+            ):
+                aprovar_solicitacao(
+                    rotulos[escolha],
+                    usuario["email"],
+                    perfil,
+                )
+                st.success("Usuário aprovado.")
+                st.rerun()
+            if rejeitar.button(
+                "Rejeitar solicitação",
+                key="rejeitar_usuario_cal",
+                use_container_width=True,
+            ):
+                rejeitar_solicitacao(rotulos[escolha], usuario["email"])
+                st.success("Solicitação rejeitada.")
+                st.rerun()
+
+        st.subheader("Perfis ativos")
+        ativos = listar_usuarios("ATIVO")
+        if ativos.empty:
+            st.info("Não há usuários ativos.")
+            return
+        st.dataframe(
+            ativos[["nome", "email", "perfil", "aprovado_em"]],
+            hide_index=True,
+            use_container_width=True,
+        )
+        alteraveis = ativos[ativos["email"] != usuario["email"]]
+        if alteraveis.empty:
+            st.caption("Não há outros usuários ativos para alterar.")
+            return
+        opcoes = {
+            f"{linha.id} — {linha.nome} ({linha.email})": linha
+            for linha in alteraveis.itertuples(index=False)
+        }
+        selecionado = st.selectbox(
+            "Usuário",
+            list(opcoes),
+            key="usuario_cal_alterar_perfil",
+        )
+        novo_perfil = st.selectbox(
+            "Novo perfil",
+            list(PERFIS_USUARIO),
+            index=list(PERFIS_USUARIO).index(opcoes[selecionado].perfil),
+            key="novo_perfil_cal",
+        )
+        if st.button("Salvar perfil", key="salvar_perfil_cal"):
+            alterar_perfil_usuario(
+                int(opcoes[selecionado].id),
+                usuario["email"],
+                novo_perfil,
+            )
+            st.success("Perfil atualizado.")
+            st.rerun()
+    except (SQLAlchemyError, ValueError, PermissionError) as erro:
+        logger.exception("Falha ao administrar usuários de calibração.")
+        st.error(f"Não foi possível concluir a operação de usuários: {erro}")
+
+
+def _render_autenticacao() -> dict[str, Any] | None:
+    usuario_sessao = st.session_state.get("_usuario_gestao_calibracao")
+    if isinstance(usuario_sessao, dict):
+        try:
+            usuario_atual = usuario_ativo(usuario_sessao["email"])
+        except SQLAlchemyError as erro:
+            logger.exception("Falha ao validar sessão da gestão de calibração.")
+            st.error(f"Não foi possível validar sua sessão: {erro}")
+            return None
+        if usuario_atual is not None:
+            st.session_state["_usuario_gestao_calibracao"] = usuario_atual
+            return usuario_atual
+        st.session_state.pop("_usuario_gestao_calibracao", None)
+
+    st.subheader("Acesso à Gestão de Calibração")
+    entrar, solicitar = st.tabs(["Entrar", "Solicitar acesso"])
+    with entrar:
+        with st.form("login_gestao_calibracao"):
+            email = st.text_input("E-mail", key="login_cal_email")
+            senha = st.text_input("Senha", type="password", key="login_cal_senha")
+            entrar_enviado = st.form_submit_button("Entrar", type="primary")
+        if entrar_enviado:
+            try:
+                usuario = autenticar_usuario(email, senha)
+            except (ValueError, SQLAlchemyError) as erro:
+                logger.exception("Falha na autenticação da gestão de calibração.")
+                st.error(f"Não foi possível autenticar: {erro}")
+            else:
+                if usuario is None:
+                    st.error("Credenciais inválidas ou solicitação ainda não aprovada.")
+                else:
+                    st.session_state["_usuario_gestao_calibracao"] = usuario
+                    st.rerun()
+    with solicitar:
+        with st.form("solicitar_acesso_calibracao"):
+            nome = st.text_input("Nome completo", key="solicitar_cal_nome")
+            email_novo = st.text_input("E-mail corporativo", key="solicitar_cal_email")
+            senha_nova = st.text_input(
+                "Senha (mínimo 12 caracteres)",
+                type="password",
+                key="solicitar_cal_senha",
+            )
+            senha_confirmacao = st.text_input(
+                "Confirme a senha",
+                type="password",
+                key="solicitar_cal_confirmar_senha",
+            )
+            solicitar_enviado = st.form_submit_button("Enviar solicitação")
+        if solicitar_enviado:
+            if senha_nova != senha_confirmacao:
+                st.error("As senhas não coincidem.")
+            else:
+                try:
+                    criar_usuario(nome, email_novo, senha_nova)
+                except (ValueError, SQLAlchemyError) as erro:
+                    logger.exception("Falha ao criar solicitação de acesso.")
+                    st.error(f"Não foi possível solicitar acesso: {erro}")
+                else:
+                    st.success(
+                        "Solicitação registrada. O acesso ficará disponível após aprovação."
+                    )
+    try:
+        usuarios_cadastrados = listar_usuarios()
+    except SQLAlchemyError as erro:
+        logger.exception("Falha ao consultar a configuração de usuários.")
+        st.error(f"Não foi possível consultar o banco de usuários: {erro}")
+    else:
+        if usuarios_cadastrados.empty:
+            st.info(
+                "Ainda não existe administrador. No ambiente local, crie o primeiro "
+                "administrador com `python -m database.provision_calibration_admin`."
+            )
+    return None
+
+
+def gerar_dashboard(dataframe: pd.DataFrame) -> None:
+    gerar_dashboard_calibracao(dataframe)
+
+
+def gerar_alertas(dataframe: pd.DataFrame) -> None:
+    gerar_alertas_calibracao(dataframe)
+
+
+def gerar_relatorios(dataframe: pd.DataFrame) -> None:
+    gerar_relatorio_calibracao(dataframe)
 
 
 def render_gestao_calibracao() -> None:
     st.markdown("## 📏 Gestão de Calibração")
-    arquivo = st.file_uploader(
-        "Carregue a planilha Excel com a aba CAL",
-        type=["xlsx", "xlsm"],
-        key="arquivo_gestao_calibracao",
+    usuario = _render_autenticacao()
+    if usuario is None:
+        return
+    titulo_usuario, botao_sair = st.columns([4, 1])
+    titulo_usuario.caption(
+        f"Sessão: {usuario['nome']} · Perfil {usuario['perfil']}"
     )
-    if arquivo is None:
-        st.info("Carregue a planilha de calibração para abrir o Dashboard, Equipamentos, Alertas e Relatórios.")
-        return
+    if botao_sair.button(
+        "Sair",
+        key="sair_gestao_calibracao",
+        use_container_width=True,
+    ):
+        st.session_state.pop("_usuario_gestao_calibracao", None)
+        st.rerun()
 
+    arquivo = None
+    if usuario["perfil"] in PAPEIS_AUDITORIA:
+        arquivo = st.file_uploader(
+            "Importe a planilha Excel com a aba CAL",
+            type=["xlsx", "xlsm"],
+            key="arquivo_gestao_calibracao",
+        )
+    if arquivo is not None:
+        conteudo = arquivo.getvalue()
+        importacao_id = f"{arquivo.name}:{len(conteudo)}:{hashlib.sha256(conteudo).hexdigest()}"
+        if st.session_state.get("_importacao_calibracao_id") != importacao_id:
+            try:
+                resultado_importacao = importar_planilha_cal(
+                    conteudo,
+                    usuario["email"],
+                )
+            except ErroEstruturaCalibracao as erro:
+                logger.exception("Estrutura inválida ao importar calibração.")
+                st.error("A estrutura da aba CAL foi alterada.")
+                st.caption(str(erro))
+            except (ValueError, OSError, TypeError, KeyError, SQLAlchemyError, PermissionError) as erro:
+                logger.exception("Falha ao importar a planilha de calibração.")
+                st.error(f"Não foi possível importar a planilha de calibração: {erro}")
+            else:
+                st.session_state["_importacao_calibracao_id"] = importacao_id
+                st.session_state["_resultado_importacao_calibracao"] = resultado_importacao
+        resultado_importacao = st.session_state.get(
+            "_resultado_importacao_calibracao"
+        )
+        if resultado_importacao and st.session_state.get("_importacao_calibracao_id") == importacao_id:
+            st.success(
+                "Importação concluída: "
+                f"{resultado_importacao['novos']} novo(s), "
+                f"{resultado_importacao['atualizados']} atualizado(s), "
+                f"{resultado_importacao['inalterados']} sem alteração."
+            )
     try:
-        dataframe = carregar_calibracao(arquivo)
-    except ErroEstruturaCalibracao as erro:
-        logger.exception("Estrutura inválida ao carregar a gestão de calibração.")
-        st.error("A estrutura da aba CAL foi alterada.")
-        st.caption(str(erro))
+        dataframe = carregar_equipamentos()
+    except SQLAlchemyError as erro:
+        logger.exception("Falha ao consultar equipamentos de calibração.")
+        st.error(f"Não foi possível carregar o histórico de calibração: {erro}")
         return
-    except (ValueError, OSError, TypeError, KeyError) as erro:
-        logger.exception("Erro ao carregar dados da gestão de calibração.")
-        st.error(f"Não foi possível abrir a planilha de calibração: {erro}")
-        return
+    if dataframe.empty:
+        st.info("Ainda não há equipamentos cadastrados; importe uma planilha com a aba CAL.")
 
-    st.success(f"✓ {len(dataframe)} equipamento(s) carregado(s) da aba CAL.")
+    opcoes_menu = ["Dashboard", "Equipamentos", "Alertas", "Relatórios"]
+    if usuario["perfil"] in {"ADMIN", "QUALIDADE"}:
+        opcoes_menu.append("📜 Auditoria")
+    if usuario["perfil"] == "ADMIN":
+        opcoes_menu.append("Administração de Acesso")
     menu = st.radio(
         "Menu Gestão de Calibração",
-        ["Dashboard", "Equipamentos", "Alertas", "Relatórios"],
+        opcoes_menu,
         horizontal=True,
         key="menu_gestao_calibracao",
         label_visibility="collapsed",
     )
+    if dataframe.empty and menu in {
+        "Dashboard",
+        "Equipamentos",
+        "Alertas",
+        "Relatórios",
+    }:
+        st.info("Este painel será exibido após a primeira importação válida.")
+        return
     if menu == "Dashboard":
-        gerar_dashboard_calibracao(dataframe)
+        gerar_dashboard(dataframe)
     elif menu == "Equipamentos":
         st.subheader("Equipamentos")
         _gerar_tela_equipamentos(dataframe)
     elif menu == "Alertas":
-        gerar_alertas_calibracao(dataframe)
-    else:
-        gerar_relatorio_calibracao(dataframe)
+        gerar_alertas(dataframe)
+    elif menu == "Relatórios":
+        gerar_relatorios(dataframe)
+    elif menu == "📜 Auditoria":
+        _gerar_tela_auditoria(usuario)
+    elif menu == "Administração de Acesso":
+        _gerar_tela_administracao_usuarios(usuario)
 
 
 __all__ = [
     "ErroEstruturaCalibracao",
+    "aprovar_solicitacao",
+    "autenticar_usuario",
     "calcular_dias_restantes",
     "carregar_calibracao",
     "classificar_vencimento",
+    "criar_usuario",
     "exportar_excel_calibracao",
+    "gerar_alertas",
     "gerar_alertas_calibracao",
+    "gerar_dashboard",
     "gerar_dashboard_calibracao",
+    "gerar_relatorios",
     "gerar_relatorio_calibracao",
+    "importar_planilha_cal",
+    "inicializar_banco",
     "normalizar_codigo",
+    "registrar_auditoria",
     "render_gestao_calibracao",
     "validar_estrutura_cal",
 ]
