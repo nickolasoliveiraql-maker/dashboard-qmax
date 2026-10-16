@@ -122,7 +122,10 @@ st.markdown(
     .stApp [data-testid="stCaptionContainer"], .stApp [data-testid="stMetricLabel"] {
         color: var(--qmax-white);
     }
-    .block-container { padding-top: 1.3rem; padding-bottom: 2rem; }
+    section[data-testid="stMain"] .block-container {
+        padding-top: 5rem !important;
+        padding-bottom: 2rem;
+    }
     [data-testid="stSidebar"] {
         background-color: rgba(12, 28, 47, .92);
         border-right: 1px solid rgba(233, 154, 43, .25);
@@ -1994,8 +1997,14 @@ def salvar_upload_se_necessario(arquivo, tabela, dataframe):
     if chave_upload in uploads_salvos:
         return False
     salvar_dataframe(tabela, dataframe, arquivo.name)
+    st.cache_data.clear()
     uploads_salvos.add(chave_upload)
     return True
+
+
+@st.cache_data
+def carregar_dataframe_cacheado(tabela):
+    return carregar_dataframe(tabela)
 
 
 def exibir_painel_custos(df_custos, colunas_adicionais=None):
@@ -2576,7 +2585,7 @@ elif tipo_painel == "Custos da não Qualidade":
             else:
                 st.info("Este arquivo já foi registrado durante esta sessão.")
 
-        df_custos_historico = carregar_dataframe("custos_qualidade")
+        df_custos_historico = carregar_dataframe_cacheado("custos_qualidade")
         if df_custos_historico.empty:
             st.info("Ainda não há custos salvos. Carregue uma planilha para iniciar o histórico.")
         else:
@@ -2682,7 +2691,7 @@ elif tipo_painel == "Ações da Qualidade":
             ) as erro:
                 st.error(f"Erro ao processar o arquivo de ações: {erro}")
 
-        df_forms_historico = carregar_dataframe("acoes_qualidade")
+        df_forms_historico = carregar_dataframe_cacheado("acoes_qualidade")
         if df_forms_historico.empty:
             st.info(
                 "Ainda não há ações salvas. Carregue uma planilha para iniciar o histórico."
