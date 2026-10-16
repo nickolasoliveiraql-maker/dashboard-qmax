@@ -23,6 +23,7 @@ from config.settings import (
     MAX_CERTIFICATE_TEXT_CHARS,
     MONTH_ORDER,
 )
+from core.calibration_management import render_gestao_calibracao
 from core.pdf_batch import analisar_lote_certificados
 from database.connection import carregar_dataframe, salvar_dataframe
 
@@ -2270,6 +2271,12 @@ PAINEIS = [
         "Certificados de Calibração",
         "Analise certificados PDF com os critérios internos de calibração.",
     ),
+    (
+        "Gestão de Calibração",
+        "📏",
+        "Gestão de Calibração",
+        "Acompanhe vencimentos, status, equipamentos e relatórios de calibração.",
+    ),
 ]
 
 if st.session_state.get("painel_ativo") not in {
@@ -2567,6 +2574,8 @@ if tipo_painel == "Certificados de Calibração":
             "associação ambígua sem escolha do avaliador, dado ilegível ou limite "
             "não interpretável permanece em revisão."
         )
+elif tipo_painel == "Gestão de Calibração":
+    render_gestao_calibracao()
 elif tipo_painel == "Custos da não Qualidade":
     try:
         colunas_adicionais = None
