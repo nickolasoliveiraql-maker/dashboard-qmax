@@ -1,5 +1,5 @@
-from datetime import date, datetime
 from contextlib import contextmanager
+from datetime import date, datetime
 from pathlib import Path
 import sqlite3
 from typing import Any
@@ -85,14 +85,17 @@ def _valor_sqlite(valor: Any) -> Any:
 def salvar_dataframe(
     tabela: str,
     dataframe: pd.DataFrame,
-    nome_arquivo: str = "",
-    caminho_banco: str | Path | None = None,
+    nome_arquivo: str,
 ) -> int:
     tabela = _validar_tabela(tabela)
     if dataframe.empty:
         raise ValueError("Não há registros válidos para salvar no histórico.")
 
-    nomes_colunas = [str(coluna) for coluna in dataframe.columns]
+    dataframe_para_salvar = dataframe.copy()
+    dataframe_para_salvar.columns = [
+        str(coluna) for coluna in dataframe_para_salvar.columns
+    ]
+    nomes_colunas = list(dataframe_para_salvar.columns)
     if len(nomes_colunas) != len(set(nomes_colunas)):
         raise ValueError("O arquivo possui nomes de colunas duplicados.")
     colunas_reservadas = _INTERNAL_COLUMNS.intersection(nomes_colunas)
@@ -102,39 +105,38 @@ def salvar_dataframe(
             + ", ".join(sorted(colunas_reservadas))
         )
 
-    inicializar_banco(caminho_banco)
-    data_upload = datetime.now().astimezone().isoformat(timespec="seconds")
-    with _conectar(caminho_banco) as conexao:
+    dataframe_para_salvar["origem_arquivo"] = str(nome_arquivo)
+    dataframe_para_salvar["__qmax_data_upload"] = datetime.now().astimezone().isoformat(
+        timespec="seconds"
+    )
+    dataframe_para_salvar["__qmax_arquivo_origem"] = str(nome_arquivo)
+
+    inicializar_banco()
+    with _conectar() as conexao:
         colunas_existentes = {
             linha[1]
             for linha in conexao.execute(
                 f"PRAGMA table_info({_identificador_sql(tabela)})"
             )
         }
-        for nome, (_, serie) in zip(nomes_colunas, dataframe.items()):
+        for nome, serie in dataframe_para_salvar.items():
             if nome not in colunas_existentes:
                 conexao.execute(
                     f"ALTER TABLE {_identificador_sql(tabela)} "
                     f"ADD COLUMN {_identificador_sql(nome)} {_tipo_sqlite(serie)}"
                 )
 
-        nomes_para_gravar = [
-            "__qmax_data_upload",
-            "__qmax_arquivo_origem",
-            *nomes_colunas,
-        ]
-        colunas_sql = ", ".join(
-            _identificador_sql(nome) for nome in nomes_para_gravar
+        for coluna in dataframe_para_salvar.columns:
+            dataframe_para_salvar[coluna] = dataframe_para_salvar[coluna].map(
+                _valor_sqlite
+            )
+        dataframe_para_salvar.to_sql(
+            tabela,
+            conexao,
+            if_exists="append",
+            index=False,
         )
-        parametros_sql = ", ".join("?" for _ in nomes_para_gravar)
-        sql = f'INSERT INTO "{tabela}" ({colunas_sql}) VALUES ({parametros_sql})'
-        metadados = (data_upload, str(nome_arquivo))
-        valores = [
-            (*metadados, *(_valor_sqlite(valor) for valor in linha))
-            for linha in dataframe.itertuples(index=False, name=None)
-        ]
-        conexao.executemany(sql, valores)
-    return len(valores)
+    return len(dataframe_para_salvar)
 
 
 def carregar_dataframe(
