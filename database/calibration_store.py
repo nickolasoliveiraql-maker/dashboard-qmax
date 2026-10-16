@@ -2,9 +2,12 @@ from __future__ import annotations
 
 from datetime import date, datetime, timezone
 from functools import lru_cache
+import logging
 import os
 from pathlib import Path
 import re
+import sqlite3
+import tempfile
 from typing import Any
 
 import bcrypt
@@ -29,11 +32,17 @@ from streamlit.errors import StreamlitSecretNotFoundError
 import streamlit as st
 
 
-DATABASE_PATH = Path(__file__).resolve().parent / "calibracao.db"
+LEGACY_DATABASE_PATH = Path(__file__).resolve().parent / "calibracao.db"
+DATABASE_PATH = (
+    Path(os.environ.get("LOCALAPPDATA", Path.home() / ".local" / "share"))
+    / "QMAX"
+    / "calibracao.db"
+)
 DATABASE_URL_SECRET = "QMAX_CALIBRACAO_DATABASE_URL"
 PERFIS_USUARIO = ("ADMIN", "QUALIDADE", "LEITOR")
 STATUS_USUARIO = ("PENDENTE", "ATIVO", "REJEITADO")
 PAPEIS_AUDITORIA = {"ADMIN", "QUALIDADE"}
+logger = logging.getLogger(__name__)
 
 COLUNAS_EQUIPAMENTO = {
     "numero_equipamento": "Nº Equipamento",
@@ -115,12 +124,53 @@ def _url_configurada() -> str:
         except StreamlitSecretNotFoundError:
             url = None
     if not url:
+        _migrar_banco_local(LEGACY_DATABASE_PATH, DATABASE_PATH)
         return f"sqlite:///{DATABASE_PATH.resolve().as_posix()}"
     if url.startswith("postgres://"):
         url = "postgresql+psycopg://" + url[len("postgres://") :]
     elif url.startswith("postgresql://"):
         url = "postgresql+psycopg://" + url[len("postgresql://") :]
     return url
+
+
+def _migrar_banco_local(origem: Path, destino: Path) -> None:
+    if destino.exists() or not origem.exists() or origem.resolve() == destino.resolve():
+        return
+    destino.parent.mkdir(parents=True, exist_ok=True)
+    arquivo_temporario = tempfile.NamedTemporaryFile(
+        prefix="calibracao-",
+        suffix=".db",
+        dir=destino.parent,
+        delete=False,
+    )
+    caminho_temporario = Path(arquivo_temporario.name)
+    arquivo_temporario.close()
+    banco_origem: sqlite3.Connection | None = None
+    banco_destino: sqlite3.Connection | None = None
+    try:
+        banco_origem = sqlite3.connect(str(origem), timeout=30)
+        banco_destino = sqlite3.connect(str(caminho_temporario), timeout=30)
+        banco_origem.backup(banco_destino)
+        banco_destino.close()
+        banco_destino = None
+        banco_origem.close()
+        banco_origem = None
+        os.replace(caminho_temporario, destino)
+    except (OSError, sqlite3.Error) as erro:
+        logger.exception(
+            "Falha ao migrar o banco de calibração para o armazenamento local."
+        )
+        raise OSError(
+            "Não foi possível copiar o banco de calibração da unidade de rede "
+            "para o armazenamento local."
+        ) from erro
+    finally:
+        if banco_destino is not None:
+            banco_destino.close()
+        if banco_origem is not None:
+            banco_origem.close()
+        caminho_temporario.unlink(missing_ok=True)
+    logger.info("Banco de calibração migrado para armazenamento local: %s", destino)
 
 
 @lru_cache(maxsize=4)
@@ -357,6 +407,33 @@ def provisionar_administrador(
             email,
             "Administrador inicial provisionado",
             f"Conta de administrador inicial criada para {email}.",
+        )
+
+
+def redefinir_senha_administrador(email: str, senha: str) -> None:
+    email = _validar_email(email)
+    hash_senha = _hash_senha(senha)
+    inicializar_banco()
+    with _engine().begin() as conexao:
+        administrador = conexao.execute(
+            select(usuarios.c.id).where(
+                usuarios.c.email == email,
+                usuarios.c.perfil == "ADMIN",
+                usuarios.c.status == "ATIVO",
+            )
+        ).first()
+        if administrador is None:
+            raise ValueError("Não foi encontrado um administrador ativo com esse e-mail.")
+        conexao.execute(
+            update(usuarios)
+            .where(usuarios.c.id == administrador.id)
+            .values(senha_hash=hash_senha)
+        )
+        _registrar_evento(
+            conexao,
+            email,
+            "Senha de administrador redefinida",
+            "A senha do administrador foi redefinida pelo utilitário local.",
         )
 
 
@@ -798,6 +875,7 @@ __all__ = [
     "listar_usuarios",
     "normalizar_codigo",
     "provisionar_administrador",
+    "redefinir_senha_administrador",
     "registrar_auditoria",
     "registrar_evento",
     "rejeitar_solicitacao",
