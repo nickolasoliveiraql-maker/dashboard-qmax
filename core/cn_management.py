@@ -38,7 +38,9 @@ from database.cn_store import (
     excluir_cn,
     importar_cns,
     administrar_responsavel,
+    listar_numeros_cns_importadas,
     listar_responsaveis_administracao,
+    limpar_cns_importadas,
     marcar_notificacao_lida,
     processar_escalonamentos,
     registrar_alerta_importacao,
@@ -1308,6 +1310,62 @@ def _tela_notificacoes_administracao(usuario: dict[str, Any]) -> None:
     st.dataframe(notificacoes, hide_index=True, use_container_width=True)
 
 
+def _tela_limpeza_importacoes(
+    usuario: dict[str, Any],
+    dataframe: pd.DataFrame,
+) -> None:
+    st.subheader("Limpar CNs importadas")
+    st.warning(
+        "Esta ação remove permanentemente apenas CNs identificadas como criadas "
+        "pela importação da planilha, incluindo etapas, confirmações e notificações. "
+        "Os registros de auditoria serão preservados."
+    )
+    try:
+        numeros_importados = set(
+            listar_numeros_cns_importadas(usuario["email"])
+        )
+    except (PermissionError, SQLAlchemyError) as erro:
+        logger.exception("Falha ao identificar CNs importadas para limpeza.")
+        st.error(f"Não foi possível identificar as CNs importadas: {erro}")
+        return
+
+    registros_importados = dataframe[
+        dataframe["numero_cn"].astype(str).isin(numeros_importados)
+    ]
+    st.metric("CNs importadas que serão removidas", len(registros_importados))
+    if registros_importados.empty:
+        st.info("Não há CNs importadas ativas para limpar.")
+        return
+
+    st.dataframe(
+        _dataframe_exibicao(registros_importados),
+        hide_index=True,
+        use_container_width=True,
+    )
+    st.caption("Para habilitar a limpeza, digite exatamente: LIMPAR IMPORTAÇÕES")
+    confirmacao = st.text_input(
+        "Confirmação",
+        key="confirmacao_limpeza_importacoes_cns",
+    )
+    if st.button(
+        "Limpar CNs importadas",
+        type="secondary",
+        disabled=confirmacao != "LIMPAR IMPORTAÇÕES",
+        key="limpar_importacoes_cns",
+    ):
+        try:
+            quantidade = limpar_cns_importadas(usuario["email"])
+        except (PermissionError, SQLAlchemyError, ValueError) as erro:
+            logger.exception("Falha ao limpar CNs importadas.")
+            st.error(f"Não foi possível limpar as CNs importadas: {erro}")
+        else:
+            st.session_state["_resultado_limpeza_importacoes_cns"] = (
+                f"{quantidade} CN(s) importada(s) removida(s). "
+                "A auditoria foi preservada."
+            )
+            st.rerun()
+
+
 def _tela_registros_administracao(
     usuario: dict[str, Any],
     responsaveis: pd.DataFrame,
@@ -1396,13 +1454,21 @@ def _tela_administracao_cns(
     st.subheader("⚙ Administração CN's")
     menu = st.radio(
         "Seção administrativa",
-        ["Registros CN", "Responsáveis", "Notificações CN", "Auditoria CN"],
+        [
+            "Registros CN",
+            "Limpar importações",
+            "Responsáveis",
+            "Notificações CN",
+            "Auditoria CN",
+        ],
         horizontal=True,
         key="menu_administracao_cns",
         label_visibility="collapsed",
     )
     if menu == "Registros CN":
         _tela_registros_administracao(usuario, responsaveis, dataframe)
+    elif menu == "Limpar importações":
+        _tela_limpeza_importacoes(usuario, dataframe)
     elif menu == "Responsáveis":
         _tela_responsaveis_administracao(usuario)
     elif menu == "Notificações CN":
@@ -1430,6 +1496,12 @@ def render_gestao_cns() -> None:
     usuario = _render_autenticacao()
     if usuario is None:
         return
+    resultado_limpeza = st.session_state.pop(
+        "_resultado_limpeza_importacoes_cns",
+        None,
+    )
+    if resultado_limpeza:
+        st.success(resultado_limpeza)
     topo, sair = st.columns([4, 1])
     topo.caption(f"Sessão: {usuario['nome']} · Perfil {usuario['perfil']}")
     if sair.button("Sair", key="sair_gestao_cns", use_container_width=True):

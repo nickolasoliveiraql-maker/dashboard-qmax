@@ -471,43 +471,114 @@ def excluir_cn(
         if registro is None:
             raise ValueError("A CN selecionada não existe.")
 
-        confirmacao = conexao.execute(
-            select(cn_confirmacoes).where(cn_confirmacoes.c.cn_id == cn_id)
-        ).mappings().first()
-        snapshot = {
-            "registro": dict(registro),
-            "etapas": [
-                dict(etapa)
-                for etapa in conexao.execute(
-                    select(cn_etapas).where(cn_etapas.c.cn_id == cn_id)
-                ).mappings()
-            ],
-            "confirmacao": (
-                dict(confirmacao) if confirmacao is not None else None
-            ),
-            "notificacoes": [
-                dict(notificacao)
-                for notificacao in conexao.execute(
-                    select(cn_notificacoes).where(
-                        cn_notificacoes.c.cn_id == cn_id
-                    )
-                ).mappings()
-            ],
-        }
-        _auditar(
+        _excluir_registro_cn(
             conexao,
             actor["email"],
-            registro["numero_cn"],
-            "Registro CN",
-            json.dumps(snapshot, ensure_ascii=False, default=str),
-            "",
+            cn_id,
+            registro,
             "EXCLUSÃO",
             "CN excluída pela Administração CN's.",
         )
-        conexao.execute(delete(cn_notificacoes).where(cn_notificacoes.c.cn_id == cn_id))
-        conexao.execute(delete(cn_confirmacoes).where(cn_confirmacoes.c.cn_id == cn_id))
-        conexao.execute(delete(cn_etapas).where(cn_etapas.c.cn_id == cn_id))
-        conexao.execute(delete(cn_registros).where(cn_registros.c.id == cn_id))
+
+
+def limpar_cns_importadas(
+    usuario: str,
+    database_url: str | None = None,
+) -> int:
+    inicializar_banco(database_url)
+    with _engine(database_url).begin() as conexao:
+        actor = _exigir_perfil(conexao, usuario, {"ADMIN"})
+        registros = conexao.execute(
+            select(cn_registros).where(
+                cn_registros.c.numero_cn.in_(_consulta_numeros_cns_importadas())
+            )
+        ).mappings().all()
+        for registro in registros:
+            _excluir_registro_cn(
+                conexao,
+                actor["email"],
+                int(registro["id"]),
+                registro,
+                "LIMPEZA DE IMPORTAÇÃO",
+                "CN importada removida pela opção Limpar importações da Administração CN's.",
+            )
+    return len(registros)
+
+
+def listar_numeros_cns_importadas(
+    usuario: str,
+    database_url: str | None = None,
+) -> list[str]:
+    inicializar_banco(database_url)
+    with _engine(database_url).connect() as conexao:
+        _exigir_perfil(conexao, usuario, {"ADMIN"})
+        return list(
+            conexao.execute(
+                _consulta_numeros_cns_importadas().order_by(cn_auditoria.c.numero_cn)
+            ).scalars()
+        )
+
+
+def _consulta_numeros_cns_importadas() -> Any:
+    auditoria_posterior = cn_auditoria.alias("auditoria_posterior")
+    return (
+        select(cn_auditoria.c.numero_cn)
+        .where(
+            cn_auditoria.c.campo == "Importação da planilha",
+            cn_auditoria.c.tipo_alteracao == "CRIAÇÃO",
+            ~select(auditoria_posterior.c.id)
+            .where(
+                auditoria_posterior.c.numero_cn == cn_auditoria.c.numero_cn,
+                auditoria_posterior.c.tipo_alteracao == "CRIAÇÃO",
+                auditoria_posterior.c.id > cn_auditoria.c.id,
+            )
+            .exists(),
+        )
+        .distinct()
+    )
+
+
+def _excluir_registro_cn(
+    conexao: Any,
+    usuario: str,
+    cn_id: int,
+    registro: Any,
+    tipo_auditoria: str,
+    detalhe: str,
+) -> None:
+    confirmacao = conexao.execute(
+        select(cn_confirmacoes).where(cn_confirmacoes.c.cn_id == cn_id)
+    ).mappings().first()
+    snapshot = {
+        "registro": dict(registro),
+        "etapas": [
+            dict(etapa)
+            for etapa in conexao.execute(
+                select(cn_etapas).where(cn_etapas.c.cn_id == cn_id)
+            ).mappings()
+        ],
+        "confirmacao": dict(confirmacao) if confirmacao is not None else None,
+        "notificacoes": [
+            dict(notificacao)
+            for notificacao in conexao.execute(
+                select(cn_notificacoes).where(cn_notificacoes.c.cn_id == cn_id)
+            ).mappings()
+        ],
+    }
+    _auditar(
+        conexao,
+        usuario,
+        registro["numero_cn"],
+        "Registro CN",
+        json.dumps(snapshot, ensure_ascii=False, default=str),
+        "",
+        tipo_auditoria,
+        detalhe,
+    )
+    conexao.execute(delete(cn_notificacoes).where(cn_notificacoes.c.cn_id == cn_id))
+    conexao.execute(delete(cn_confirmacoes).where(cn_confirmacoes.c.cn_id == cn_id))
+    conexao.execute(delete(cn_etapas).where(cn_etapas.c.cn_id == cn_id))
+    conexao.execute(delete(cn_registros).where(cn_registros.c.id == cn_id))
 
 
 def atualizar_etapa(

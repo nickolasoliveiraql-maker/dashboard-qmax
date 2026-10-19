@@ -2384,7 +2384,7 @@ PAINEIS = [
 PAINEIS_POR_NOME = {painel[0]: painel for painel in PAINEIS}
 GRUPOS_FERRAMENTAS = {
     "grupo_qualidade": {
-        "titulo": "Qualidade",
+        "titulo": "Conectados com a qualidade",
         "icone": "✅",
         "descricao": "Ações, acompanhamento e melhoria contínua da qualidade.",
         "paineis": ("Ações da Qualidade",),
@@ -2403,7 +2403,12 @@ GRUPOS_FERRAMENTAS = {
     },
 }
 CARDS_CENTRAL = (
-    ("Qualidade", "✅", GRUPOS_FERRAMENTAS["grupo_qualidade"]["descricao"], "grupo_qualidade"),
+    (
+        GRUPOS_FERRAMENTAS["grupo_qualidade"]["titulo"],
+        "✅",
+        GRUPOS_FERRAMENTAS["grupo_qualidade"]["descricao"],
+        "grupo_qualidade",
+    ),
     (
         "Custos da não Qualidade",
         "💰",
