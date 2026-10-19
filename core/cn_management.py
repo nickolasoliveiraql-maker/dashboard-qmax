@@ -9,7 +9,6 @@ import zipfile
 import openpyxl
 import pandas as pd
 import plotly.express as px
-import plotly.graph_objects as go
 import streamlit as st
 from sqlalchemy.exc import SQLAlchemyError
 
@@ -260,24 +259,82 @@ def _formatar_data(valor: Any) -> date | None:
         return None
 
 
+def _formatar_identificador_cn(valor: Any) -> str:
+    texto = _valor_texto(valor)
+    if not texto:
+        return "CN #—"
+    if texto.isdigit():
+        return f"CN #{int(texto):03d}"
+    if texto.upper().startswith("CN #"):
+        return texto
+    return f"CN #{texto}"
+
+
+def _normalizar_status_visual(valor: Any) -> str:
+    texto = _valor_texto(valor).upper()
+    return {
+        "IMPLEMENTADA": "IMPLEMENTADO",
+        "PROGRAMADA": "PROGRAMADO",
+        "ATRASADA": "ATRASADO",
+    }.get(texto, texto)
+
+
+def _contagens_status(dataframe: pd.DataFrame) -> dict[str, int]:
+    status = dataframe["status"].map(_normalizar_status_visual)
+    return {
+        "IMPLEMENTADO": int(status.eq("IMPLEMENTADO").sum()),
+        "PROGRAMADO": int(status.eq("PROGRAMADO").sum()),
+        "ATRASADO": int(status.eq("ATRASADO").sum()),
+        "OUTROS": int(
+            (~status.isin(("IMPLEMENTADO", "PROGRAMADO", "ATRASADO"))).sum()
+        ),
+    }
+
+
 def _figura_contagem(dataframe: pd.DataFrame, coluna: str, titulo: str) -> Any:
-    contagem = (
-        dataframe[coluna].fillna("Não informado").astype(str).value_counts().rename_axis(coluna).reset_index(name="CNs")
-    )
-    return px.bar(
-        contagem,
-        x=coluna,
-        y="CNs",
+    contagem = dataframe[coluna].fillna("Não informado").astype(str).value_counts()
+    contagem = contagem.head(8).sort_values()
+    figura = px.bar(
+        x=contagem.values,
+        y=contagem.index,
+        orientation="h",
         title=titulo,
-        color=coluna,
-        color_discrete_sequence=["#e99a2b", "#4da3ff", "#2ecc71", "#b07ce8", "#f06f68"],
-    ).update_layout(
+        text=contagem.values,
+    )
+    figura.update_traces(
+        marker_color="#4da3ff",
+        textposition="outside",
+        hovertemplate="%{y}: %{x} CNs<extra></extra>",
+    )
+    figura.update_layout(
         paper_bgcolor="rgba(0,0,0,0)",
         plot_bgcolor="rgba(0,0,0,0)",
         font_color="#f7f9fc",
         showlegend=False,
-        margin=dict(l=15, r=15, t=50, b=20),
+        xaxis_title="Quantidade de CNs",
+        yaxis_title=None,
+        height=max(250, len(contagem) * 34 + 90),
+        margin=dict(l=15, r=35, t=50, b=20),
     )
+    return figura
+
+
+def _indicadores_dashboard(dataframe: pd.DataFrame) -> dict[str, int]:
+    contagens = _contagens_status(dataframe)
+    pendentes = dataframe["status_confirmacao"].fillna("PENDENTE").astype(str).str.strip().str.upper().eq("PENDENTE")
+    criticidade = dataframe["criticidade"].fillna("").astype(str).str.strip().str.casefold()
+    status = dataframe["status"].map(_normalizar_status_visual)
+    alta = criticidade.eq("alta")
+    return {
+        "total": len(dataframe),
+        "implementadas": contagens["IMPLEMENTADO"],
+        "programadas": contagens["PROGRAMADO"],
+        "atrasadas": contagens["ATRASADO"],
+        "pendentes_confirmacao": int(pendentes.sum()),
+        "criticas": int(alta.sum()),
+        "criticas_atrasadas": int((alta & status.eq("ATRASADO")).sum()),
+        "sem_status": contagens["OUTROS"],
+    }
 
 
 def _gerar_dashboard(dataframe: pd.DataFrame) -> None:
@@ -285,120 +342,126 @@ def _gerar_dashboard(dataframe: pd.DataFrame) -> None:
     if dataframe.empty:
         st.info("Cadastre uma CN ou importe a planilha para iniciar o acompanhamento.")
         return
-    pendentes = dataframe["status_confirmacao"].fillna("PENDENTE").eq("PENDENTE")
-    criticas = dataframe["criticidade"].eq("Alta")
-    criticas_atrasadas = criticas & dataframe["status"].eq("ATRASADO")
-    total = len(dataframe)
-    implementadas = dataframe["status"].eq("IMPLEMENTADO")
-    programadas = dataframe["status"].eq("PROGRAMADO")
-    atrasadas = dataframe["status"].eq("ATRASADO")
-    kpis = st.columns(6)
-    for coluna, titulo, valor in zip(
-        kpis,
-        (
-            "Total CNs",
-            "Implementadas",
-            "Programadas",
-            "Atrasadas",
-            "Pendentes Confirmação",
-            "CNs Críticas",
-        ),
-        (
-            total,
-            int(implementadas.sum()),
-            int(programadas.sum()),
-            int(atrasadas.sum()),
-            int(pendentes.sum()),
-            int(criticas.sum()),
-        ),
-    ):
-        coluna.metric(titulo, valor)
-    etapas_dados = [
-        (registro["numero_cn"], etapa)
-        for registro in dataframe.to_dict("records")
-        for etapa in (registro.get("etapas") or [])
-    ]
-    etapas_df = pd.DataFrame(
-        [
-            {
-                "CN": numero,
-                "Etapa": etapa["etapa"],
-                "Status": etapa["status_calculado"],
-                "Data planejada": _formatar_data(etapa["data_planejada"]),
-                "Data conclusão": _formatar_data(etapa["data_conclusao"]),
-            }
-            for numero, etapa in etapas_dados
-        ]
+    indicadores = _indicadores_dashboard(dataframe)
+    kpis = (
+        ("Total CNs", indicadores["total"]),
+        ("🟢 Implementadas", indicadores["implementadas"]),
+        ("🟡 Programadas", indicadores["programadas"]),
+        ("🔴 Atrasadas", indicadores["atrasadas"]),
+        ("Pendentes de confirmação", indicadores["pendentes_confirmacao"]),
+        ("CNs críticas", indicadores["criticas"]),
     )
-    if not etapas_df.empty:
-        etapas_vencidas = etapas_df[etapas_df["Status"] == "ATRASADO"]
-        atrasos_por_etapa = (
-            etapas_vencidas["Etapa"].value_counts().rename_axis("Etapa").reset_index(name="Atrasos")
+    for inicio in (0, 3):
+        colunas = st.columns(3)
+        for coluna, (titulo, valor) in zip(colunas, kpis[inicio : inicio + 3]):
+            with coluna.container(border=True):
+                st.metric(titulo, valor)
+                if titulo == "CNs críticas":
+                    st.caption(
+                        f"{indicadores['criticas_atrasadas']} crítica(s) atrasada(s)"
+                    )
+    soma_status = (
+        indicadores["implementadas"]
+        + indicadores["programadas"]
+        + indicadores["atrasadas"]
+    )
+    st.caption(
+        f"Status classificados: {soma_status} de {indicadores['total']} CNs"
+        + (
+            f" · {indicadores['sem_status']} sem status reconhecido"
+            if indicadores["sem_status"]
+            else ""
         )
-        concluido = etapas_df["Data conclusão"].notna()
-        duracoes = (
-            pd.to_datetime(etapas_df.loc[concluido, "Data conclusão"])
-            - pd.to_datetime(etapas_df.loc[concluido, "Data planejada"])
-        ).dt.days.dropna()
-        conclusoes_cn = []
-        aderentes = []
-        for registro in dataframe.to_dict("records"):
-            finalizadas = [
-                etapa
-                for etapa in (registro.get("etapas") or [])
-                if etapa.get("data_conclusao")
-            ]
-            if not finalizadas:
-                continue
-            primeira_data = pd.to_datetime(registro["data_criacao"], errors="coerce")
-            ultima_data = max(
-                pd.to_datetime(etapa["data_conclusao"], errors="coerce")
-                for etapa in finalizadas
+    )
+
+    registros = dataframe.to_dict("records")
+    etapas_atrasadas = [
+        {
+            "CN": _formatar_identificador_cn(registro["numero_cn"]),
+            "Etapa": etapa["etapa"],
+        }
+        for registro in registros
+        for etapa in (registro.get("etapas") or [])
+        if etapa.get("status_calculado") == "ATRASADO"
+    ]
+    resumo_colunas = st.columns(2)
+    with resumo_colunas[0]:
+        st.plotly_chart(
+            _figura_contagem(dataframe, "familia", "CNs por família"),
+            use_container_width=True,
+        )
+    with resumo_colunas[1]:
+        st.subheader("Etapas com mais atrasos")
+        atrasos = pd.DataFrame(etapas_atrasadas)
+        if atrasos.empty:
+            st.success("Nenhuma etapa atrasada.")
+        else:
+            contagem_etapas = atrasos["Etapa"].value_counts().rename_axis(
+                "Etapa"
+            ).reset_index(name="Atrasos")
+            st.dataframe(
+                contagem_etapas.head(5),
+                hide_index=True,
+                use_container_width=True,
+                height=min(300, 44 + 36 * min(5, len(contagem_etapas))),
             )
-            if pd.notna(primeira_data) and pd.notna(ultima_data):
-                conclusoes_cn.append((ultima_data - primeira_data).days)
-            for etapa in finalizadas:
-                planejada = _formatar_data(etapa.get("data_planejada"))
-                real = _formatar_data(etapa.get("data_conclusao"))
-                if planejada is not None:
-                    aderentes.append(real <= planejada)
-        lead_time = sum(conclusoes_cn) / len(conclusoes_cn) if conclusoes_cn else None
-        aderencia_total = sum(aderentes) / len(aderentes) * 100 if aderentes else 0.0
-        col_lead, col_aderencia = st.columns(2)
-        col_lead.metric("Lead Time Médio", f"{lead_time:.1f} dias" if lead_time is not None else "—")
-        col_aderencia.metric("Aderência ao prazo", f"{aderencia_total:.1f}%")
-        col_criticas = st.columns(1)[0]
-        col_criticas.metric("CNs críticas atrasadas", int(criticas_atrasadas.sum()))
-    graficos = st.columns(2)
-    with graficos[0]:
-        st.plotly_chart(_figura_contagem(dataframe, "familia", "CNs por Família"), use_container_width=True)
-    with graficos[1]:
-        st.plotly_chart(_figura_contagem(dataframe, "descricao", "CNs por Descrição"), use_container_width=True)
-    graficos = st.columns(2)
-    with graficos[0]:
-        st.plotly_chart(_figura_contagem(dataframe, "responsavel_email", "CNs por Responsável"), use_container_width=True)
-    with graficos[1]:
-        st.plotly_chart(_figura_contagem(dataframe, "status", "CNs por Status"), use_container_width=True)
-    graficos = st.columns(2)
-    with graficos[0]:
-        if not etapas_df.empty:
-            st.plotly_chart(_figura_contagem(etapas_vencidas, "Etapa", "Etapas mais atrasadas"), use_container_width=True)
-    with graficos[1]:
-        implementacoes = []
-        for registro in dataframe.loc[implementadas].to_dict("records"):
-            datas_conclusao = [
-                pd.to_datetime(etapa.get("data_conclusao"), errors="coerce")
-                for etapa in (registro.get("etapas") or [])
-                if etapa.get("data_conclusao")
-            ]
-            if datas_conclusao:
-                implementacoes.append(
-                    {"Mês": max(datas_conclusao).to_period("M").strftime("%Y-%m")}
-                )
-        implementadas_por_mes = pd.DataFrame(implementacoes, columns=["Mês"])
-        if not implementadas_por_mes.empty:
+
+    lead_times: list[int] = []
+    aderencias: list[bool] = []
+    implementacoes: list[dict[str, str]] = []
+    for registro in registros:
+        etapas_registro = registro.get("etapas") or []
+        concluidas = [
+            etapa
+            for etapa in etapas_registro
+            if etapa.get("data_conclusao")
+        ]
+        if concluidas:
+            data_criacao = pd.to_datetime(registro["data_criacao"], errors="coerce")
+            data_final = max(
+                pd.to_datetime(etapa["data_conclusao"], errors="coerce")
+                for etapa in concluidas
+            )
+            if pd.notna(data_criacao) and pd.notna(data_final):
+                lead_times.append((data_final - data_criacao).days)
+        if _normalizar_status_visual(registro["status"]) == "IMPLEMENTADO" and concluidas:
+            implementacoes.append(
+                {
+                    "Mês": max(
+                        pd.to_datetime(etapa["data_conclusao"], errors="coerce")
+                        for etapa in concluidas
+                    ).to_period("M").strftime("%Y-%m")
+                }
+            )
+        for etapa in concluidas:
+            planejada = _formatar_data(etapa.get("data_planejada"))
+            realizada = _formatar_data(etapa.get("data_conclusao"))
+            if planejada is not None and realizada is not None:
+                aderencias.append(realizada <= planejada)
+    with st.expander("Indicadores de prazo e tendência"):
+        metricas = st.columns(3)
+        media_lead = sum(lead_times) / len(lead_times) if lead_times else None
+        media_aderencia = (
+            sum(aderencias) / len(aderencias) * 100 if aderencias else None
+        )
+        metricas[0].metric(
+            "Lead Time Médio",
+            f"{media_lead:.1f} dias" if media_lead is not None else "—",
+        )
+        metricas[1].metric(
+            "Aderência ao prazo",
+            f"{media_aderencia:.1f}%" if media_aderencia is not None else "—",
+        )
+        metricas[2].metric(
+            "CNs críticas atrasadas", indicadores["criticas_atrasadas"]
+        )
+        if implementacoes:
             st.plotly_chart(
-                _figura_contagem(implementadas_por_mes, "Mês", "Implementações por mês"),
+                _figura_contagem(
+                    pd.DataFrame(implementacoes),
+                    "Mês",
+                    "CNs implementadas por mês",
+                ),
                 use_container_width=True,
             )
 
@@ -406,78 +469,113 @@ def _gerar_dashboard(dataframe: pd.DataFrame) -> None:
 def _filtrar_cns(dataframe: pd.DataFrame) -> pd.DataFrame:
     if dataframe.empty:
         return dataframe
-    st.subheader("Filtros rápidos")
-    filtrado = dataframe
-    opcoes = (
-        ("Família", "familia", "filtro_cns_familia"),
-        ("Descrição", "descricao", "filtro_cns_descricao"),
-        ("Código CN", "codigo_cn", "filtro_cns_codigo"),
-        ("Responsável", "responsavel_email", "filtro_cns_responsavel"),
-        ("Status", "status", "filtro_cns_status"),
-        ("Criticidade", "criticidade", "filtro_cns_criticidade"),
-    )
-    for inicio in (0, 3):
-        controles = st.columns(3)
-        for controle, (rotulo, campo, chave) in zip(controles, opcoes[inicio : inicio + 3]):
-            valores = sorted(dataframe[campo].dropna().astype(str).unique())
-            escolhido = controle.selectbox(rotulo, ["Todos", *valores], key=chave)
-            if escolhido != "Todos":
-                filtrado = filtrado[filtrado[campo].astype(str) == escolhido]
-    datas = pd.to_datetime(filtrado["data_criacao"], errors="coerce").dt.date
-    periodo = st.date_input(
-        "Data de criação",
-        value=(date.today().replace(day=1), date.today()),
-        key="filtro_cns_data",
-    )
-    if isinstance(periodo, tuple) and len(periodo) == 2:
-        filtrado = filtrado[datas.between(periodo[0], periodo[1])]
-    etapas_por_cn = {
-        f"{registro.numero_cn} · {etapa['etapa']}": etapa["etapa"]
-        for registro in filtrado.itertuples(index=False)
-        for etapa in (registro.etapas or [])
-    }
-    etapa = st.selectbox(
-        "Etapa",
-        ["Todas", *sorted(set(etapas_por_cn.values()))],
-        key="filtro_cns_etapa",
-    )
-    if etapa != "Todas":
-        filtrado = filtrado[
-            filtrado["etapas"].apply(
-                lambda etapas: any(item["etapa"] == etapa for item in (etapas or []))
-            )
-        ]
+    st.subheader("Localizar CN")
     pesquisa = st.text_input(
-        "Pesquisar em resumo e observação",
-        key="pesquisa_textual_cns",
-    ).strip()
+        "Pesquisa inteligente",
+        placeholder="Número, descrição, família, responsável, resumo ou observação",
+        key="pesquisa_inteligente_cns",
+    ).strip().casefold()
+    filtrado = dataframe
     if pesquisa:
-        mascara = (
-            filtrado["resumo_modificacao"].fillna("").astype(str).str.contains(pesquisa, case=False, regex=False)
-            | filtrado["observacao"].fillna("").astype(str).str.contains(pesquisa, case=False, regex=False)
+        searchable = (
+            "numero_cn",
+            "codigo_cn",
+            "familia",
+            "descricao",
+            "responsavel_email",
+            "resumo_modificacao",
+            "observacao",
+            "criticidade",
         )
+        mascara = pd.Series(False, index=filtrado.index)
+        for campo in searchable:
+            mascara |= filtrado[campo].fillna("").astype(str).str.casefold().str.contains(
+                pesquisa, regex=False
+            )
+        mascara |= filtrado["status"].map(_normalizar_status_visual).str.casefold().str.contains(
+            pesquisa, regex=False
+        )
+        identificadores = filtrado["numero_cn"].map(
+            _formatar_identificador_cn
+        ).str.casefold()
+        mascara |= identificadores.str.contains(pesquisa, regex=False)
         filtrado = filtrado[mascara]
+
+    controles = st.columns(3)
+    numero = controles[0].text_input(
+        "Número CN",
+        placeholder="Ex.: 125",
+        key="filtro_numero_cns",
+    ).strip().casefold().replace("cn #", "").lstrip("0")
+    if numero:
+        filtrado = filtrado[
+            filtrado["numero_cn"].map(
+                lambda valor: _valor_texto(valor).casefold().replace("cn #", "").lstrip("0")
+            ).str.contains(numero, regex=False)
+        ]
+    for controle, rotulo, campo, chave in (
+        (controles[1], "Família", "familia", "filtro_cns_familia"),
+        (controles[2], "Descrição", "descricao", "filtro_cns_descricao"),
+    ):
+        valores = sorted(dataframe[campo].dropna().astype(str).unique())
+        escolhido = controle.selectbox(
+            rotulo, ["Todas", *valores], key=chave
+        )
+        if escolhido != "Todas":
+            filtrado = filtrado[filtrado[campo].astype(str) == escolhido]
+    controles = st.columns(3)
+    status = controles[0].selectbox(
+        "Status",
+        ["Todos", "PROGRAMADO", "IMPLEMENTADO", "ATRASADO"],
+        key="filtro_cns_status",
+    )
+    if status != "Todos":
+        filtrado = filtrado[
+            filtrado["status"].map(_normalizar_status_visual) == status
+        ]
+    responsaveis = sorted(dataframe["responsavel_email"].dropna().astype(str).unique())
+    responsavel = controles[1].selectbox(
+        "Responsável",
+        ["Todos", *responsaveis],
+        key="filtro_cns_responsavel",
+    )
+    if responsavel != "Todos":
+        filtrado = filtrado[filtrado["responsavel_email"] == responsavel]
+    criticidades = sorted(dataframe["criticidade"].dropna().astype(str).unique())
+    criticidade = controles[2].selectbox(
+        "Criticidade",
+        ["Todas", *criticidades],
+        key="filtro_cns_criticidade",
+    )
+    if criticidade != "Todas":
+        filtrado = filtrado[filtrado["criticidade"] == criticidade]
     return filtrado
 
 
 def _dataframe_exibicao(dataframe: pd.DataFrame) -> pd.DataFrame:
-    campos = {
-        "numero_cn": "Número CN",
-        "codigo_cn": "Código CN",
-        "familia": "Família",
-        "descricao": "Descrição",
-        "codigo_linha": "Código Linha",
-        "resumo_modificacao": "Resumo da Modificação",
-        "observacao": "Observação",
-        "status": "Status",
-        "responsavel_email": "Responsável",
-        "criticidade": "Criticidade",
-        "status_confirmacao": "Confirmação",
-        "data_criacao": "Data Criação",
-        "data_atualizacao": "Data Atualização",
-        "usuario_criacao": "Usuário Criação",
+    status_icon = {
+        "IMPLEMENTADO": "🟢 Implementado",
+        "PROGRAMADO": "🟡 Programado",
+        "ATRASADO": "🔴 Atrasado",
     }
-    return dataframe[list(campos)].rename(columns=campos)
+    responsaveis = st.session_state.get("_responsaveis_cns_nomes", {})
+    return pd.DataFrame(
+        {
+            "Número CN": dataframe["numero_cn"].map(_formatar_identificador_cn),
+            "Descrição": dataframe["descricao"],
+            "Família": dataframe["familia"],
+            "Status": dataframe["status"].map(
+                lambda valor: status_icon.get(
+                    _normalizar_status_visual(valor), _valor_texto(valor)
+                )
+            ),
+            "Responsável": dataframe["responsavel_email"].map(
+                lambda email: responsaveis.get(email, email)
+            ),
+            "Criticidade": dataframe["criticidade"],
+        },
+        index=dataframe.index,
+    )
 
 
 def _tela_cadastro(usuario: dict[str, Any], responsaveis: pd.DataFrame, dataframe: pd.DataFrame) -> None:
@@ -635,161 +733,283 @@ def _tela_acompanhamento(
     responsaveis: pd.DataFrame,
     dataframe: pd.DataFrame,
 ) -> None:
-    st.subheader("Acompanhamento e cronograma")
+    detalhe_id = st.session_state.get("_cn_detalhe_id")
+    if detalhe_id is not None:
+        encontrados = dataframe[dataframe["id"] == detalhe_id]
+        if not encontrados.empty:
+            _render_detalhe_cn(usuario, responsaveis, encontrados.iloc[0])
+            return
+        st.session_state.pop("_cn_detalhe_id", None)
+
     filtrado = _filtrar_cns(dataframe)
-    st.dataframe(_dataframe_exibicao(filtrado), hide_index=True, use_container_width=True)
     if filtrado.empty:
+        st.info("Nenhuma CN encontrada com os filtros informados.")
         return
-    opcoes = {
-        f"{linha.numero_cn} · {linha.codigo_cn} · {linha.familia}": int(linha.id)
-        for linha in filtrado.itertuples(index=False)
-    }
-    rotulo_cn = st.selectbox("CN para acompanhar", list(opcoes), key="cn_selecionada_acompanhamento")
-    registro = dataframe[dataframe["id"] == opcoes[rotulo_cn]].iloc[0]
+    exibicao = _dataframe_exibicao(filtrado).reset_index(drop=True)
+    st.caption(f"{len(filtrado)} CN(s). Selecione uma linha para abrir os detalhes.")
+    nonce = int(st.session_state.get("_tabela_cns_nonce", 0))
+    selecao = st.dataframe(
+        exibicao,
+        hide_index=True,
+        use_container_width=True,
+        height=min(520, 42 + 38 * min(len(exibicao), 12)),
+        on_select="rerun",
+        selection_mode="single-row",
+        key=f"tabela_acompanhamento_cns_{nonce}",
+        column_config={
+            "Número CN": st.column_config.TextColumn("CN", width="small"),
+            "Descrição": st.column_config.TextColumn("Descrição", width="large"),
+            "Família": st.column_config.TextColumn("Família", width="medium"),
+            "Status": st.column_config.TextColumn("Status", width="medium"),
+            "Responsável": st.column_config.TextColumn("Responsável", width="medium"),
+            "Criticidade": st.column_config.TextColumn("Criticidade", width="small"),
+        },
+    )
+    linhas_selecionadas = selecao.selection.rows
+    if linhas_selecionadas:
+        selecionado = filtrado.iloc[int(linhas_selecionadas[0])]
+        st.session_state["_cn_detalhe_id"] = int(selecionado["id"])
+        st.rerun()
+
+
+def _render_detalhe_cn(
+    usuario: dict[str, Any],
+    responsaveis: pd.DataFrame,
+    registro: pd.Series,
+) -> None:
+    mapa_nomes = st.session_state.get("_responsaveis_cns_nomes", {})
+    botao_voltar, _ = st.columns([1, 5])
+    if botao_voltar.button("← Voltar à lista", key="voltar_lista_detalhe_cn"):
+        st.session_state.pop("_cn_detalhe_id", None)
+        st.session_state["_tabela_cns_nonce"] = (
+            int(st.session_state.get("_tabela_cns_nonce", 0)) + 1
+        )
+        st.rerun()
+
+    numero = _formatar_identificador_cn(registro["numero_cn"])
+    st.title(numero)
+    st.subheader(str(registro["descricao"]))
+    st.caption(f"Código interno: {registro['codigo_cn']}")
+    st.caption(str(registro.get("resumo_modificacao") or ""))
+    if registro.get("observacao"):
+        with st.expander("Observação"):
+            st.write(registro["observacao"])
+    responsavel = mapa_nomes.get(
+        registro["responsavel_email"], registro["responsavel_email"]
+    )
+    data_criacao = _formatar_data(registro["data_criacao"])
+    data_criacao_rotulo = (
+        data_criacao.strftime("%d/%m/%Y") if data_criacao else "—"
+    )
+    confirmacao = str(registro.get("status_confirmacao") or "PENDENTE").upper()
+    confirmado_em = _formatar_data(registro.get("confirmado_em"))
+    confirmacao_rotulo = (
+        f"Confirmado · {confirmado_em.strftime('%d/%m/%Y')}"
+        if confirmacao == "CONFIRMADO" and confirmado_em
+        else "Confirmado"
+        if confirmacao == "CONFIRMADO"
+        else "Pendente de confirmação"
+    )
+    metadados = (
+        ("Família", registro["familia"]),
+        ("Responsável", responsavel),
+        ("Data de criação", data_criacao_rotulo),
+        ("Status geral", _normalizar_status_visual(registro["status"])),
+        ("Criticidade", registro["criticidade"]),
+        ("Recebimento", confirmacao_rotulo),
+    )
+    colunas = st.columns(len(metadados))
+    for coluna, (titulo, valor) in zip(colunas, metadados):
+        with coluna.container(border=True):
+            st.caption(titulo)
+            st.markdown(f"**{valor}**")
+
     if (
         registro["responsavel_email"].casefold() == usuario["email"].casefold()
-        and registro["status_confirmacao"] == "PENDENTE"
+        and str(registro["status_confirmacao"]).upper() == "PENDENTE"
+        and st.button(
+            "☑ Confirmo Recebimento",
+            type="primary",
+            key=f"confirmar_cn_{registro['id']}",
+        )
     ):
-        if st.button("☑ Confirmo Recebimento", type="primary", key=f"confirmar_cn_{registro['id']}"):
-            try:
-                confirmar_recebimento(int(registro["id"]), usuario["email"])
-            except (ValueError, PermissionError, SQLAlchemyError) as erro:
-                logger.exception("Falha ao confirmar recebimento da CN.")
-                st.error(f"Não foi possível confirmar o recebimento: {erro}")
-            else:
-                st.success("Recebimento confirmado e registrado.")
-                st.rerun()
-    etapas = registro["etapas"] or []
-    timeline = pd.DataFrame(
-        [
-            {
-                "Etapa": etapa["etapa"],
-                "Status": etapa["status_calculado"],
-                "Responsável": etapa["responsavel_email"],
-                "Prazo": _formatar_data(etapa["data_planejada"]),
-                "Conclusão real": _formatar_data(etapa["data_conclusao"]),
-            }
-            for etapa in etapas
-        ]
+        try:
+            confirmar_recebimento(int(registro["id"]), usuario["email"])
+        except (ValueError, PermissionError, SQLAlchemyError) as erro:
+            logger.exception("Falha ao confirmar recebimento da CN.")
+            st.error(f"Não foi possível confirmar o recebimento: {erro}")
+        else:
+            st.success("Recebimento confirmado e registrado.")
+            st.rerun()
+
+    etapas = sorted(
+        registro["etapas"] or [],
+        key=lambda etapa: (
+            ETAPAS_CN.index(etapa["etapa"])
+            if etapa["etapa"] in ETAPAS_CN
+            else len(ETAPAS_CN)
+        ),
     )
-    st.markdown("**Timeline das etapas**")
-    figura_timeline = go.Figure()
-    status_cores = {
-        "PENDENTE": "#95a5a6",
-        "EM ANDAMENTO": "#4da3ff",
-        "CONCLUÍDO": "#2ecc71",
-        "ATRASADO": "#f06f68",
+    concluidas = sum(
+        etapa["status_calculado"] == "CONCLUÍDO" for etapa in etapas
+    )
+    atrasadas = sum(etapa["status_calculado"] == "ATRASADO" for etapa in etapas)
+    pendentes = sum(etapa["status_calculado"] == "PENDENTE" for etapa in etapas)
+    em_andamento = sum(
+        etapa["status_calculado"] == "EM ANDAMENTO" for etapa in etapas
+    )
+    total_etapas = len(etapas)
+    percentual = concluidas / total_etapas if total_etapas else 0.0
+    st.subheader("Progresso das etapas")
+    st.progress(
+        percentual,
+        text=f"{percentual:.0%} · {concluidas} de {total_etapas} etapas concluídas",
+    )
+    resumo_etapas = st.columns(4)
+    for coluna, rotulo, valor in zip(
+        resumo_etapas,
+        ("Concluídas", "Pendentes", "Em andamento", "Atrasadas"),
+        (concluidas, pendentes, em_andamento, atrasadas),
+    ):
+        coluna.metric(rotulo, valor)
+
+    st.subheader("Etapas")
+    responsaveis_por_email = {
+        str(linha.email): str(linha.usuario)
+        for linha in responsaveis.itertuples(index=False)
     }
-    for status, cor in status_cores.items():
-        selecionadas = [linha for linha in timeline.to_dict("records") if linha["Status"] == status]
-        if selecionadas:
-            for campo_data, simbolo, nome in (
-                ("Prazo", "diamond", "Prazo"),
-                ("Conclusão real", "circle", "Conclusão real"),
-            ):
-                pontos = [linha for linha in selecionadas if linha[campo_data] is not None]
-                if pontos:
-                    figura_timeline.add_trace(
-                        go.Scatter(
-                            x=[linha[campo_data] for linha in pontos],
-                            y=[linha["Etapa"] for linha in pontos],
-                            mode="markers",
-                            name=f"{nome} · {status}",
-                            marker=dict(color=cor, symbol=simbolo, size=11),
-                            text=[linha["Responsável"] for linha in pontos],
-                            hovertemplate="%{y}<br>%{x|%d/%m/%Y}<br>%{text}<extra></extra>",
-                        )
+    colunas_etapas = st.columns(2)
+    hoje = date.today()
+    for indice, etapa in enumerate(etapas):
+        coluna = colunas_etapas[indice % 2]
+        with coluna.container(border=True):
+            status_etapa = etapa["status_calculado"]
+            prazo = _formatar_data(etapa.get("data_planejada"))
+            conclusao = _formatar_data(etapa.get("data_conclusao"))
+            if status_etapa == "CONCLUÍDO":
+                icone = "✅"
+                rotulo_status = "Concluído"
+            elif status_etapa == "ATRASADO":
+                icone = "🔴"
+                rotulo_status = "Atrasado"
+            elif status_etapa == "PENDENTE":
+                icone = "⚪"
+                rotulo_status = "Não iniciado"
+            elif prazo is not None and 0 <= (prazo - hoje).days <= 7:
+                icone = "🟡"
+                rotulo_status = "Próximo do vencimento"
+            else:
+                icone = "🔵"
+                rotulo_status = "Em andamento"
+            st.markdown(f"**{icone} {etapa['etapa']}**")
+            st.caption(rotulo_status)
+            st.write(f"Prazo: {prazo.strftime('%d/%m/%Y') if prazo else 'Não definido'}")
+            if conclusao:
+                st.write(f"Conclusão: {conclusao.strftime('%d/%m/%Y')}")
+            if status_etapa == "ATRASADO" and prazo:
+                st.error(f"Atrasado há {(hoje - prazo).days} dia(s)")
+            elif status_etapa == "EM ANDAMENTO" and prazo is not None:
+                dias_restantes = (prazo - hoje).days
+                if 0 <= dias_restantes <= 7:
+                    st.warning(
+                        "Vence hoje"
+                        if dias_restantes == 0
+                        else f"Vence em {dias_restantes} dia(s)"
                     )
-    figura_timeline.update_layout(
-        xaxis_title="Data",
-        yaxis_title="Etapa",
-        paper_bgcolor="rgba(0,0,0,0)",
-        plot_bgcolor="rgba(0,0,0,0)",
-        font_color="#f7f9fc",
-        height=420,
-        margin=dict(l=15, r=15, t=20, b=20),
-    )
-    st.plotly_chart(figura_timeline, use_container_width=True)
-    st.dataframe(timeline, hide_index=True, use_container_width=True)
+            st.write(
+                "Responsável: "
+                + responsaveis_por_email.get(
+                    str(etapa["responsavel_email"]),
+                    str(etapa["responsavel_email"]),
+                )
+            )
+
     if responsaveis.empty:
         return
     labels = {
         f"{linha.usuario} · {linha.email}": linha.email
         for linha in responsaveis.itertuples(index=False)
     }
-    etapa_selecionada = st.selectbox(
-        "Editar etapa",
-        ETAPAS_CN,
-        key=f"etapa_editar_{registro['id']}",
-    )
-    etapa_atual = next((etapa for etapa in etapas if etapa["etapa"] == etapa_selecionada), {})
-    prazo_atual = _formatar_data(etapa_atual.get("data_planejada"))
-    conclusao_atual = _formatar_data(etapa_atual.get("data_conclusao"))
-    atual_email = etapa_atual.get("responsavel_email")
-    responsaveis_etapa = list(labels.values())
-    idx_email = (
-        responsaveis_etapa.index(atual_email)
-        if atual_email in responsaveis_etapa
-        else 0
-    )
-    pode_editar_etapa = (
-        usuario["perfil"] in PAPEIS_AUDITORIA
-        or atual_email.casefold() == usuario["email"].casefold()
-    )
-    if pode_editar_etapa:
-        with st.form(f"editar_etapa_cn_{registro['id']}"):
-            p1, p2, p3 = st.columns(3)
-            prazo = p1.date_input(
-                "Data planejada (prazo)",
-                value=prazo_atual,
-                key=f"prazo_editar_{registro['id']}_{etapa_selecionada}",
-            )
-            conclusao = p2.date_input(
-                "Data real de conclusão",
-                value=conclusao_atual,
-                key=f"conclusao_editar_{registro['id']}_{etapa_selecionada}",
-            )
-            resp_email = p3.selectbox(
-                "Responsável pela etapa",
-                responsaveis_etapa,
-                index=idx_email,
-                format_func=lambda email: next(
-                    (nome for nome, valor in labels.items() if valor == email),
-                    email,
-                ),
-                key=f"responsavel_editar_{registro['id']}_{etapa_selecionada}",
-            )
-            salvar = st.form_submit_button("Salvar etapa")
-        if salvar:
-            try:
-                atualizar_etapa(
-                    int(registro["id"]),
-                    etapa_selecionada,
-                    prazo,
-                    conclusao,
-                    resp_email,
-                    usuario["email"],
+    emails_responsaveis = list(labels.values())
+    with st.expander("Atualizar etapa"):
+        etapa_selecionada = st.selectbox(
+            "Etapa",
+            ETAPAS_CN,
+            key=f"etapa_editar_{registro['id']}",
+        )
+        etapa_atual = next(
+            (etapa for etapa in etapas if etapa["etapa"] == etapa_selecionada), {}
+        )
+        prazo_atual = _formatar_data(etapa_atual.get("data_planejada"))
+        conclusao_atual = _formatar_data(etapa_atual.get("data_conclusao"))
+        atual_email = str(etapa_atual.get("responsavel_email", ""))
+        idx_email = (
+            emails_responsaveis.index(atual_email)
+            if atual_email in emails_responsaveis
+            else 0
+        )
+        pode_editar = (
+            usuario["perfil"] in PAPEIS_AUDITORIA
+            or atual_email.casefold() == usuario["email"].casefold()
+        )
+        if pode_editar:
+            with st.form(f"editar_etapa_cn_{registro['id']}"):
+                p1, p2, p3 = st.columns(3)
+                prazo_novo = p1.date_input(
+                    "Data planejada (prazo)",
+                    value=prazo_atual,
+                    key=f"prazo_editar_{registro['id']}_{etapa_selecionada}",
                 )
-            except (ValueError, SQLAlchemyError, PermissionError) as erro:
-                logger.exception("Falha ao atualizar etapa da CN.")
-                st.error(f"Não foi possível atualizar a etapa: {erro}")
-            else:
-                st.success("Etapa atualizada.")
-                st.rerun()
-    else:
-        st.info("Somente o responsável designado ou os perfis ADMIN/QUALIDADE podem editar esta etapa.")
+                conclusao_nova = p2.date_input(
+                    "Data real de conclusão",
+                    value=conclusao_atual,
+                    key=f"conclusao_editar_{registro['id']}_{etapa_selecionada}",
+                )
+                responsavel_novo = p3.selectbox(
+                    "Responsável pela etapa",
+                    emails_responsaveis,
+                    index=idx_email,
+                    format_func=lambda email: next(
+                        (nome for nome, valor in labels.items() if valor == email),
+                        email,
+                    ),
+                    key=f"responsavel_editar_{registro['id']}_{etapa_selecionada}",
+                )
+                salvar_etapa = st.form_submit_button("Salvar etapa")
+            if salvar_etapa:
+                try:
+                    atualizar_etapa(
+                        int(registro["id"]),
+                        etapa_selecionada,
+                        prazo_novo,
+                        conclusao_nova,
+                        responsavel_novo,
+                        usuario["email"],
+                    )
+                except (ValueError, SQLAlchemyError, PermissionError) as erro:
+                    logger.exception("Falha ao atualizar etapa da CN.")
+                    st.error(f"Não foi possível atualizar a etapa: {erro}")
+                else:
+                    st.success("Etapa atualizada.")
+                    st.rerun()
+        else:
+            st.info(
+                "Somente o responsável designado ou os perfis ADMIN/QUALIDADE "
+                "podem editar esta etapa."
+            )
+
     if usuario["perfil"] in PAPEIS_AUDITORIA:
         with st.expander("Editar dados gerais da CN"):
             responsavel_map = {
                 f"{linha.usuario} · {linha.email}": linha.email
                 for linha in responsaveis.itertuples(index=False)
             }
-            responsavel_labels = list(responsavel_map)
-            atual_resp = registro["responsavel_email"]
+            rotulos_resp = list(responsavel_map)
+            atual_resp = str(registro["responsavel_email"])
             atual_idx = next(
                 (
                     index
-                    for index, label in enumerate(responsavel_labels)
+                    for index, label in enumerate(rotulos_resp)
                     if responsavel_map[label] == atual_resp
                 ),
                 0,
@@ -797,19 +1017,24 @@ def _tela_acompanhamento(
             with st.form(f"editar_dados_cn_{registro['id']}"):
                 familia = st.text_input("Família", value=registro["familia"])
                 descricao = st.text_input("Descrição", value=registro["descricao"])
-                codigo_linha = st.text_input(
+                st.text_input(
                     "Código Linha",
                     value=registro["codigo_linha"],
                     disabled=True,
                 )
-                codigo_cn = st.text_input("Código CN", value=registro["codigo_cn"])
-                resumo = st.text_area(
-                    "Resumo da Modificação", value=registro["resumo_modificacao"]
+                codigo_cn = st.text_input(
+                    "Código interno", value=registro["codigo_cn"]
                 )
-                observacao = st.text_area("Observação", value=registro["observacao"])
-                responsavel = st.selectbox(
+                resumo = st.text_area(
+                    "Resumo da Modificação",
+                    value=registro["resumo_modificacao"],
+                )
+                observacao = st.text_area(
+                    "Observação", value=registro["observacao"]
+                )
+                responsavel_label = st.selectbox(
                     "Responsável",
-                    responsavel_labels,
+                    rotulos_resp,
                     index=atual_idx,
                     key=f"responsavel_geral_cn_{registro['id']}",
                 )
@@ -821,9 +1046,9 @@ def _tela_acompanhamento(
                 )
                 salvar_dados = st.form_submit_button("Salvar dados da CN")
             if salvar_dados:
-                linha_automatica = st.session_state.get("_referencias_cns", {}).get(
-                    "codigo_linha", {}
-                ).get(descricao.casefold(), codigo_linha)
+                linha_automatica = st.session_state.get(
+                    "_referencias_cns", {}
+                ).get("codigo_linha", {}).get(descricao.casefold(), registro["codigo_linha"])
                 try:
                     atualizar_cn(
                         int(registro["id"]),
@@ -834,7 +1059,7 @@ def _tela_acompanhamento(
                             "codigo_cn": codigo_cn,
                             "resumo_modificacao": resumo,
                             "observacao": observacao,
-                            "responsavel_email": responsavel_map[responsavel],
+                            "responsavel_email": responsavel_map[responsavel_label],
                             "criticidade": criticidade,
                         },
                         usuario["email"],
@@ -1007,6 +1232,10 @@ def render_gestao_cns() -> None:
         logger.exception("Falha ao inicializar a Gestão de CN's.")
         st.error(f"Não foi possível carregar os dados das CNs: {erro}")
         return
+    st.session_state["_responsaveis_cns_nomes"] = {
+        str(linha.email): str(linha.usuario)
+        for linha in responsaveis.itertuples(index=False)
+    }
     _processar_escalonamentos_periodicamente()
     opcoes = [
         "Dashboard",

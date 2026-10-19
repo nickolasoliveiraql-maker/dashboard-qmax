@@ -7,8 +7,14 @@ import unittest
 from unittest.mock import patch
 
 import openpyxl
+import pandas as pd
 
-from core.cn_management import analisar_planilha_cns
+from core.cn_management import (
+    _contagens_status,
+    _formatar_identificador_cn,
+    _indicadores_dashboard,
+    analisar_planilha_cns,
+)
 from database.calibration_store import (
     DATABASE_URL_SECRET,
     _engine_para_url,
@@ -202,6 +208,57 @@ class CNManagementTests(unittest.TestCase):
             self.assertEqual(data_para_iso(value, "G", 3)[0], "NA")
         self.assertEqual(data_para_iso("19/10/2026", "G", 3)[0], "2026-10-19")
         self.assertIsNotNone(data_para_iso("10/10/2026\n15/10/2026", "G", 3)[1])
+
+    def test_display_identifier_uses_sequence_and_pads_three_digits(self):
+        self.assertEqual(_formatar_identificador_cn("1"), "CN #001")
+        self.assertEqual(_formatar_identificador_cn("125"), "CN #125")
+        self.assertEqual(
+            _formatar_identificador_cn("3616947-06"),
+            "CN #3616947-06",
+        )
+
+    def test_dashboard_status_buckets_normalize_text_and_reconcile_total(self):
+        dataframe = pd.DataFrame(
+            {
+                "status": [
+                    " ATRASADO ",
+                    "PROGRAMADO",
+                    "IMPLEMENTADO",
+                    "atrasada",
+                    None,
+                ],
+                "status_confirmacao": [
+                    "PENDENTE",
+                    "CONFIRMADO",
+                    "CONFIRMADO",
+                    None,
+                    "PENDENTE",
+                ],
+                "criticidade": ["Alta", "Média", "Alta", "Alta", "Baixa"],
+            }
+        )
+        self.assertEqual(
+            _contagens_status(dataframe),
+            {
+                "IMPLEMENTADO": 1,
+                "PROGRAMADO": 1,
+                "ATRASADO": 2,
+                "OUTROS": 1,
+            },
+        )
+        indicadores = _indicadores_dashboard(dataframe)
+        self.assertEqual(indicadores["total"], 5)
+        self.assertEqual(indicadores["implementadas"], 1)
+        self.assertEqual(indicadores["programadas"], 1)
+        self.assertEqual(indicadores["atrasadas"], 2)
+        self.assertEqual(indicadores["sem_status"], 1)
+        self.assertEqual(
+            indicadores["implementadas"]
+            + indicadores["programadas"]
+            + indicadores["atrasadas"]
+            + indicadores["sem_status"],
+            indicadores["total"],
+        )
 
     def test_confirmation_audit_and_automatic_implementation_status(self):
         registros, _ = analisar_planilha_cns(
