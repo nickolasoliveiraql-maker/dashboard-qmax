@@ -30,6 +30,7 @@ from database.cn_store import (
     carregar_auditoria_administracao,
     carregar_cns,
     carregar_notificacoes,
+    carregar_referencias_cns,
     carregar_responsaveis,
     carregar_todas_notificacoes_administracao,
     confirmar_recebimento,
@@ -44,6 +45,7 @@ from database.cn_store import (
     marcar_notificacao_lida,
     processar_escalonamentos,
     registrar_alerta_importacao,
+    salvar_referencias_cns,
     salvar_responsavel,
 )
 
@@ -92,6 +94,15 @@ def analisar_planilha_cns(conteudo: bytes) -> tuple[list[dict[str, Any]], list[d
         linhas_apoio = list(
             apoio.iter_rows(min_row=1, max_col=4, values_only=True)
         )
+        referencias_planilha = [
+            {
+                "familia": _valor_texto(linha[0]),
+                "descricao": _valor_texto(linha[2]),
+                "codigo_linha": _valor_texto(linha[3]),
+            }
+            for linha in linhas_apoio
+            if any(_valor_texto(linha[indice]) for indice in (0, 2, 3))
+        ]
         st.session_state["_referencias_cns"] = {
             "familias": sorted(
                 {
@@ -112,6 +123,7 @@ def analisar_planilha_cns(conteudo: bytes) -> tuple[list[dict[str, Any]], list[d
                 for linha in linhas_apoio
                 if _valor_texto(linha[2])
             },
+            "linhas": referencias_planilha,
         }
         linha_por_descricao = {
             _valor_texto(linha[2]).casefold(): _valor_texto(linha[3])
@@ -602,6 +614,12 @@ def _tela_cadastro(usuario: dict[str, Any], responsaveis: pd.DataFrame, datafram
         set(referencias.get("descricoes", []))
         | (set(dataframe["descricao"].dropna().astype(str)) if not dataframe.empty else set())
     )
+    if not familias or not descricoes:
+        st.info(
+            "As listas de Família e Descrição são carregadas da aba Planilha1. "
+            "Para carregá-las, selecione a planilha em “Importar planilha”; "
+            "não é necessário clicar em “Importar CNs”."
+        )
     mapa_linhas = referencias.get("codigo_linha", {})
     if not mapa_linhas and not dataframe.empty:
         mapa_linhas = {
@@ -684,6 +702,19 @@ def _tela_importacao(usuario: dict[str, Any], responsaveis: pd.DataFrame) -> Non
     except (ValueError, OSError) as erro:
         st.error(str(erro))
         return
+    try:
+        salvar_referencias_cns(
+            st.session_state["_referencias_cns"],
+            usuario["email"],
+        )
+    except (PermissionError, SQLAlchemyError) as erro:
+        logger.exception("Falha ao salvar listas de referência da planilha CN.")
+        st.error(f"Não foi possível salvar as listas de Família e Descrição: {erro}")
+        return
+    st.success(
+        "Listas de Família e Descrição atualizadas. "
+        "Elas ficarão disponíveis mesmo sem importar as CNs."
+    )
     if responsaveis.empty:
         st.warning("Cadastre pelo menos um responsável antes de importar.")
         return
@@ -1510,10 +1541,13 @@ def render_gestao_cns() -> None:
     try:
         dataframe = carregar_cns()
         responsaveis = carregar_responsaveis()
+        referencias = carregar_referencias_cns()
     except SQLAlchemyError as erro:
         logger.exception("Falha ao inicializar a Gestão de CN's.")
         st.error(f"Não foi possível carregar os dados das CNs: {erro}")
         return
+    if referencias["familias"] or referencias["descricoes"]:
+        st.session_state["_referencias_cns"] = referencias
     st.session_state["_responsaveis_cns_nomes"] = {
         str(linha.email): str(linha.usuario)
         for linha in responsaveis.itertuples(index=False)

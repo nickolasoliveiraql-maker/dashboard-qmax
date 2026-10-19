@@ -38,6 +38,15 @@ CRITICIDADES = ("Alta", "Média", "Baixa")
 
 metadata = MetaData()
 
+cn_referencias = Table(
+    "cn_referencias",
+    metadata,
+    Column("id", Integer, primary_key=True, autoincrement=True),
+    Column("familia", Text, nullable=False, default=""),
+    Column("descricao", Text, nullable=False, default=""),
+    Column("codigo_linha", Text, nullable=False, default=""),
+)
+
 cn_registros = Table(
     "cn_registros",
     metadata,
@@ -133,6 +142,89 @@ def inicializar_banco(database_url: str | None = None) -> None:
             conexao.exec_driver_sql(
                 "ALTER TABLE cn_confirmacoes ADD COLUMN solicitada_em DATETIME"
             )
+
+
+def salvar_referencias_cns(
+    referencias: dict[str, Any],
+    usuario: str,
+    database_url: str | None = None,
+) -> None:
+    linhas = {
+        (
+            str(linha.get("familia") or "").strip(),
+            str(linha.get("descricao") or "").strip(),
+            str(linha.get("codigo_linha") or "").strip(),
+        )
+        for linha in referencias.get("linhas", [])
+        if any(
+            str(linha.get(campo) or "").strip()
+            for campo in ("familia", "descricao", "codigo_linha")
+        )
+    }
+    inicializar_banco(database_url)
+    with _engine(database_url).begin() as conexao:
+        _exigir_perfil(conexao, usuario, {"ADMIN", "QUALIDADE"})
+        existentes = {
+            (
+                linha["familia"],
+                linha["descricao"],
+                linha["codigo_linha"],
+            )
+            for linha in conexao.execute(
+                select(
+                    cn_referencias.c.familia,
+                    cn_referencias.c.descricao,
+                    cn_referencias.c.codigo_linha,
+                )
+            ).mappings()
+        }
+        if linhas == existentes:
+            return
+        conexao.execute(delete(cn_referencias))
+        if linhas:
+            conexao.execute(
+                insert(cn_referencias),
+                [
+                    {
+                        "familia": familia,
+                        "descricao": descricao,
+                        "codigo_linha": codigo_linha,
+                    }
+                    for familia, descricao, codigo_linha in sorted(linhas)
+                ],
+            )
+
+
+def carregar_referencias_cns(
+    database_url: str | None = None,
+) -> dict[str, Any]:
+    inicializar_banco(database_url)
+    with _engine(database_url).connect() as conexao:
+        linhas = [
+            dict(linha)
+            for linha in conexao.execute(
+                select(
+                    cn_referencias.c.familia,
+                    cn_referencias.c.descricao,
+                    cn_referencias.c.codigo_linha,
+                ).order_by(
+                    cn_referencias.c.familia,
+                    cn_referencias.c.descricao,
+                )
+            ).mappings()
+        ]
+    return {
+        "familias": sorted({linha["familia"] for linha in linhas if linha["familia"]}),
+        "descricoes": sorted(
+            {linha["descricao"] for linha in linhas if linha["descricao"]}
+        ),
+        "codigo_linha": {
+            linha["descricao"].casefold(): linha["codigo_linha"]
+            for linha in linhas
+            if linha["descricao"]
+        },
+        "linhas": linhas,
+    }
 
 
 def _auditar(
