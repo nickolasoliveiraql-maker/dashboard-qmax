@@ -2291,13 +2291,24 @@ def _carregar_indicadores_central():
         )
 
     try:
-        from database.cn_store import resumir_cns
+        from database import cn_store
 
-        total_cns, cns_atrasadas = resumir_cns()
-        indicadores["grupo_confiabilidade"] = (
-            f"{total_cns} CNs",
-            f"{cns_atrasadas} atrasadas",
-        )
+        resumir_cns = getattr(cn_store, "resumir_cns", None)
+        if not callable(resumir_cns):
+            logger.error(
+                "O database/cn_store.py publicado não contém resumir_cns; "
+                "publique a versão atualizada do módulo."
+            )
+            indicadores["grupo_confiabilidade"] = (
+                "Indicadores indisponíveis",
+                "Atualize database/cn_store.py",
+            )
+        else:
+            total_cns, cns_atrasadas = resumir_cns()
+            indicadores["grupo_confiabilidade"] = (
+                f"{total_cns} CNs",
+                f"{cns_atrasadas} atrasadas",
+            )
     except ModuleNotFoundError as erro:
         if erro.name not in {"database.cn_store", "core.cn_management"}:
             raise
