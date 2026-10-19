@@ -24,7 +24,6 @@ from config.settings import (
     MONTH_ORDER,
 )
 from core.calibration_management import render_gestao_calibracao
-from core.cn_management import render_gestao_cns
 from core.pdf_batch import analisar_lote_certificados
 from database.connection import carregar_dataframe, salvar_dataframe
 
@@ -2584,7 +2583,20 @@ if tipo_painel == "Certificados de Calibração":
 elif tipo_painel == "Gestão de Calibração":
     render_gestao_calibracao()
 elif tipo_painel == "Gestão de CN's":
-    render_gestao_cns()
+    try:
+        from core.cn_management import render_gestao_cns
+    except ModuleNotFoundError as erro:
+        if erro.name not in {"core.cn_management", "database.cn_store"}:
+            raise
+        st.error(
+            "O módulo Gestão de CN's não está completo nesta publicação."
+        )
+        st.info(
+            "Publique também os arquivos `core/cn_management.py` e "
+            "`database/cn_store.py` junto com `app.py`."
+        )
+    else:
+        render_gestao_cns()
 elif tipo_painel == "Custos da não Qualidade":
     try:
         colunas_adicionais = None
