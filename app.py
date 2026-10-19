@@ -24,6 +24,7 @@ from config.settings import (
     MONTH_ORDER,
 )
 from core.calibration_management import render_gestao_calibracao
+from core.cn_management import render_gestao_cns
 from core.pdf_batch import analisar_lote_certificados
 from database.connection import carregar_dataframe, salvar_dataframe
 
@@ -2277,6 +2278,12 @@ PAINEIS = [
         "Gestão de Calibração",
         "Acompanhe vencimentos, status, equipamentos e relatórios de calibração.",
     ),
+    (
+        "Gestão de CN's",
+        "📋",
+        "Gestão de CN's",
+        "Gerencie CNs, etapas, prazos, responsáveis e confirmações em um só lugar.",
+    ),
 ]
 
 if st.session_state.get("painel_ativo") not in {
@@ -2576,6 +2583,8 @@ if tipo_painel == "Certificados de Calibração":
         )
 elif tipo_painel == "Gestão de Calibração":
     render_gestao_calibracao()
+elif tipo_painel == "Gestão de CN's":
+    render_gestao_cns()
 elif tipo_painel == "Custos da não Qualidade":
     try:
         colunas_adicionais = None

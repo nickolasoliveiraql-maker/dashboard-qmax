@@ -1,0 +1,931 @@
+from __future__ import annotations
+
+from datetime import date, datetime, timezone
+import re
+from typing import Any
+
+import pandas as pd
+from sqlalchemy import Column, DateTime, Integer, MetaData, String, Table, Text, insert, select, update
+from sqlalchemy import inspect
+from sqlalchemy.engine import Engine
+from sqlalchemy.exc import IntegrityError
+
+from database.calibration_store import (
+    _engine,
+    _exigir_perfil,
+    inicializar_banco as inicializar_banco_calibracao,
+)
+
+
+ETAPAS_CN = (
+    "MYLAR/AJUDA VISUAL (ATBO)",
+    "MYLAR/AJUDA VISUAL (QUALY)",
+    "MASTER BOARD (ATBO)",
+    "MASTER BOARD (QUALY)",
+    "PROG. (ATBO)",
+    "PROG. (QUALY)",
+    "DUPLICAÇÃO",
+    "MYLAR DE INSP.",
+    "DATA BP",
+    "PPAP",
+)
+STATUS_ETAPA = ("PENDENTE", "EM ANDAMENTO", "CONCLUÍDO", "ATRASADO")
+STATUS_CN = ("PROGRAMADO", "IMPLEMENTADO", "ATRASADO")
+CRITICIDADES = ("Alta", "Média", "Baixa")
+
+metadata = MetaData()
+
+cn_registros = Table(
+    "cn_registros",
+    metadata,
+    Column("id", Integer, primary_key=True, autoincrement=True),
+    Column("numero_cn", String(200), nullable=False, unique=True),
+    Column("familia", Text, nullable=False),
+    Column("descricao", Text, nullable=False),
+    Column("codigo_linha", Text, nullable=False, default=""),
+    Column("codigo_cn", Text, nullable=False),
+    Column("resumo_modificacao", Text, nullable=False, default=""),
+    Column("observacao", Text, nullable=False, default=""),
+    Column("status", String(30), nullable=False),
+    Column("responsavel_email", String(320), nullable=False),
+    Column("criticidade", String(20), nullable=False, default="Média"),
+    Column("data_criacao", DateTime(timezone=True), nullable=False),
+    Column("data_atualizacao", DateTime(timezone=True), nullable=False),
+    Column("usuario_criacao", String(320), nullable=False),
+)
+
+cn_etapas = Table(
+    "cn_etapas",
+    metadata,
+    Column("id", Integer, primary_key=True, autoincrement=True),
+    Column("cn_id", Integer, nullable=False),
+    Column("etapa", String(100), nullable=False),
+    Column("data_planejada", String(30), nullable=False, default="NA"),
+    Column("data_conclusao", String(30)),
+    Column("responsavel_email", String(320), nullable=False),
+)
+
+cn_responsaveis = Table(
+    "cn_responsaveis",
+    metadata,
+    Column("id", Integer, primary_key=True, autoincrement=True),
+    Column("usuario", String(320), nullable=False, unique=True),
+    Column("email", String(320), nullable=False, unique=True),
+    Column("setor", String(200), nullable=False),
+    Column("ativo", Integer, nullable=False, default=1),
+)
+
+cn_confirmacoes = Table(
+    "cn_confirmacoes",
+    metadata,
+    Column("id", Integer, primary_key=True, autoincrement=True),
+    Column("cn_id", Integer, nullable=False, unique=True),
+    Column("status", String(30), nullable=False),
+    Column("solicitada_em", DateTime(timezone=True), nullable=False),
+    Column("data_hora", DateTime(timezone=True)),
+    Column("usuario", String(320)),
+)
+
+cn_auditoria = Table(
+    "cn_auditoria",
+    metadata,
+    Column("id", Integer, primary_key=True, autoincrement=True),
+    Column("data_hora", DateTime(timezone=True), nullable=False),
+    Column("usuario", String(320), nullable=False),
+    Column("numero_cn", String(200), nullable=False),
+    Column("campo", String(200), nullable=False),
+    Column("valor_antigo", Text, nullable=False),
+    Column("valor_novo", Text, nullable=False),
+    Column("tipo_alteracao", String(50), nullable=False),
+    Column("detalhe", Text, nullable=False, default=""),
+)
+
+cn_notificacoes = Table(
+    "cn_notificacoes",
+    metadata,
+    Column("id", Integer, primary_key=True, autoincrement=True),
+    Column("cn_id", Integer, nullable=False),
+    Column("destinatario", String(320), nullable=False),
+    Column("tipo", String(100), nullable=False),
+    Column("mensagem", Text, nullable=False),
+    Column("data_hora", DateTime(timezone=True), nullable=False),
+    Column("lida", Integer, nullable=False, default=0),
+)
+
+
+def _agora() -> datetime:
+    return datetime.now(timezone.utc).replace(microsecond=0)
+
+
+def inicializar_banco(database_url: str | None = None) -> None:
+    inicializar_banco_calibracao(database_url)
+    engine = _engine(database_url)
+    metadata.create_all(engine)
+    colunas_confirmacao = {
+        coluna["name"]
+        for coluna in inspect(engine).get_columns("cn_confirmacoes")
+    }
+    if "solicitada_em" not in colunas_confirmacao:
+        with engine.begin() as conexao:
+            conexao.exec_driver_sql(
+                "ALTER TABLE cn_confirmacoes ADD COLUMN solicitada_em DATETIME"
+            )
+
+
+def _auditar(
+    conexao: Any,
+    usuario: str,
+    numero_cn: str,
+    campo: str,
+    antigo: Any,
+    novo: Any,
+    tipo: str = "EDIÇÃO",
+    detalhe: str = "",
+) -> None:
+    conexao.execute(
+        insert(cn_auditoria).values(
+            data_hora=_agora(),
+            usuario=usuario,
+            numero_cn=numero_cn,
+            campo=campo,
+            valor_antigo="" if antigo is None else str(antigo),
+            valor_novo="" if novo is None else str(novo),
+            tipo_alteracao=tipo,
+            detalhe=detalhe,
+        )
+    )
+
+
+def _notificar(
+    conexao: Any,
+    cn_id: int,
+    destinatario: str,
+    tipo: str,
+    mensagem: str,
+) -> None:
+    conexao.execute(
+        insert(cn_notificacoes).values(
+            cn_id=cn_id,
+            destinatario=destinatario,
+            tipo=tipo,
+            mensagem=mensagem,
+            data_hora=_agora(),
+            lida=0,
+        )
+    )
+
+
+def _validar_codigo(codigo: Any, rotulo: str) -> str:
+    texto = "" if codigo is None else str(codigo).strip()
+    if not texto:
+        raise ValueError(f"{rotulo} é obrigatório.")
+    return texto
+
+
+def _data_iso(valor: Any, campo: str, permitir_na: bool = False) -> str:
+    if valor is None or (isinstance(valor, str) and not valor.strip()):
+        return "NA" if permitir_na else ""
+    if permitir_na and str(valor).strip().upper() == "NA":
+        return "NA"
+    if isinstance(valor, datetime):
+        return valor.date().isoformat()
+    if isinstance(valor, date):
+        return valor.isoformat()
+    texto = str(valor).strip()
+    try:
+        return date.fromisoformat(texto).isoformat()
+    except ValueError as erro:
+        raise ValueError(f"{campo}: use uma data válida ou NA.") from erro
+
+
+def criar_cn(
+    dados: dict[str, Any],
+    etapas: dict[str, dict[str, Any]],
+    usuario: str,
+    database_url: str | None = None,
+) -> int:
+    inicializar_banco(database_url)
+    numero = _validar_codigo(dados.get("numero_cn"), "Número CN")
+    codigo = _validar_codigo(dados.get("codigo_cn"), "Código CN")
+    responsavel = _validar_codigo(dados.get("responsavel_email"), "Responsável")
+    familia = _validar_codigo(dados.get("familia"), "Família")
+    descricao = _validar_codigo(dados.get("descricao"), "Descrição")
+    criticidade = str(dados.get("criticidade", "Média"))
+    if criticidade not in CRITICIDADES:
+        raise ValueError("Criticidade inválida.")
+    with _engine(database_url).begin() as conexao:
+        actor = _exigir_perfil(conexao, usuario, {"ADMIN", "QUALIDADE"})
+        responsavel_ativo = conexao.execute(
+            select(cn_responsaveis.c.email).where(
+                cn_responsaveis.c.email == responsavel.casefold(),
+                cn_responsaveis.c.ativo == 1,
+            )
+        ).first()
+        if responsavel_ativo is None:
+            raise ValueError("Selecione um responsável ativo cadastrado.")
+        try:
+            resultado = conexao.execute(
+                insert(cn_registros).values(
+                    numero_cn=numero,
+                    familia=familia,
+                    descricao=descricao,
+                    codigo_linha=str(dados.get("codigo_linha") or ""),
+                    codigo_cn=codigo,
+                    resumo_modificacao=str(dados.get("resumo_modificacao") or ""),
+                    observacao=str(dados.get("observacao") or ""),
+                    status="PROGRAMADO",
+                    responsavel_email=responsavel,
+                    criticidade=criticidade,
+                    data_criacao=_agora(),
+                    data_atualizacao=_agora(),
+                    usuario_criacao=actor["email"],
+                )
+            )
+        except IntegrityError as erro:
+            raise ValueError("Já existe uma CN com esse número.") from erro
+        cn_id = int(resultado.inserted_primary_key[0])
+        for nome_etapa in ETAPAS_CN:
+            valores = etapas.get(nome_etapa, {})
+            responsavel_etapa = str(
+                valores.get("responsavel_email") or responsavel
+            ).casefold()
+            if conexao.execute(
+                select(cn_responsaveis.c.email).where(
+                    cn_responsaveis.c.email == responsavel_etapa,
+                    cn_responsaveis.c.ativo == 1,
+                )
+            ).first() is None:
+                raise ValueError(f"Responsável inválido para a etapa {nome_etapa}.")
+            conexao.execute(
+                insert(cn_etapas).values(
+                    cn_id=cn_id,
+                    etapa=nome_etapa,
+                    data_planejada=_data_iso(
+                        valores.get("data_planejada", "NA"),
+                        f"Prazo de {nome_etapa}",
+                        permitir_na=True,
+                    ),
+                    data_conclusao=_data_iso(
+                        valores.get("data_conclusao"),
+                        f"Conclusão de {nome_etapa}",
+                    )
+                    or None,
+                    responsavel_email=responsavel_etapa,
+                )
+            )
+        conexao.execute(
+            insert(cn_confirmacoes).values(
+                cn_id=cn_id,
+                status="PENDENTE",
+                solicitada_em=_agora(),
+            )
+        )
+        _auditar(conexao, actor["email"], numero, "Cadastro", "", codigo, "CRIAÇÃO")
+        _notificar(
+            conexao,
+            cn_id,
+            responsavel,
+            "CN Criada",
+            f"A CN {numero} foi atribuída a você. Confirme o recebimento.",
+        )
+    return cn_id
+
+
+def importar_cns(
+    registros: list[dict[str, Any]],
+    usuario: str,
+    database_url: str | None = None,
+) -> dict[str, int]:
+    inicializar_banco(database_url)
+    resultado = {"novas": 0, "duplicadas": 0}
+    with _engine(database_url).begin() as conexao:
+        actor = _exigir_perfil(conexao, usuario, {"ADMIN", "QUALIDADE"})
+        for registro in registros:
+            numero = _validar_codigo(registro.get("numero_cn"), "Número CN")
+            codigo = _validar_codigo(registro.get("codigo_cn"), "Código CN")
+            existente = conexao.execute(
+                select(cn_registros.c.id).where(
+                    cn_registros.c.numero_cn == numero
+                )
+            ).first()
+            if existente:
+                resultado["duplicadas"] += 1
+                continue
+            responsavel = _validar_codigo(
+                registro.get("responsavel_email"), "Responsável"
+            )
+            responsavel_ativo = conexao.execute(
+                select(cn_responsaveis.c.email).where(
+                    cn_responsaveis.c.email == responsavel.casefold(),
+                    cn_responsaveis.c.ativo == 1,
+                )
+            ).first()
+            if responsavel_ativo is None:
+                raise ValueError("Selecione um responsável ativo cadastrado.")
+            valores = {
+                "numero_cn": numero,
+                "familia": _validar_codigo(registro.get("familia"), "Família"),
+                "descricao": _validar_codigo(registro.get("descricao"), "Descrição"),
+                "codigo_linha": str(registro.get("codigo_linha") or ""),
+                "codigo_cn": codigo,
+                "resumo_modificacao": str(registro.get("resumo_modificacao") or ""),
+                "observacao": str(registro.get("observacao") or ""),
+                "status": "PROGRAMADO",
+                "responsavel_email": responsavel,
+                "criticidade": "Média",
+                "data_criacao": _agora(),
+                "data_atualizacao": _agora(),
+                "usuario_criacao": actor["email"],
+            }
+            try:
+                novo = conexao.execute(insert(cn_registros).values(**valores))
+            except IntegrityError:
+                resultado["duplicadas"] += 1
+                continue
+            cn_id = int(novo.inserted_primary_key[0])
+            for nome_etapa in ETAPAS_CN:
+                conexao.execute(
+                    insert(cn_etapas).values(
+                        cn_id=cn_id,
+                        etapa=nome_etapa,
+                        data_planejada=_data_iso(
+                            registro.get("etapas", {}).get(nome_etapa, "NA"),
+                            f"Prazo de {nome_etapa}",
+                            permitir_na=True,
+                        ),
+                        data_conclusao=None,
+                        responsavel_email=responsavel,
+                    )
+                )
+            conexao.execute(
+                insert(cn_confirmacoes).values(
+                    cn_id=cn_id,
+                    status="PENDENTE",
+                    solicitada_em=_agora(),
+                )
+            )
+            _auditar(
+                conexao,
+                actor["email"],
+                numero,
+                "Importação da planilha",
+                "",
+                codigo,
+                "CRIAÇÃO",
+            )
+            _notificar(
+                conexao,
+                cn_id,
+                responsavel,
+                "CN Criada",
+                f"A CN {numero} foi importada e atribuída a você. Confirme o recebimento.",
+            )
+            resultado["novas"] += 1
+    return resultado
+
+
+def atualizar_cn(
+    cn_id: int,
+    dados: dict[str, Any],
+    usuario: str,
+    database_url: str | None = None,
+) -> None:
+    inicializar_banco(database_url)
+    with _engine(database_url).begin() as conexao:
+        actor = _exigir_perfil(conexao, usuario, {"ADMIN", "QUALIDADE"})
+        atual = conexao.execute(
+            select(cn_registros).where(cn_registros.c.id == cn_id)
+        ).mappings().first()
+        if atual is None:
+            raise ValueError("A CN selecionada não existe.")
+        colunas = (
+            "familia",
+            "descricao",
+            "codigo_linha",
+            "codigo_cn",
+            "resumo_modificacao",
+            "observacao",
+            "responsavel_email",
+            "criticidade",
+        )
+        valores = {coluna: dados[coluna] for coluna in colunas}
+        if valores["criticidade"] not in CRITICIDADES:
+            raise ValueError("Criticidade inválida.")
+        if not valores["responsavel_email"]:
+            raise ValueError("Cada CN deve ter um responsável.")
+        if conexao.execute(
+            select(cn_responsaveis.c.email).where(
+                cn_responsaveis.c.email == valores["responsavel_email"].casefold(),
+                cn_responsaveis.c.ativo == 1,
+            )
+        ).first() is None:
+            raise ValueError("Selecione um responsável ativo cadastrado.")
+        for campo, novo in valores.items():
+            antigo = atual[campo]
+            if str(antigo or "") != str(novo or ""):
+                tipo = "ALTERAÇÃO DE RESPONSÁVEL" if campo == "responsavel_email" else "EDIÇÃO"
+                _auditar(conexao, actor["email"], atual["numero_cn"], campo, antigo, novo, tipo)
+        conexao.execute(
+            update(cn_registros)
+            .where(cn_registros.c.id == cn_id)
+            .values(**valores, data_atualizacao=_agora())
+        )
+        if atual["responsavel_email"] != valores["responsavel_email"]:
+            confirmacao = conexao.execute(
+                select(cn_confirmacoes).where(cn_confirmacoes.c.cn_id == cn_id)
+            ).mappings().first()
+            if confirmacao is not None:
+                conexao.execute(
+                    update(cn_confirmacoes)
+                    .where(cn_confirmacoes.c.cn_id == cn_id)
+                    .values(
+                        status="PENDENTE",
+                        solicitada_em=_agora(),
+                        data_hora=None,
+                        usuario=None,
+                    )
+                )
+            _notificar(
+                conexao,
+                cn_id,
+                valores["responsavel_email"],
+                "CN Criada",
+                f"A CN {atual['numero_cn']} foi atribuída a você. Confirme o recebimento.",
+            )
+
+
+def atualizar_etapa(
+    cn_id: int,
+    nome_etapa: str,
+    data_planejada: Any,
+    data_conclusao: Any,
+    responsavel_email: str,
+    usuario: str,
+    database_url: str | None = None,
+) -> None:
+    if nome_etapa not in ETAPAS_CN:
+        raise ValueError("Etapa inválida.")
+    planejada = _data_iso(data_planejada, "Data planejada", permitir_na=True)
+    conclusao = _data_iso(data_conclusao, "Data real de conclusão") or None
+    if not responsavel_email:
+        raise ValueError("A etapa deve ter um responsável.")
+    inicializar_banco(database_url)
+    with _engine(database_url).begin() as conexao:
+        actor = _exigir_perfil(conexao, usuario, {"ADMIN", "QUALIDADE", "LEITOR"})
+        if conexao.execute(
+            select(cn_responsaveis.c.email).where(
+                cn_responsaveis.c.email == responsavel_email.casefold(),
+                cn_responsaveis.c.ativo == 1,
+            )
+        ).first() is None:
+            raise ValueError("Selecione um responsável ativo cadastrado.")
+        registro = conexao.execute(
+            select(cn_registros.c.numero_cn).where(cn_registros.c.id == cn_id)
+        ).first()
+        if registro is None:
+            raise ValueError("A CN selecionada não existe.")
+        atual = conexao.execute(
+            select(cn_etapas).where(
+                cn_etapas.c.cn_id == cn_id, cn_etapas.c.etapa == nome_etapa
+            )
+        ).mappings().first()
+        if atual is None:
+            raise ValueError("A etapa não está cadastrada para esta CN.")
+        if (
+            actor["perfil"] == "LEITOR"
+            and atual["responsavel_email"].casefold() != actor["email"].casefold()
+        ):
+            raise PermissionError(
+                "Somente o responsável designado pode atualizar esta etapa."
+            )
+        if (
+            actor["perfil"] == "LEITOR"
+            and responsavel_email.casefold() != actor["email"].casefold()
+        ):
+            raise PermissionError("O responsável da etapa só pode ser alterado por ADMIN/QUALIDADE.")
+        for campo, novo in (
+            ("data_planejada", planejada),
+            ("data_conclusao", conclusao),
+            ("responsavel_email", responsavel_email),
+        ):
+            antigo = atual[campo]
+            if str(antigo or "") != str(novo or ""):
+                _auditar(
+                    conexao,
+                    actor["email"],
+                    registro.numero_cn,
+                    f"{nome_etapa} — {campo}",
+                    antigo,
+                    novo,
+                    "ALTERAÇÃO DE DATAS"
+                    if campo in ("data_planejada", "data_conclusao")
+                    else "ALTERAÇÃO DE RESPONSÁVEL",
+                )
+        conexao.execute(
+            update(cn_etapas)
+            .where(cn_etapas.c.id == atual["id"])
+            .values(
+                data_planejada=planejada,
+                data_conclusao=conclusao,
+                responsavel_email=responsavel_email,
+            )
+        )
+        conexao.execute(
+            update(cn_registros)
+            .where(cn_registros.c.id == cn_id)
+            .values(data_atualizacao=_agora())
+        )
+
+
+def confirmar_recebimento(
+    cn_id: int,
+    usuario: str,
+    database_url: str | None = None,
+) -> None:
+    inicializar_banco(database_url)
+    with _engine(database_url).begin() as conexao:
+        actor = _exigir_perfil(conexao, usuario, {"ADMIN", "QUALIDADE", "LEITOR"})
+        cn = conexao.execute(
+            select(cn_registros).where(cn_registros.c.id == cn_id)
+        ).mappings().first()
+        if cn is None:
+            raise ValueError("A CN selecionada não existe.")
+        if cn["responsavel_email"].casefold() != actor["email"].casefold():
+            raise PermissionError("Somente o responsável designado pode confirmar.")
+        confirmacao = conexao.execute(
+            select(cn_confirmacoes).where(cn_confirmacoes.c.cn_id == cn_id)
+        ).mappings().first()
+        if confirmacao is None or confirmacao["status"] == "CONFIRMADO":
+            return
+        conexao.execute(
+            update(cn_confirmacoes)
+            .where(cn_confirmacoes.c.cn_id == cn_id)
+            .values(status="CONFIRMADO", data_hora=_agora(), usuario=actor["email"])
+        )
+        _auditar(
+            conexao,
+            actor["email"],
+            cn["numero_cn"],
+            "Recebimento",
+            "Pendente de Confirmação",
+            "Confirmado",
+            "CONFIRMAÇÃO DE RECEBIMENTO",
+        )
+
+
+def _status_etapa(data_planejada: Any, data_conclusao: Any, hoje: date) -> str:
+    if data_conclusao:
+        return "CONCLUÍDO"
+    if not data_planejada or str(data_planejada).upper() == "NA":
+        return "PENDENTE"
+    try:
+        prazo = date.fromisoformat(str(data_planejada))
+    except ValueError:
+        return "PENDENTE"
+    return "ATRASADO" if prazo < hoje else "EM ANDAMENTO"
+
+
+def _status_cn(etapas: list[dict[str, Any]], hoje: date) -> str:
+    status = [
+        _status_etapa(etapa.get("data_planejada"), etapa.get("data_conclusao"), hoje)
+        for etapa in etapas
+    ]
+    if "ATRASADO" in status:
+        return "ATRASADO"
+    if etapas and all(etapa.get("data_conclusao") for etapa in etapas):
+        return "IMPLEMENTADO"
+    return "PROGRAMADO"
+
+
+def carregar_cns(database_url: str | None = None) -> pd.DataFrame:
+    inicializar_banco(database_url)
+    engine = _engine(database_url)
+    with engine.connect() as conexao:
+        registros = pd.read_sql(
+            select(
+                cn_registros,
+                cn_confirmacoes.c.status.label("status_confirmacao"),
+                cn_confirmacoes.c.data_hora.label("confirmado_em"),
+                cn_confirmacoes.c.usuario.label("confirmado_por"),
+                cn_responsaveis.c.setor.label("setor_responsavel"),
+            )
+            .select_from(
+                cn_registros.outerjoin(
+                    cn_confirmacoes, cn_registros.c.id == cn_confirmacoes.c.cn_id
+                ).outerjoin(
+                    cn_responsaveis,
+                    cn_registros.c.responsavel_email == cn_responsaveis.c.email,
+                )
+            )
+            .order_by(cn_registros.c.data_criacao.desc()),
+            conexao,
+        )
+        etapas = pd.read_sql(select(cn_etapas), conexao)
+    if registros.empty:
+        return registros
+    mapa_etapas: dict[int, list[dict[str, Any]]] = {}
+    if not etapas.empty:
+        for item in etapas.to_dict("records"):
+            mapa_etapas.setdefault(int(item["cn_id"]), []).append(item)
+    hoje = date.today()
+    alteracoes_status: list[tuple[int, str, str, str]] = []
+    for idx, registro in registros.iterrows():
+        etapas_cn = mapa_etapas.get(int(registro["id"]), [])
+        status_cn = _status_cn(etapas_cn, hoje)
+        if status_cn == "ATRASADO":
+            _notificacao_existente = False
+            with engine.connect() as leitura:
+                _notificacao_existente = leitura.execute(
+                    select(cn_notificacoes.c.id).where(
+                        cn_notificacoes.c.cn_id == int(registro["id"]),
+                        cn_notificacoes.c.tipo == "CN Atrasada",
+                    )
+                ).first() is not None
+            if not _notificacao_existente:
+                with engine.begin() as escrita:
+                    _notificar(
+                        escrita,
+                        int(registro["id"]),
+                        registro["responsavel_email"],
+                        "CN Atrasada",
+                        f"A CN {registro['numero_cn']} possui etapa(s) vencida(s).",
+                    )
+        if registro["status"] != status_cn:
+            alteracoes_status.append(
+                (int(registro["id"]), registro["numero_cn"], registro["status"], status_cn)
+            )
+            registros.at[idx, "status"] = status_cn
+        for etapa in etapas_cn:
+            etapa["status_calculado"] = _status_etapa(
+                etapa.get("data_planejada"), etapa.get("data_conclusao"), hoje
+            )
+        mapa_etapas[int(registro["id"])] = etapas_cn
+    if alteracoes_status:
+        with engine.begin() as conexao:
+            for cn_id, numero, antigo, novo in alteracoes_status:
+                _auditar(
+                    conexao,
+                    "sistema",
+                    numero,
+                    "Status",
+                    antigo,
+                    novo,
+                    "ALTERAÇÃO DE STATUS",
+                    "Status calculado automaticamente pelas etapas.",
+                )
+                conexao.execute(
+                    update(cn_registros)
+                    .where(cn_registros.c.id == cn_id)
+                    .values(status=novo)
+                )
+    registros["etapas"] = registros["id"].map(mapa_etapas)
+    return registros
+
+
+def carregar_responsaveis(database_url: str | None = None) -> pd.DataFrame:
+    inicializar_banco(database_url)
+    with _engine(database_url).connect() as conexao:
+        return pd.read_sql(
+            select(cn_responsaveis)
+            .where(cn_responsaveis.c.ativo == 1)
+            .order_by(cn_responsaveis.c.usuario),
+            conexao,
+        )
+
+
+def salvar_responsavel(
+    nome: str,
+    email: str,
+    setor: str,
+    criado_por: str,
+    database_url: str | None = None,
+) -> None:
+    if not nome.strip() or not email.strip() or not setor.strip():
+        raise ValueError("Usuário, e-mail e setor são obrigatórios.")
+    inicializar_banco(database_url)
+    with _engine(database_url).begin() as conexao:
+        _exigir_perfil(conexao, criado_por, {"ADMIN", "QUALIDADE"})
+        atual = conexao.execute(
+            select(cn_responsaveis).where(cn_responsaveis.c.email == email.casefold())
+        ).mappings().first()
+        if atual is None:
+            conexao.execute(
+                insert(cn_responsaveis).values(
+                    usuario=nome.strip(),
+                    email=email.strip().casefold(),
+                    setor=setor.strip(),
+                    ativo=1,
+                )
+            )
+        else:
+            conexao.execute(
+                update(cn_responsaveis)
+                .where(cn_responsaveis.c.id == atual["id"])
+                .values(usuario=nome.strip(), setor=setor.strip(), ativo=1)
+            )
+
+
+def carregar_auditoria(database_url: str | None = None) -> pd.DataFrame:
+    inicializar_banco(database_url)
+    with _engine(database_url).connect() as conexao:
+        return pd.read_sql(
+            select(
+                cn_auditoria.c.data_hora.label("Data/Hora"),
+                cn_auditoria.c.usuario.label("Usuário"),
+                cn_auditoria.c.numero_cn.label("CN"),
+                cn_auditoria.c.campo.label("Campo"),
+                cn_auditoria.c.valor_antigo.label("Valor Antigo"),
+                cn_auditoria.c.valor_novo.label("Valor Novo"),
+                cn_auditoria.c.tipo_alteracao.label("Tipo Alteração"),
+                cn_auditoria.c.detalhe.label("Detalhe"),
+            ).order_by(cn_auditoria.c.data_hora.desc()),
+            conexao,
+        )
+
+
+def carregar_notificacoes(
+    usuario: str,
+    database_url: str | None = None,
+) -> pd.DataFrame:
+    inicializar_banco(database_url)
+    with _engine(database_url).connect() as conexao:
+        return pd.read_sql(
+            select(
+                cn_notificacoes.c.id,
+                cn_notificacoes.c.tipo.label("Tipo"),
+                cn_notificacoes.c.mensagem.label("Notificação"),
+                cn_notificacoes.c.data_hora.label("Data/Hora"),
+                cn_notificacoes.c.lida.label("Lida"),
+                cn_registros.c.numero_cn.label("CN"),
+            )
+            .select_from(
+                cn_notificacoes.join(
+                    cn_registros, cn_notificacoes.c.cn_id == cn_registros.c.id
+                )
+            )
+            .where(cn_notificacoes.c.destinatario == usuario.casefold())
+            .order_by(cn_notificacoes.c.data_hora.desc()),
+            conexao,
+        )
+
+
+def marcar_notificacao_lida(
+    notificacao_id: int,
+    usuario: str,
+    database_url: str | None = None,
+) -> None:
+    inicializar_banco(database_url)
+    with _engine(database_url).begin() as conexao:
+        conexao.execute(
+            update(cn_notificacoes)
+            .where(
+                cn_notificacoes.c.id == notificacao_id,
+                cn_notificacoes.c.destinatario == usuario.casefold(),
+            )
+            .values(lida=1)
+        )
+
+
+def processar_escalonamentos(database_url: str | None = None) -> int:
+    inicializar_banco(database_url)
+    engine: Engine = _engine(database_url)
+    agora = _agora()
+    criadas = 0
+    with engine.begin() as conexao:
+        pendentes = conexao.execute(
+            select(
+                cn_registros.c.id,
+                cn_registros.c.numero_cn,
+                cn_registros.c.responsavel_email,
+                cn_confirmacoes.c.data_hora,
+                cn_confirmacoes.c.solicitada_em,
+                cn_confirmacoes.c.status,
+                cn_registros.c.data_criacao,
+            )
+            .join(cn_confirmacoes, cn_registros.c.id == cn_confirmacoes.c.cn_id)
+            .where(cn_confirmacoes.c.status == "PENDENTE")
+        ).mappings()
+        for item in pendentes:
+            inicio = item["solicitada_em"] or item["data_hora"] or item["data_criacao"]
+            if inicio.tzinfo is None:
+                inicio = inicio.replace(tzinfo=timezone.utc)
+            horas = (agora - inicio).total_seconds() / 3600
+            for limite, tipo in (
+                (48, "CN sem confirmação — lembrete"),
+                (72, "CN sem confirmação — alerta"),
+            ):
+                if horas < limite:
+                    continue
+                existe = conexao.execute(
+                    select(cn_notificacoes.c.id).where(
+                        cn_notificacoes.c.cn_id == item["id"],
+                        cn_notificacoes.c.tipo == tipo,
+                    )
+                ).first()
+                if existe is None:
+                    _notificar(
+                        conexao,
+                        int(item["id"]),
+                        item["responsavel_email"],
+                        tipo,
+                        f"A CN {item['numero_cn']} aguarda confirmação de recebimento há {int(horas)} horas.",
+                    )
+                    criadas += 1
+        etapa_rows = conexao.execute(
+            select(
+                cn_registros.c.id,
+                cn_registros.c.numero_cn,
+                cn_registros.c.responsavel_email,
+                cn_etapas.c.etapa,
+                cn_etapas.c.data_planejada,
+                cn_etapas.c.data_conclusao,
+            ).join(cn_etapas, cn_registros.c.id == cn_etapas.c.cn_id)
+        ).mappings()
+        hoje = date.today()
+        for etapa in etapa_rows:
+            mensagens: list[tuple[str, str]] = []
+            if _status_etapa(
+                etapa["data_planejada"], etapa["data_conclusao"], hoje
+            ) == "ATRASADO":
+                mensagens.append(
+                    (
+                        "Etapa vencida",
+                        f"A etapa {etapa['etapa']} da CN {etapa['numero_cn']} está atrasada.",
+                    )
+                )
+            if etapa["etapa"] == "PPAP" and not etapa["data_conclusao"]:
+                mensagens.append(
+                    ("PPAP pendente", f"O PPAP da CN {etapa['numero_cn']} está pendente.")
+                )
+            if etapa["etapa"] == "DATA BP" and not etapa["data_conclusao"]:
+                mensagens.append(
+                    (
+                        "Data BP pendente",
+                        f"A data de BP da CN {etapa['numero_cn']} está pendente.",
+                    )
+                )
+            for tipo, mensagem in mensagens:
+                chave_tipo = f"{tipo}: {etapa['etapa']}" if tipo == "Etapa vencida" else tipo
+                existe = conexao.execute(
+                    select(cn_notificacoes.c.id).where(
+                        cn_notificacoes.c.cn_id == etapa["id"],
+                        cn_notificacoes.c.tipo == chave_tipo,
+                    )
+                ).first()
+                if existe is None:
+                    _notificar(
+                        conexao,
+                        int(etapa["id"]),
+                        etapa["responsavel_email"],
+                        chave_tipo,
+                        mensagem,
+                    )
+                    criadas += 1
+    return criadas
+
+
+def registrar_alerta_importacao(
+    usuario: str,
+    numero_cn: str,
+    coluna: str,
+    linha: int,
+    detalhe: str,
+    database_url: str | None = None,
+) -> None:
+    inicializar_banco(database_url)
+    with _engine(database_url).begin() as conexao:
+        _exigir_perfil(conexao, usuario, {"ADMIN", "QUALIDADE"})
+        _auditar(
+            conexao,
+            usuario,
+            numero_cn,
+            coluna,
+            "",
+            detalhe,
+            "ALERTA DE IMPORTAÇÃO",
+            f"Linha {linha} — {detalhe}",
+        )
+
+
+def data_para_iso(valor: Any, coluna: str, linha: int) -> tuple[str, str | None]:
+    if valor is None or (isinstance(valor, str) and valor.strip().upper() in {"", "-", "_", "?", "NULL", "NA"}):
+        return "NA", None
+    if isinstance(valor, datetime):
+        return valor.date().isoformat(), None
+    if isinstance(valor, date):
+        return valor.isoformat(), None
+    if isinstance(valor, (int, float)) and not isinstance(valor, bool):
+        return "NA", f"Linha {linha}, coluna {coluna}: valor numérico não reconhecido como data."
+    texto = str(valor).strip()
+    candidatos = re.findall(r"\b\d{1,2}[/-]\d{1,2}[/-]\d{4}\b", texto)
+    if len(candidatos) > 1:
+        return "NA", f"Linha {linha}, coluna {coluna}: mais de uma data encontrada: {texto}"
+    if len(candidatos) == 1:
+        try:
+            return datetime.strptime(candidatos[0].replace("-", "/"), "%d/%m/%Y").date().isoformat(), None
+        except ValueError:
+            return "NA", f"Linha {linha}, coluna {coluna}: data inválida: {candidatos[0]}"
+    try:
+        return datetime.strptime(texto, "%d/%m/%Y").date().isoformat(), None
+    except ValueError:
+        return "NA", f"Linha {linha}, coluna {coluna}: conteúdo não é uma data válida: {texto}"

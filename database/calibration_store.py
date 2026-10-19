@@ -739,10 +739,10 @@ def carregar_equipamentos() -> pd.DataFrame:
             registros["Próxima Calibração"],
             errors="coerce",
         )
-        dias = (registros["Próxima Calibração"].dt.date - date.today()).map(
-            lambda valor: valor.days if pd.notna(valor) else None
-        )
-        registros["Dias Restantes"] = pd.array(dias, dtype="Int64")
+        registros["Dias Restantes"] = (
+            registros["Próxima Calibração"].dt.normalize()
+            - pd.Timestamp(date.today())
+        ).dt.days.astype("Int64")
         from core.calibration_management import classificar_vencimento
 
         registros["Status Calibração"] = registros["Próxima Calibração"].apply(

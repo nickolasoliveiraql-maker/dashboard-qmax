@@ -25,7 +25,9 @@ from database.calibration_store import (
     importar_equipamentos,
     inicializar_banco,
     listar_usuarios,
+    _migrar_banco_local,
     provisionar_administrador,
+    redefinir_senha_administrador,
     registrar_evento,
 )
 from core.calibration_management import importar_planilha_cal
@@ -144,6 +146,45 @@ class CalibrationStoreTests(unittest.TestCase):
         self.assertIn("codigo_normalizado", columns)
         legacy_engine.dispose()
         _engine_para_url(legacy_url).dispose()
+
+    def test_local_database_migration_preserves_existing_data_and_is_one_time(self):
+        legacy_path = Path(self.temp_dir.name) / "network" / "calibracao.db"
+        local_path = Path(self.temp_dir.name) / "local" / "calibracao.db"
+        legacy_path.parent.mkdir()
+        connection = sqlite3.connect(legacy_path)
+        try:
+            connection.execute("CREATE TABLE migration_test (value TEXT)")
+            connection.execute("INSERT INTO migration_test VALUES ('preserved')")
+            connection.commit()
+        finally:
+            connection.close()
+
+        _migrar_banco_local(legacy_path, local_path)
+        _migrar_banco_local(legacy_path, local_path)
+
+        connection = sqlite3.connect(local_path)
+        try:
+            self.assertEqual(
+                connection.execute("SELECT value FROM migration_test").fetchone(),
+                ("preserved",),
+            )
+        finally:
+            connection.close()
+
+    def test_admin_password_can_be_reset_and_new_password_authenticates(self):
+        redefinir_senha_administrador(
+            "admin@example.com",
+            "NovaSenhaSegura!789",
+        )
+
+        self.assertIsNone(autenticar_usuario("admin@example.com", "SenhaSegura!123"))
+        admin = autenticar_usuario("admin@example.com", "NovaSenhaSegura!789")
+        self.assertEqual(admin["perfil"], "ADMIN")
+        eventos = carregar_auditoria_eventos()
+        self.assertIn(
+            "Senha de administrador redefinida",
+            eventos["Tipo de Evento"].tolist(),
+        )
 
     def test_import_upserts_equipment_and_logs_field_and_event_history(self):
         quality = criar_usuario(
