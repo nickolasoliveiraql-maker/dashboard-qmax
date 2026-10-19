@@ -751,6 +751,21 @@ def carregar_equipamentos() -> pd.DataFrame:
     return registros
 
 
+def resumir_equipamentos() -> tuple[int, int]:
+    with _engine().connect() as conexao:
+        registros = pd.read_sql(
+            select(equipamentos.c.proxima_calibracao),
+            conexao,
+        )
+    if registros.empty:
+        return 0, 0
+
+    from core.calibration_management import classificar_vencimento
+
+    status = registros["proxima_calibracao"].apply(classificar_vencimento)
+    return len(registros), int(status.eq("VENCIDO").sum())
+
+
 def carregar_auditoria_alteracoes() -> pd.DataFrame:
     inicializar_banco()
     with _engine().connect() as conexao:

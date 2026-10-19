@@ -1,5 +1,6 @@
 import io
 import hashlib
+import logging
 import math
 import re
 import sqlite3
@@ -11,6 +12,7 @@ import openpyxl
 import pandas as pd
 import plotly.graph_objects as go
 import streamlit as st
+from sqlalchemy.exc import SQLAlchemyError
 from openpyxl.utils.exceptions import InvalidFileException
 from pypdf import PdfReader
 from pypdf.errors import PdfReadError
@@ -28,6 +30,8 @@ from core.pdf_batch import analisar_lote_certificados
 from database.connection import carregar_dataframe, salvar_dataframe
 
 st.set_page_config(page_title="Gestão avançada de indicadores da qualidade", layout="wide", page_icon="🎯")
+
+logger = logging.getLogger(__name__)
 
 CRITERIOS_CALIBRACAO = (
     ("Aquecedor", 10, 10, -10, "± 10% do ponto medido"),
@@ -187,12 +191,15 @@ st.markdown(
         margin: 1.1rem 0;
     }
     .hub-card {
-        min-height: 12rem;
-        padding: 1.5rem;
+        min-height: 7.2rem;
+        padding: 1rem;
         border: 1px solid rgba(233, 154, 43, .42);
         border-radius: 1rem;
         background: linear-gradient(145deg, rgba(12, 28, 47, .92), rgba(32, 58, 88, .84));
         box-shadow: 0 8px 24px rgba(0, 0, 0, .18);
+        display: flex;
+        align-items: flex-start;
+        gap: .9rem;
         transition: transform 160ms ease, border-color 160ms ease, box-shadow 160ms ease;
     }
     .hub-card:hover {
@@ -200,9 +207,18 @@ st.markdown(
         border-color: var(--qmax-gold);
         box-shadow: 0 0 22px rgba(233, 154, 43, .24);
     }
-    .hub-icon { font-size: 2rem; }
-    .hub-title { color: var(--qmax-gold); font-size: 1.2rem; font-weight: 800; margin: .6rem 0; }
-    .hub-copy { color: rgba(247, 249, 252, .82); line-height: 1.5; }
+    .hub-icon { font-size: 1.8rem; line-height: 1; flex: 0 0 2.2rem; text-align: center; padding-top: .15rem; }
+    .hub-content { flex: 1; min-width: 0; }
+    .hub-title { color: var(--qmax-gold); font-size: 1.1rem; font-weight: 800; margin: 0 0 .35rem; }
+    .hub-copy { color: rgba(247, 249, 252, .82); line-height: 1.4; }
+    .hub-metrics { display: flex; flex-wrap: wrap; gap: .4rem 1rem; margin-top: .65rem; }
+    .hub-metric { color: rgba(247, 249, 252, .94); font-size: .84rem; font-weight: 650; }
+    @media (max-width: 640px) {
+        .hub-card { min-height: 0; padding: .85rem; gap: .6rem; }
+        .hub-icon { flex-basis: 1.8rem; font-size: 1.5rem; }
+        .hub-title { font-size: 1rem; }
+        .hub-copy { font-size: .9rem; }
+    }
     div.stButton > button {
         border: 1px solid rgba(233, 154, 43, .65);
         background: rgba(233, 154, 43, .12);
@@ -2246,6 +2262,75 @@ def exibir_painel_organograma(arquivo):
         st.plotly_chart(figura_dias, width="stretch")
 
 
+@st.cache_data(ttl=300, show_spinner=False)
+def _carregar_indicadores_central():
+    indicadores = {
+        "grupo_qualidade": ("— ações abertas", "— vencidas"),
+        "grupo_confiabilidade": ("— CNs", "— atrasadas"),
+        "grupo_calibracao": ("— equipamentos", "— vencidos"),
+    }
+
+    try:
+        historico_acoes = carregar_dataframe_cacheado("acoes_qualidade")
+        if historico_acoes.empty:
+            indicadores["grupo_qualidade"] = ("0 ações abertas", "0 vencidas")
+        else:
+            acoes, colunas = construir_dataframe_forms(historico_acoes)
+            status = acoes[colunas["status"]].astype(str).str.upper().str.strip()
+            prazo = acoes[colunas["prazo"]].astype(str).str.upper().str.strip()
+            abertas = status.eq("ABERTO")
+            indicadores["grupo_qualidade"] = (
+                f"{int(abertas.sum())} ações abertas",
+                f"{int((abertas & prazo.eq('VENCIDO')).sum())} vencidas",
+            )
+    except (KeyError, ValueError, SQLAlchemyError, sqlite3.Error):
+        logger.exception("Falha ao carregar indicadores de ações da qualidade.")
+        indicadores["grupo_qualidade"] = (
+            "Indicadores indisponíveis",
+            "Verifique o histórico de ações",
+        )
+
+    try:
+        from database.cn_store import resumir_cns
+
+        total_cns, cns_atrasadas = resumir_cns()
+        indicadores["grupo_confiabilidade"] = (
+            f"{total_cns} CNs",
+            f"{cns_atrasadas} atrasadas",
+        )
+    except ModuleNotFoundError as erro:
+        if erro.name not in {"database.cn_store", "core.cn_management"}:
+            raise
+        logger.warning("Módulo de Gestão de CN's não disponível para o resumo da Home.")
+        indicadores["grupo_confiabilidade"] = (
+            "Indicadores indisponíveis",
+            "Módulo de CN's não publicado",
+        )
+    except (KeyError, SQLAlchemyError, pd.errors.DatabaseError):
+        logger.exception("Falha ao carregar indicadores das CNs.")
+        indicadores["grupo_confiabilidade"] = (
+            "Indicadores indisponíveis",
+            "Verifique a Gestão de CN's",
+        )
+
+    try:
+        from database.calibration_store import resumir_equipamentos
+
+        total_equipamentos, vencidos = resumir_equipamentos()
+        indicadores["grupo_calibracao"] = (
+            f"{total_equipamentos} equipamentos",
+            f"{vencidos} vencidos",
+        )
+    except (KeyError, SQLAlchemyError, pd.errors.DatabaseError):
+        logger.exception("Falha ao carregar indicadores de calibração.")
+        indicadores["grupo_calibracao"] = (
+            "Indicadores indisponíveis",
+            "Verifique a Gestão de Calibração",
+        )
+
+    return indicadores
+
+
 PAINEIS = [
     (
         "Ações da Qualidade",
@@ -2285,9 +2370,54 @@ PAINEIS = [
     ),
 ]
 
-if st.session_state.get("painel_ativo") not in {
-    painel[0] for painel in PAINEIS
-}:
+PAINEIS_POR_NOME = {painel[0]: painel for painel in PAINEIS}
+GRUPOS_FERRAMENTAS = {
+    "grupo_qualidade": {
+        "titulo": "Qualidade",
+        "icone": "✅",
+        "descricao": "Ações, acompanhamento e melhoria contínua da qualidade.",
+        "paineis": ("Ações da Qualidade",),
+    },
+    "grupo_confiabilidade": {
+        "titulo": "Confiabilidade",
+        "icone": "🏭",
+        "descricao": "Ferramentas independentes para capacidade e gestão de CNs.",
+        "paineis": ("Organograma Semanal", "Gestão de CN's"),
+    },
+    "grupo_calibracao": {
+        "titulo": "Calibração",
+        "icone": "📏",
+        "descricao": "Gestão dos equipamentos e análise de certificados.",
+        "paineis": ("Gestão de Calibração", "Certificados de Calibração"),
+    },
+}
+CARDS_CENTRAL = (
+    ("Qualidade", "✅", GRUPOS_FERRAMENTAS["grupo_qualidade"]["descricao"], "grupo_qualidade"),
+    (
+        "Custos da não Qualidade",
+        "💰",
+        "Explore lançamentos históricos, despesas por projeto e indicadores de custo.",
+        "Custos da não Qualidade",
+    ),
+    (
+        "Confiabilidade",
+        "🏭",
+        GRUPOS_FERRAMENTAS["grupo_confiabilidade"]["descricao"],
+        "grupo_confiabilidade",
+    ),
+    (
+        "Calibração",
+        "📏",
+        GRUPOS_FERRAMENTAS["grupo_calibracao"]["descricao"],
+        "grupo_calibracao",
+    ),
+)
+
+DESTINOS_VALIDOS = {
+    *(painel[0] for painel in PAINEIS),
+    *GRUPOS_FERRAMENTAS,
+}
+if st.session_state.get("painel_ativo") not in DESTINOS_VALIDOS:
     st.session_state.painel_ativo = "Home"
 
 tipo_painel = st.session_state.painel_ativo
@@ -2305,10 +2435,57 @@ if tipo_painel == "Home":
             unsafe_allow_html=True,
         )
     st.subheader("Central de ferramentas")
-    for inicio in range(0, len(PAINEIS), 2):
+    indicadores = _carregar_indicadores_central()
+    for inicio in range(0, len(CARDS_CENTRAL), 2):
+        colunas_cards = st.columns(2)
+        for coluna, (titulo, icone, descricao, destino) in zip(
+            colunas_cards, CARDS_CENTRAL[inicio : inicio + 2]
+        ):
+            with coluna:
+                metricas = indicadores.get(destino)
+                metricas_html = ""
+                if metricas:
+                    metricas_html = (
+                        "<div class='hub-metrics'>"
+                        f"<span class='hub-metric'>{metricas[0]}</span>"
+                        f"<span class='hub-metric'>{metricas[1]}</span>"
+                        "</div>"
+                    )
+                card_html = (
+                    f'<div class="hub-card"><div class="hub-icon">{icone}</div>'
+                    f'<div class="hub-content"><div class="hub-title">{titulo}</div>'
+                    f'<div class="hub-copy">{descricao}</div>{metricas_html}'
+                    "</div></div>"
+                )
+                st.markdown(card_html, unsafe_allow_html=True)
+                if st.button(
+                    "Abrir área →" if destino in GRUPOS_FERRAMENTAS else "Acessar custos →",
+                    key=f"acessar_{inicio}_{destino}",
+                    use_container_width=True,
+                ):
+                    st.session_state.painel_ativo = destino
+                    st.rerun()
+    st.stop()
+
+if tipo_painel in GRUPOS_FERRAMENTAS:
+    grupo = GRUPOS_FERRAMENTAS[tipo_painel]
+    if st.button("⬅️ Voltar à Central de Ferramentas", key="voltar_central_grupo"):
+        st.session_state.painel_ativo = "Home"
+        st.rerun()
+    st.markdown(
+        f"<div class='header-blue'>{grupo['icone']} {grupo['titulo']}</div>",
+        unsafe_allow_html=True,
+    )
+    st.caption(grupo["descricao"])
+    st.subheader("Ferramentas da área")
+    paineis_grupo = [
+        PAINEIS_POR_NOME[nome]
+        for nome in grupo["paineis"]
+    ]
+    for inicio in range(0, len(paineis_grupo), 2):
         colunas_cards = st.columns(2)
         for coluna, (painel, icone, titulo, descricao) in zip(
-            colunas_cards, PAINEIS[inicio : inicio + 2]
+            colunas_cards, paineis_grupo[inicio : inicio + 2]
         ):
             with coluna:
                 st.markdown(
@@ -2323,7 +2500,7 @@ if tipo_painel == "Home":
                 )
                 if st.button(
                     "Acessar ferramenta →",
-                    key=f"acessar_{inicio}_{painel}",
+                    key=f"acessar_ferramenta_{tipo_painel}_{painel}",
                     use_container_width=True,
                 ):
                     st.session_state.painel_ativo = painel

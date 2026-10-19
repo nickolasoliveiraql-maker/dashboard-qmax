@@ -1,11 +1,12 @@
 from __future__ import annotations
 
 from datetime import date, datetime, timezone
+import json
 import re
 from typing import Any
 
 import pandas as pd
-from sqlalchemy import Column, DateTime, Integer, MetaData, String, Table, Text, insert, select, update
+from sqlalchemy import Column, DateTime, Integer, MetaData, String, Table, Text, delete, insert, select, update
 from sqlalchemy import inspect
 from sqlalchemy.engine import Engine
 from sqlalchemy.exc import IntegrityError
@@ -13,7 +14,9 @@ from sqlalchemy.exc import IntegrityError
 from database.calibration_store import (
     _engine,
     _exigir_perfil,
+    _validar_email,
     inicializar_banco as inicializar_banco_calibracao,
+    usuarios,
 )
 
 
@@ -454,6 +457,59 @@ def atualizar_cn(
             )
 
 
+def excluir_cn(
+    cn_id: int,
+    usuario: str,
+    database_url: str | None = None,
+) -> None:
+    inicializar_banco(database_url)
+    with _engine(database_url).begin() as conexao:
+        actor = _exigir_perfil(conexao, usuario, {"ADMIN"})
+        registro = conexao.execute(
+            select(cn_registros).where(cn_registros.c.id == cn_id)
+        ).mappings().first()
+        if registro is None:
+            raise ValueError("A CN selecionada não existe.")
+
+        confirmacao = conexao.execute(
+            select(cn_confirmacoes).where(cn_confirmacoes.c.cn_id == cn_id)
+        ).mappings().first()
+        snapshot = {
+            "registro": dict(registro),
+            "etapas": [
+                dict(etapa)
+                for etapa in conexao.execute(
+                    select(cn_etapas).where(cn_etapas.c.cn_id == cn_id)
+                ).mappings()
+            ],
+            "confirmacao": (
+                dict(confirmacao) if confirmacao is not None else None
+            ),
+            "notificacoes": [
+                dict(notificacao)
+                for notificacao in conexao.execute(
+                    select(cn_notificacoes).where(
+                        cn_notificacoes.c.cn_id == cn_id
+                    )
+                ).mappings()
+            ],
+        }
+        _auditar(
+            conexao,
+            actor["email"],
+            registro["numero_cn"],
+            "Registro CN",
+            json.dumps(snapshot, ensure_ascii=False, default=str),
+            "",
+            "EXCLUSÃO",
+            "CN excluída pela Administração CN's.",
+        )
+        conexao.execute(delete(cn_notificacoes).where(cn_notificacoes.c.cn_id == cn_id))
+        conexao.execute(delete(cn_confirmacoes).where(cn_confirmacoes.c.cn_id == cn_id))
+        conexao.execute(delete(cn_etapas).where(cn_etapas.c.cn_id == cn_id))
+        conexao.execute(delete(cn_registros).where(cn_registros.c.id == cn_id))
+
+
 def atualizar_etapa(
     cn_id: int,
     nome_etapa: str,
@@ -597,6 +653,33 @@ def _status_cn(etapas: list[dict[str, Any]], hoje: date) -> str:
     return "PROGRAMADO"
 
 
+def resumir_cns(database_url: str | None = None) -> tuple[int, int]:
+    engine = _engine(database_url)
+    with engine.connect() as conexao:
+        registros = pd.read_sql(select(cn_registros.c.id), conexao)
+        etapas = pd.read_sql(
+            select(
+                cn_etapas.c.cn_id,
+                cn_etapas.c.data_planejada,
+                cn_etapas.c.data_conclusao,
+            ),
+            conexao,
+        )
+    if registros.empty:
+        return 0, 0
+
+    etapas_por_cn: dict[int, list[dict[str, Any]]] = {}
+    for etapa in etapas.to_dict("records"):
+        etapas_por_cn.setdefault(int(etapa["cn_id"]), []).append(etapa)
+
+    hoje = date.today()
+    atrasadas = sum(
+        _status_cn(etapas_por_cn.get(int(registro_id), []), hoje) == "ATRASADO"
+        for registro_id in registros["id"]
+    )
+    return len(registros), int(atrasadas)
+
+
 def carregar_cns(database_url: str | None = None) -> pd.DataFrame:
     inicializar_banco(database_url)
     engine = _engine(database_url)
@@ -693,6 +776,91 @@ def carregar_responsaveis(database_url: str | None = None) -> pd.DataFrame:
         )
 
 
+def listar_responsaveis_administracao(
+    usuario: str,
+    database_url: str | None = None,
+) -> pd.DataFrame:
+    inicializar_banco(database_url)
+    with _engine(database_url).connect() as conexao:
+        _exigir_perfil(conexao, usuario, {"ADMIN"})
+        return pd.read_sql(
+            select(cn_responsaveis).order_by(cn_responsaveis.c.usuario),
+            conexao,
+        )
+
+
+def administrar_responsavel(
+    responsavel_id: int | None,
+    nome: str,
+    email: str,
+    setor: str,
+    ativo: bool,
+    usuario: str,
+    database_url: str | None = None,
+) -> None:
+    nome = str(nome or "").strip()
+    email = _validar_email(str(email or ""))
+    setor = str(setor or "").strip()
+    if not nome or not setor:
+        raise ValueError("Usuário, e-mail e setor são obrigatórios.")
+
+    inicializar_banco(database_url)
+    with _engine(database_url).begin() as conexao:
+        actor = _exigir_perfil(conexao, usuario, {"ADMIN"})
+        if ativo and conexao.execute(
+            select(usuarios.c.id).where(
+                usuarios.c.email == email,
+                usuarios.c.status == "ATIVO",
+            )
+        ).first() is None:
+            raise ValueError("Somente um usuário ativo pode ser responsável ativo.")
+
+        consulta = select(cn_responsaveis).where(
+            cn_responsaveis.c.id == responsavel_id
+        ) if responsavel_id is not None else select(cn_responsaveis).where(
+            cn_responsaveis.c.email == email
+        )
+        atual = conexao.execute(consulta).mappings().first()
+        duplicado = conexao.execute(
+            select(cn_responsaveis.c.id).where(
+                cn_responsaveis.c.email == email,
+                cn_responsaveis.c.id != (atual["id"] if atual else -1),
+            )
+        ).first()
+        if duplicado is not None:
+            raise ValueError("Esse e-mail já está cadastrado como responsável.")
+
+        valores = {
+            "usuario": nome,
+            "email": email,
+            "setor": setor,
+            "ativo": int(ativo),
+        }
+        if atual is None:
+            conexao.execute(insert(cn_responsaveis).values(**valores))
+            valores_antigos = {}
+        else:
+            valores_antigos = dict(atual)
+            conexao.execute(
+                update(cn_responsaveis)
+                .where(cn_responsaveis.c.id == atual["id"])
+                .values(**valores)
+            )
+
+        for campo, novo in valores.items():
+            antigo = valores_antigos.get(campo, "")
+            if str(antigo or "") != str(novo or ""):
+                _auditar(
+                    conexao,
+                    actor["email"],
+                    "RESPONSÁVEIS",
+                    f"{campo} · {email}",
+                    antigo,
+                    novo,
+                    "GESTÃO DE RESPONSÁVEL",
+                )
+
+
 def salvar_responsavel(
     nome: str,
     email: str,
@@ -743,6 +911,28 @@ def carregar_auditoria(database_url: str | None = None) -> pd.DataFrame:
         )
 
 
+def carregar_auditoria_administracao(
+    usuario: str,
+    database_url: str | None = None,
+) -> pd.DataFrame:
+    inicializar_banco(database_url)
+    with _engine(database_url).connect() as conexao:
+        _exigir_perfil(conexao, usuario, {"ADMIN"})
+        return pd.read_sql(
+            select(
+                cn_auditoria.c.data_hora.label("Data/Hora"),
+                cn_auditoria.c.usuario.label("Usuário"),
+                cn_auditoria.c.numero_cn.label("CN"),
+                cn_auditoria.c.campo.label("Campo"),
+                cn_auditoria.c.valor_antigo.label("Valor Antigo"),
+                cn_auditoria.c.valor_novo.label("Valor Novo"),
+                cn_auditoria.c.tipo_alteracao.label("Tipo Alteração"),
+                cn_auditoria.c.detalhe.label("Detalhe"),
+            ).order_by(cn_auditoria.c.data_hora.desc()),
+            conexao,
+        )
+
+
 def carregar_notificacoes(
     usuario: str,
     database_url: str | None = None,
@@ -764,6 +954,33 @@ def carregar_notificacoes(
                 )
             )
             .where(cn_notificacoes.c.destinatario == usuario.casefold())
+            .order_by(cn_notificacoes.c.data_hora.desc()),
+            conexao,
+        )
+
+
+def carregar_todas_notificacoes_administracao(
+    usuario: str,
+    database_url: str | None = None,
+) -> pd.DataFrame:
+    inicializar_banco(database_url)
+    with _engine(database_url).connect() as conexao:
+        _exigir_perfil(conexao, usuario, {"ADMIN"})
+        return pd.read_sql(
+            select(
+                cn_notificacoes.c.id,
+                cn_notificacoes.c.destinatario.label("Destinatário"),
+                cn_notificacoes.c.tipo.label("Tipo"),
+                cn_notificacoes.c.mensagem.label("Notificação"),
+                cn_notificacoes.c.data_hora.label("Data/Hora"),
+                cn_notificacoes.c.lida.label("Lida"),
+                cn_registros.c.numero_cn.label("CN"),
+            )
+            .select_from(
+                cn_notificacoes.join(
+                    cn_registros, cn_notificacoes.c.cn_id == cn_registros.c.id
+                )
+            )
             .order_by(cn_notificacoes.c.data_hora.desc()),
             conexao,
         )

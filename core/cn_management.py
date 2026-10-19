@@ -27,18 +27,22 @@ from database.cn_store import (
     atualizar_cn,
     atualizar_etapa,
     carregar_auditoria,
+    carregar_auditoria_administracao,
     carregar_cns,
     carregar_notificacoes,
     carregar_responsaveis,
+    carregar_todas_notificacoes_administracao,
     confirmar_recebimento,
     criar_cn,
     data_para_iso,
+    excluir_cn,
     importar_cns,
+    administrar_responsavel,
+    listar_responsaveis_administracao,
     marcar_notificacao_lida,
     processar_escalonamentos,
     registrar_alerta_importacao,
     salvar_responsavel,
-    atualizar_cn,
 )
 
 
@@ -1118,13 +1122,23 @@ def _tela_responsaveis(usuario: dict[str, Any]) -> None:
     st.dataframe(existentes.rename(columns={"usuario": "Usuário", "email": "E-mail", "setor": "Setor"}), hide_index=True, use_container_width=True)
 
 
-def _tela_auditoria(usuario: dict[str, Any]) -> None:
-    if usuario["perfil"] not in PAPEIS_AUDITORIA:
+def _tela_auditoria(
+    usuario: dict[str, Any],
+    somente_administrador: bool = False,
+) -> None:
+    if somente_administrador and usuario["perfil"] != "ADMIN":
+        st.error("Somente o perfil ADMIN pode acessar a Administração CN's.")
+        return
+    if not somente_administrador and usuario["perfil"] not in PAPEIS_AUDITORIA:
         st.error("Seu perfil não tem permissão para acessar a Auditoria CN.")
         return
     st.subheader("📜 Auditoria CN")
     try:
-        auditoria = carregar_auditoria()
+        auditoria = (
+            carregar_auditoria_administracao(usuario["email"])
+            if somente_administrador
+            else carregar_auditoria()
+        )
     except SQLAlchemyError as erro:
         logger.exception("Falha ao consultar auditoria das CNs.")
         st.error(f"Não foi possível carregar a auditoria: {erro}")
@@ -1201,6 +1215,202 @@ def _tela_notificacoes(usuario: dict[str, Any]) -> None:
                 st.rerun()
 
 
+def _tela_responsaveis_administracao(usuario: dict[str, Any]) -> None:
+    st.subheader("Gestão de responsáveis")
+    try:
+        responsaveis = listar_responsaveis_administracao(usuario["email"])
+        usuarios = listar_usuarios("ATIVO")
+    except SQLAlchemyError as erro:
+        logger.exception("Falha ao carregar administração de responsáveis CN.")
+        st.error(f"Não foi possível carregar os responsáveis: {erro}")
+        return
+
+    opcoes = {"Novo responsável": None}
+    for linha in responsaveis.itertuples(index=False):
+        estado = "Ativo" if linha.ativo else "Inativo"
+        opcoes[f"{linha.usuario} · {linha.email} · {estado}"] = int(linha.id)
+    escolha = st.selectbox(
+        "Responsável",
+        list(opcoes),
+        key="admin_selecao_responsavel_cn",
+    )
+    responsavel_id = opcoes[escolha]
+    atual = (
+        responsaveis[responsaveis["id"] == responsavel_id].iloc[0]
+        if responsavel_id is not None
+        else None
+    )
+
+    if usuarios.empty and atual is None:
+        st.info("Cadastre um usuário ativo antes de adicioná-lo como responsável.")
+        return
+
+    with st.form(f"form_admin_responsavel_cn_{responsavel_id or 'novo'}"):
+        nome = st.text_input(
+            "Usuário",
+            value=str(atual["usuario"]) if atual is not None else "",
+        )
+        email = st.text_input(
+            "E-mail",
+            value=str(atual["email"]) if atual is not None else "",
+        )
+        setor = st.text_input(
+            "Setor",
+            value=str(atual["setor"]) if atual is not None else "",
+        )
+        ativo = st.checkbox(
+            "Responsável ativo",
+            value=bool(atual["ativo"]) if atual is not None else True,
+        )
+        salvar = st.form_submit_button("Salvar responsável", type="primary")
+    if salvar:
+        try:
+            administrar_responsavel(
+                responsavel_id,
+                nome,
+                email,
+                setor,
+                ativo,
+                usuario["email"],
+            )
+        except (ValueError, PermissionError, SQLAlchemyError) as erro:
+            logger.exception("Falha ao salvar responsável pela Administração CN's.")
+            st.error(f"Não foi possível salvar o responsável: {erro}")
+        else:
+            st.success("Responsável atualizado.")
+            st.rerun()
+
+    st.dataframe(
+        responsaveis.rename(
+            columns={
+                "usuario": "Usuário",
+                "email": "E-mail",
+                "setor": "Setor",
+                "ativo": "Ativo",
+            }
+        ),
+        hide_index=True,
+        use_container_width=True,
+    )
+
+
+def _tela_notificacoes_administracao(usuario: dict[str, Any]) -> None:
+    st.subheader("Central de notificações CN")
+    try:
+        notificacoes = carregar_todas_notificacoes_administracao(usuario["email"])
+    except (PermissionError, SQLAlchemyError) as erro:
+        logger.exception("Falha ao carregar notificações na Administração CN's.")
+        st.error(f"Não foi possível carregar as notificações: {erro}")
+        return
+    if notificacoes.empty:
+        st.info("Não há notificações registradas.")
+        return
+    st.dataframe(notificacoes, hide_index=True, use_container_width=True)
+
+
+def _tela_registros_administracao(
+    usuario: dict[str, Any],
+    responsaveis: pd.DataFrame,
+    dataframe: pd.DataFrame,
+) -> None:
+    st.subheader("Gerenciar registros CN")
+    if dataframe.empty:
+        st.info("Não há CNs cadastradas.")
+        return
+
+    selecionado_id = st.session_state.get("_cn_admin_detalhe_id")
+    selecionado = dataframe[dataframe["id"] == selecionado_id]
+    if selecionado.empty:
+        st.session_state.pop("_cn_admin_detalhe_id", None)
+        filtrado = _filtrar_cns(dataframe)
+        if filtrado.empty:
+            st.info("Nenhuma CN encontrada com os filtros informados.")
+            return
+        st.caption(f"{len(filtrado)} CN(s). Selecione uma linha para abrir os detalhes.")
+        nonce = int(st.session_state.get("_tabela_admin_cns_nonce", 0))
+        selecao = st.dataframe(
+            _dataframe_exibicao(filtrado).reset_index(drop=True),
+            hide_index=True,
+            use_container_width=True,
+            height=min(520, 42 + 38 * min(len(filtrado), 12)),
+            on_select="rerun",
+            selection_mode="single-row",
+            key=f"tabela_admin_cns_{nonce}",
+            column_config={
+                "Número CN": st.column_config.TextColumn("CN", width="small"),
+                "Descrição": st.column_config.TextColumn("Descrição", width="large"),
+                "Família": st.column_config.TextColumn("Família", width="medium"),
+                "Status": st.column_config.TextColumn("Status", width="small"),
+                "Responsável": st.column_config.TextColumn(
+                    "Responsável", width="medium"
+                ),
+                "Criticidade": st.column_config.TextColumn(
+                    "Criticidade", width="small"
+                ),
+            },
+        )
+        linhas_selecionadas = selecao.selection.rows
+        if linhas_selecionadas:
+            registro = filtrado.iloc[int(linhas_selecionadas[0])]
+            st.session_state["_cn_admin_detalhe_id"] = int(registro["id"])
+            st.rerun()
+        return
+
+    registro = selecionado.iloc[0]
+    st.divider()
+    st.warning(
+        "A exclusão remove a CN, suas etapas, confirmações e notificações. "
+        "O evento de exclusão permanecerá na auditoria."
+    )
+    confirmar_exclusao = st.checkbox(
+        f"Confirmo a exclusão definitiva de {_formatar_identificador_cn(registro['numero_cn'])}",
+        key=f"confirmar_excluir_cn_{registro['id']}",
+    )
+    if st.button(
+        "Excluir CN",
+        type="secondary",
+        disabled=not confirmar_exclusao,
+        key=f"excluir_cn_admin_{registro['id']}",
+    ):
+        try:
+            excluir_cn(int(registro["id"]), usuario["email"])
+        except (ValueError, PermissionError, SQLAlchemyError) as erro:
+            logger.exception("Falha ao excluir CN pela administração.")
+            st.error(f"Não foi possível excluir a CN: {erro}")
+        else:
+            st.session_state.pop("_cn_admin_detalhe_id", None)
+            st.success("CN excluída; o evento foi preservado na auditoria.")
+            st.rerun()
+    _render_detalhe_cn(usuario, responsaveis, registro)
+
+
+def _tela_administracao_cns(
+    usuario: dict[str, Any],
+    responsaveis: pd.DataFrame,
+    dataframe: pd.DataFrame,
+) -> None:
+    if usuario["perfil"] != "ADMIN":
+        st.error("Somente o perfil ADMIN pode acessar a Administração CN's.")
+        return
+
+    st.subheader("⚙ Administração CN's")
+    menu = st.radio(
+        "Seção administrativa",
+        ["Registros CN", "Responsáveis", "Notificações CN", "Auditoria CN"],
+        horizontal=True,
+        key="menu_administracao_cns",
+        label_visibility="collapsed",
+    )
+    if menu == "Registros CN":
+        _tela_registros_administracao(usuario, responsaveis, dataframe)
+    elif menu == "Responsáveis":
+        _tela_responsaveis_administracao(usuario)
+    elif menu == "Notificações CN":
+        _tela_notificacoes_administracao(usuario)
+    elif menu == "Auditoria CN":
+        _tela_auditoria(usuario, somente_administrador=True)
+
+
 @st.fragment(run_every="60s")
 def _processar_escalonamentos_periodicamente() -> None:
     try:
@@ -1246,6 +1456,8 @@ def render_gestao_cns() -> None:
         opcoes.extend(
             ["Cadastrar CN", "Importar planilha", "Responsáveis", "📜 Auditoria CN"]
         )
+    if usuario["perfil"] == "ADMIN":
+        opcoes.append("⚙ Administração CN's")
     menu = st.radio(
         "Menu Gestão de CN's",
         opcoes,
@@ -1267,6 +1479,8 @@ def render_gestao_cns() -> None:
         _tela_notificacoes(usuario)
     elif menu == "📜 Auditoria CN":
         _tela_auditoria(usuario)
+    elif menu == "⚙ Administração CN's":
+        _tela_administracao_cns(usuario, responsaveis, dataframe)
 
 
 __all__ = ["analisar_planilha_cns", "render_gestao_cns"]
