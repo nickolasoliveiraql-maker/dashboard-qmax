@@ -30,7 +30,9 @@ from core.pdf_batch import analisar_lote_certificados
 from core.quality_actions_dashboard import (
     exibir_dashboard_operacional,
     exibir_relatorios_acoes,
+    exibir_painel_target_gerencia,
     exibir_visao_executiva_acoes,
+    ler_target_gerencia_excel,
 )
 from database.connection import carregar_dataframe, salvar_dataframe
 
@@ -2481,6 +2483,12 @@ PAINEIS = [
         "Consulte relatórios de ações abertas e vencidas.",
     ),
     (
+        "Target Gerência",
+        "🎯",
+        "Target Gerência",
+        "Acompanhe a distribuição ponderada da meta e o realizado semanal.",
+    ),
+    (
         "Custos da não Qualidade",
         "💰",
         "Custos da não Qualidade",
@@ -2522,6 +2530,7 @@ GRUPOS_FERRAMENTAS = {
             "Dashboard Operacional",
             "Visão Executiva Q-MAX",
             "Relatórios",
+            "Target Gerência",
         ),
     },
     "grupo_confiabilidade": {
@@ -2660,7 +2669,23 @@ if tipo_painel in GRUPOS_FERRAMENTAS:
                     st.rerun()
     st.stop()
 
-if st.button("⬅️ Voltar à Central de Cards", key="voltar_central_cards"):
+if tipo_painel in GRUPOS_FERRAMENTAS["grupo_qualidade"]["paineis"]:
+    botao_central, botao_area = st.columns(2)
+    if botao_central.button(
+        "⬅️ Voltar à Central de Cards",
+        key="voltar_central_cards",
+        use_container_width=True,
+    ):
+        st.session_state.painel_ativo = "Home"
+        st.rerun()
+    if botao_area.button(
+        "⬅️ Voltar às Ferramentas da Área",
+        key="voltar_ferramentas_qualidade",
+        use_container_width=True,
+    ):
+        st.session_state.painel_ativo = "grupo_qualidade"
+        st.rerun()
+elif st.button("⬅️ Voltar à Central de Cards", key="voltar_central_cards"):
     st.session_state.painel_ativo = "Home"
     st.rerun()
 titulo_painel = (
@@ -2715,6 +2740,12 @@ elif tipo_painel in {
         rotulo_upload,
         type=extensoes_upload,
         key=chave_upload,
+    )
+elif tipo_painel == "Target Gerência":
+    arquivo_target = st.file_uploader(
+        "Carregue a planilha com a aba Target Gerência",
+        type=["xlsx", "xlsm"],
+        key="arquivo_target_gerencia",
     )
 
 if tipo_painel == "Certificados de Calibração":
@@ -2973,6 +3004,18 @@ elif tipo_painel == "Organograma Semanal":
             st.error(f"Erro ao processar a planilha do organograma: {erro}")
     else:
         st.caption("Formatos aceitos: Excel (.xlsx, .xlsm, .xlsb).")
+elif tipo_painel == "Target Gerência":
+    try:
+        if arquivo_target is None:
+            st.info(
+                "Carregue a planilha de origem para recalcular os targets ponderados, "
+                "o realizado e o ritmo semanal."
+            )
+        else:
+            target_gerencia = ler_target_gerencia_excel(arquivo_target)
+            exibir_painel_target_gerencia(target_gerencia)
+    except (ValueError, KeyError, TypeError, OSError, InvalidFileException, zipfile.BadZipFile) as erro:
+        st.error(f"Erro ao processar a aba Target Gerência: {erro}")
 elif tipo_painel in {
     "Dashboard Operacional",
     "Visão Executiva Q-MAX",
