@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 from io import BytesIO
 import logging
 from typing import Any
@@ -9,6 +9,7 @@ import zipfile
 import openpyxl
 import pandas as pd
 import plotly.express as px
+import plotly.graph_objects as go
 import streamlit as st
 from sqlalchemy.exc import SQLAlchemyError
 
@@ -33,7 +34,7 @@ from database.cn_store import (
     carregar_referencias_cns,
     carregar_responsaveis,
     carregar_todas_notificacoes_administracao,
-    confirmar_recebimento,
+    confirmar_recebimento_etapa,
     criar_cn,
     data_para_iso,
     excluir_cn,
@@ -484,6 +485,190 @@ def _gerar_dashboard(dataframe: pd.DataFrame) -> None:
             )
 
 
+def _dados_gantt_cns(dataframe: pd.DataFrame, ano: int) -> pd.DataFrame:
+    tarefas: list[dict[str, Any]] = []
+    for registro in dataframe.to_dict("records"):
+        etapas_por_nome = {
+            etapa["etapa"]: etapa for etapa in registro.get("etapas") or []
+        }
+        criacao = _formatar_data(registro.get("data_criacao"))
+        data_anterior = criacao
+        for nome_etapa in ETAPAS_CN:
+            etapa = etapas_por_nome.get(nome_etapa)
+            if etapa is None:
+                continue
+            prazo = _formatar_data(etapa.get("data_planejada"))
+            conclusao = _formatar_data(
+                etapa.get("data_conclusao") or etapa.get("data_recebimento")
+            )
+            if prazo is not None:
+                if prazo.year == ano:
+                    inicio = data_anterior or date(prazo.year, 1, 1)
+                    if inicio >= prazo:
+                        inicio = prazo - timedelta(days=1)
+                    tarefas.append(
+                        {
+                            "CN": _formatar_identificador_cn(registro["numero_cn"]),
+                            "Etapa": nome_etapa,
+                            "Atividade": (
+                                f"{_formatar_identificador_cn(registro['numero_cn'])}"
+                                f" · {nome_etapa}"
+                            ),
+                            "Início": inicio,
+                            "Prazo": prazo,
+                            "Conclusão real": conclusao,
+                            "Família": registro.get("familia") or "—",
+                            "Responsável": etapa.get("responsavel_email") or "—",
+                            "Status": etapa.get("status_calculado") or "PENDENTE",
+                        }
+                    )
+                data_anterior = prazo
+    colunas = (
+        "CN",
+        "Etapa",
+        "Atividade",
+        "Início",
+        "Prazo",
+        "Conclusão real",
+        "Família",
+        "Responsável",
+        "Status",
+    )
+    return pd.DataFrame(tarefas, columns=colunas).sort_values(
+        ["Prazo", "CN", "Etapa"],
+        ignore_index=True,
+    )
+
+
+def _render_gantt_anual(dataframe: pd.DataFrame) -> None:
+    st.subheader("Cronograma anual das CNs")
+    if dataframe.empty:
+        st.info("Cadastre uma CN com prazos planejados para montar o Gantt.")
+        return
+
+    anos_disponiveis: set[int] = set()
+    for registro in dataframe.to_dict("records"):
+        for etapa in registro.get("etapas") or []:
+            prazo = _formatar_data(etapa.get("data_planejada"))
+            if prazo is not None:
+                anos_disponiveis.add(prazo.year)
+    anos_disponiveis.add(date.today().year)
+    anos = sorted(anos_disponiveis)
+    ano_atual = date.today().year
+    ano = st.selectbox(
+        "Ano do cronograma",
+        anos,
+        index=anos.index(ano_atual) if ano_atual in anos else len(anos) - 1,
+        key="gantt_cns_ano",
+    )
+    tarefas = _dados_gantt_cns(dataframe, ano)
+    if tarefas.empty:
+        st.info(f"Não há etapas com prazo planejado em {ano}.")
+        return
+
+    col_filtro, col_indicador = st.columns([2, 3])
+    pesquisa = col_filtro.text_input(
+        "Filtrar CN",
+        placeholder="Digite o número da CN",
+        key="gantt_cns_pesquisa",
+    ).strip().casefold()
+    status_opcoes = ["Todos", *sorted(tarefas["Status"].dropna().unique())]
+    status = col_filtro.selectbox(
+        "Status das etapas",
+        status_opcoes,
+        key="gantt_cns_status",
+    )
+    if pesquisa:
+        tarefas = tarefas[
+            tarefas["CN"].str.casefold().str.contains(pesquisa, regex=False)
+        ]
+    if status != "Todos":
+        tarefas = tarefas[tarefas["Status"] == status]
+    col_indicador.metric(
+        "Etapas no cronograma",
+        len(tarefas),
+        f"{tarefas['CN'].nunique()} CN(s)" if not tarefas.empty else "Nenhuma CN",
+    )
+    if tarefas.empty:
+        st.info("Nenhuma etapa corresponde aos filtros selecionados.")
+        return
+
+
+    st.caption(
+        "Cada barra mostra a janela entre a data de criação (ou o prazo da etapa "
+        "anterior) e o prazo planejado desta etapa. O losango marca a conclusão real."
+    )
+    st.plotly_chart(_figura_gantt_cns(tarefas, ano), use_container_width=True)
+
+
+def _figura_gantt_cns(tarefas: pd.DataFrame, ano: int) -> go.Figure:
+    figura = px.timeline(
+        tarefas,
+        x_start="Início",
+        x_end="Prazo",
+        y="Atividade",
+        color="Status",
+        color_discrete_map={
+            "CONCLUÍDO": "#36a269",
+            "EM ANDAMENTO": "#e5a33d",
+            "PENDENTE": "#4da3ff",
+            "ATRASADO": "#e05252",
+        },
+        hover_data={
+            "CN": True,
+            "Etapa": True,
+            "Família": True,
+            "Responsável": True,
+            "Início": "|%d/%m/%Y",
+            "Prazo": "|%d/%m/%Y",
+            "Conclusão real": "|%d/%m/%Y",
+            "Status": True,
+            "Atividade": False,
+        },
+        title=f"Etapas planejadas em {ano}",
+    )
+    concluidas = tarefas[tarefas["Conclusão real"].notna()]
+    if not concluidas.empty:
+        figura.add_trace(
+            go.Scatter(
+                x=concluidas["Conclusão real"],
+                y=concluidas["Atividade"],
+                mode="markers",
+                name="Conclusão real",
+                marker={
+                    "symbol": "diamond",
+                    "size": 10,
+                    "color": "#f4d06f",
+                    "line": {"color": "#172b45", "width": 1},
+                },
+                customdata=concluidas[["CN", "Etapa"]],
+                hovertemplate=(
+                    "%{customdata[0]} · %{customdata[1]}"
+                    "<br>Concluída em %{x|%d/%m/%Y}<extra></extra>"
+                ),
+            )
+        )
+    figura.update_layout(
+        paper_bgcolor="rgba(0,0,0,0)",
+        plot_bgcolor="rgba(0,0,0,0)",
+        font_color="#f7f9fc",
+        height=max(420, min(1000, 30 * len(tarefas) + 140)),
+        margin=dict(l=15, r=25, t=60, b=25),
+        legend_title_text="Situação",
+        xaxis_title="Data",
+        yaxis_title=None,
+    )
+    figura.update_xaxes(
+        range=[date(ano, 1, 1), date(ano + 1, 1, 1)],
+        dtick="M1",
+        tickformat="%b",
+        showgrid=True,
+        gridcolor="rgba(148,163,184,.2)",
+    )
+    figura.update_yaxes(autorange="reversed")
+    return figura
+
+
 def _filtrar_cns(dataframe: pd.DataFrame) -> pd.DataFrame:
     if dataframe.empty:
         return dataframe
@@ -838,47 +1023,6 @@ def _render_detalhe_cn(
     data_criacao_rotulo = (
         data_criacao.strftime("%d/%m/%Y") if data_criacao else "—"
     )
-    confirmacao = str(registro.get("status_confirmacao") or "PENDENTE").upper()
-    confirmado_em = _formatar_data(registro.get("confirmado_em"))
-    confirmacao_rotulo = (
-        f"Confirmado · {confirmado_em.strftime('%d/%m/%Y')}"
-        if confirmacao == "CONFIRMADO" and confirmado_em
-        else "Confirmado"
-        if confirmacao == "CONFIRMADO"
-        else "Pendente de confirmação"
-    )
-    metadados = (
-        ("Família", registro["familia"]),
-        ("Responsável", responsavel),
-        ("Data de criação", data_criacao_rotulo),
-        ("Status geral", _normalizar_status_visual(registro["status"])),
-        ("Criticidade", registro["criticidade"]),
-        ("Recebimento", confirmacao_rotulo),
-    )
-    colunas = st.columns(len(metadados))
-    for coluna, (titulo, valor) in zip(colunas, metadados):
-        with coluna.container(border=True):
-            st.caption(titulo)
-            st.markdown(f"**{valor}**")
-
-    if (
-        registro["responsavel_email"].casefold() == usuario["email"].casefold()
-        and str(registro["status_confirmacao"]).upper() == "PENDENTE"
-        and st.button(
-            "☑ Confirmo Recebimento",
-            type="primary",
-            key=f"confirmar_cn_{registro['id']}",
-        )
-    ):
-        try:
-            confirmar_recebimento(int(registro["id"]), usuario["email"])
-        except (ValueError, PermissionError, SQLAlchemyError) as erro:
-            logger.exception("Falha ao confirmar recebimento da CN.")
-            st.error(f"Não foi possível confirmar o recebimento: {erro}")
-        else:
-            st.success("Recebimento confirmado e registrado.")
-            st.rerun()
-
     etapas = sorted(
         registro["etapas"] or [],
         key=lambda etapa: (
@@ -887,6 +1031,26 @@ def _render_detalhe_cn(
             else len(ETAPAS_CN)
         ),
     )
+    recebimentos_confirmados = sum(
+        bool(etapa.get("data_recebimento")) for etapa in etapas
+    )
+    metadados = (
+        ("Família", registro["familia"]),
+        ("Responsável", responsavel),
+        ("Data de criação", data_criacao_rotulo),
+        ("Status geral", _normalizar_status_visual(registro["status"])),
+        ("Criticidade", registro["criticidade"]),
+        (
+            "Recebimentos das etapas",
+            f"{recebimentos_confirmados} de {len(etapas)} confirmados",
+        ),
+    )
+    colunas = st.columns(len(metadados))
+    for coluna, (titulo, valor) in zip(colunas, metadados):
+        with coluna.container(border=True):
+            st.caption(titulo)
+            st.markdown(f"**{valor}**")
+
     concluidas = sum(
         etapa["status_calculado"] == "CONCLUÍDO" for etapa in etapas
     )
@@ -960,6 +1124,43 @@ def _render_detalhe_cn(
                     str(etapa["responsavel_email"]),
                 )
             )
+            recebida_em = _formatar_data(etapa.get("data_recebimento"))
+            if recebida_em:
+                nome_recebedor = responsaveis_por_email.get(
+                    str(etapa.get("recebido_por") or ""),
+                    str(etapa.get("recebido_por") or ""),
+                )
+                st.success(
+                    f"Recebimento confirmado em {recebida_em:%d/%m/%Y}"
+                    + (f" por {nome_recebedor}" if nome_recebedor else "")
+                )
+            else:
+                responsavel_etapa = str(etapa["responsavel_email"])
+                pode_confirmar = (
+                    responsavel_etapa.casefold() == usuario["email"].casefold()
+                    or usuario["perfil"] in PAPEIS_AUDITORIA
+                )
+                if pode_confirmar and st.button(
+                    "☑ Confirmar recebimento",
+                    type="primary",
+                    key=f"confirmar_etapa_{registro['id']}_{etapa['id']}",
+                    use_container_width=True,
+                ):
+                    try:
+                        confirmar_recebimento_etapa(
+                            int(registro["id"]),
+                            etapa["etapa"],
+                            usuario["email"],
+                        )
+                    except (ValueError, PermissionError, SQLAlchemyError) as erro:
+                        logger.exception(
+                            "Falha ao confirmar recebimento da etapa da CN."
+                        )
+                        st.error(f"Não foi possível confirmar o recebimento: {erro}")
+                    else:
+                        st.rerun()
+                else:
+                    st.caption("Recebimento pendente do responsável da etapa.")
 
     if responsaveis.empty:
         return
@@ -1556,6 +1757,7 @@ def render_gestao_cns() -> None:
     opcoes = [
         "Dashboard",
         "Acompanhamento",
+        "Gantt anual",
         "Notificações",
     ]
     if usuario["perfil"] in PAPEIS_AUDITORIA:
@@ -1575,6 +1777,8 @@ def render_gestao_cns() -> None:
         _gerar_dashboard(dataframe)
     elif menu == "Acompanhamento":
         _tela_acompanhamento(usuario, responsaveis, dataframe)
+    elif menu == "Gantt anual":
+        _render_gantt_anual(dataframe)
     elif menu == "Cadastrar CN":
         _tela_cadastro(usuario, responsaveis, dataframe)
     elif menu == "Importar planilha":

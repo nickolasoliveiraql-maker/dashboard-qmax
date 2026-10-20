@@ -75,6 +75,8 @@ cn_etapas = Table(
     Column("data_planejada", String(30), nullable=False, default="NA"),
     Column("data_conclusao", String(30)),
     Column("responsavel_email", String(320), nullable=False),
+    Column("data_recebimento", String(30)),
+    Column("recebido_por", String(320)),
 )
 
 cn_responsaveis = Table(
@@ -129,10 +131,28 @@ def _agora() -> datetime:
     return datetime.now(timezone.utc).replace(microsecond=0)
 
 
+def _tem_valor(valor: Any) -> bool:
+    if valor is None or pd.isna(valor):
+        return False
+    return str(valor).strip().upper() not in {"", "NA", "NAN", "NAT", "NONE"}
+
+
 def inicializar_banco(database_url: str | None = None) -> None:
     inicializar_banco_calibracao(database_url)
     engine = _engine(database_url)
     metadata.create_all(engine)
+    colunas_etapas = {
+        coluna["name"] for coluna in inspect(engine).get_columns("cn_etapas")
+    }
+    with engine.begin() as conexao:
+        if "data_recebimento" not in colunas_etapas:
+            conexao.exec_driver_sql(
+                "ALTER TABLE cn_etapas ADD COLUMN data_recebimento VARCHAR(30)"
+            )
+        if "recebido_por" not in colunas_etapas:
+            conexao.exec_driver_sql(
+                "ALTER TABLE cn_etapas ADD COLUMN recebido_por VARCHAR(320)"
+            )
     colunas_confirmacao = {
         coluna["name"]
         for coluna in inspect(engine).get_columns("cn_confirmacoes")
@@ -381,7 +401,10 @@ def criar_cn(
             cn_id,
             responsavel,
             "CN Criada",
-            f"A CN {numero} foi atribuída a você. Confirme o recebimento.",
+            (
+                f"A CN {numero} foi atribuída a você. Confirme o recebimento "
+                "das etapas sob sua responsabilidade."
+            ),
         )
     return cn_id
 
@@ -792,8 +815,128 @@ def confirmar_recebimento(
         )
 
 
-def _status_etapa(data_planejada: Any, data_conclusao: Any, hoje: date) -> str:
-    if data_conclusao:
+def confirmar_recebimento_etapa(
+    cn_id: int,
+    nome_etapa: str,
+    usuario: str,
+    database_url: str | None = None,
+) -> None:
+    if nome_etapa not in ETAPAS_CN:
+        raise ValueError("Etapa inválida.")
+    inicializar_banco(database_url)
+    agora = _agora()
+    with _engine(database_url).begin() as conexao:
+        actor = _exigir_perfil(conexao, usuario, {"ADMIN", "QUALIDADE", "LEITOR"})
+        cn = conexao.execute(
+            select(cn_registros).where(cn_registros.c.id == cn_id)
+        ).mappings().first()
+        if cn is None:
+            raise ValueError("A CN selecionada não existe.")
+        etapa = conexao.execute(
+            select(cn_etapas).where(
+                cn_etapas.c.cn_id == cn_id,
+                cn_etapas.c.etapa == nome_etapa,
+            )
+        ).mappings().first()
+        if etapa is None:
+            raise ValueError("A etapa não está cadastrada para esta CN.")
+        if (
+            actor["perfil"] == "LEITOR"
+            and etapa["responsavel_email"].casefold() != actor["email"].casefold()
+        ):
+            raise PermissionError(
+                "Somente o responsável designado pode confirmar esta etapa."
+            )
+        if _tem_valor(etapa["data_recebimento"]):
+            return
+
+        data_recebimento = agora.date().isoformat()
+        conexao.execute(
+            update(cn_etapas)
+            .where(cn_etapas.c.id == etapa["id"])
+            .values(
+                data_recebimento=data_recebimento,
+                recebido_por=actor["email"],
+                data_conclusao=(
+                    etapa["data_conclusao"]
+                    if _tem_valor(etapa["data_conclusao"])
+                    else data_recebimento
+                ),
+            )
+        )
+        _auditar(
+            conexao,
+            actor["email"],
+            cn["numero_cn"],
+            f"{nome_etapa} — Recebimento",
+            "Pendente",
+            f"Confirmado em {data_recebimento}",
+            "CONFIRMAÇÃO DE RECEBIMENTO",
+        )
+        if not _tem_valor(etapa["data_conclusao"]):
+            _auditar(
+                conexao,
+                actor["email"],
+                cn["numero_cn"],
+                f"{nome_etapa} — Data de conclusão",
+                "",
+                data_recebimento,
+                "ALTERAÇÃO DE DATAS",
+                "Conclusão registrada pela confirmação de recebimento da etapa.",
+            )
+        conexao.execute(
+            update(cn_registros)
+            .where(cn_registros.c.id == cn_id)
+            .values(data_atualizacao=agora)
+        )
+
+        etapas = conexao.execute(
+            select(cn_etapas.c.data_recebimento).where(cn_etapas.c.cn_id == cn_id)
+        ).all()
+        if len(etapas) == len(ETAPAS_CN) and all(
+            _tem_valor(item.data_recebimento) for item in etapas
+        ):
+            confirmacao = conexao.execute(
+                select(cn_confirmacoes).where(cn_confirmacoes.c.cn_id == cn_id)
+            ).mappings().first()
+            if confirmacao is None:
+                conexao.execute(
+                    insert(cn_confirmacoes).values(
+                        cn_id=cn_id,
+                        status="CONFIRMADO",
+                        solicitada_em=agora,
+                        data_hora=agora,
+                        usuario=actor["email"],
+                    )
+                )
+            elif confirmacao["status"] != "CONFIRMADO":
+                conexao.execute(
+                    update(cn_confirmacoes)
+                    .where(cn_confirmacoes.c.cn_id == cn_id)
+                    .values(
+                        status="CONFIRMADO",
+                        data_hora=agora,
+                        usuario=actor["email"],
+                    )
+                )
+                _auditar(
+                    conexao,
+                    actor["email"],
+                    cn["numero_cn"],
+                    "Recebimento de todas as etapas",
+                    "Pendente",
+                    "Confirmado",
+                    "CONFIRMAÇÃO DE RECEBIMENTO",
+                )
+
+
+def _status_etapa(
+    data_planejada: Any,
+    data_conclusao: Any,
+    hoje: date,
+    data_recebimento: Any = None,
+) -> str:
+    if _tem_valor(data_conclusao) or _tem_valor(data_recebimento):
         return "CONCLUÍDO"
     if not data_planejada or str(data_planejada).upper() == "NA":
         return "PENDENTE"
@@ -806,12 +949,17 @@ def _status_etapa(data_planejada: Any, data_conclusao: Any, hoje: date) -> str:
 
 def _status_cn(etapas: list[dict[str, Any]], hoje: date) -> str:
     status = [
-        _status_etapa(etapa.get("data_planejada"), etapa.get("data_conclusao"), hoje)
+        _status_etapa(
+            etapa.get("data_planejada"),
+            etapa.get("data_conclusao"),
+            hoje,
+            etapa.get("data_recebimento"),
+        )
         for etapa in etapas
     ]
     if "ATRASADO" in status:
         return "ATRASADO"
-    if etapas and all(etapa.get("data_conclusao") for etapa in etapas):
+    if etapas and all(etapa_status == "CONCLUÍDO" for etapa_status in status):
         return "IMPLEMENTADO"
     return "PROGRAMADO"
 
@@ -825,6 +973,7 @@ def resumir_cns(database_url: str | None = None) -> tuple[int, int]:
                 cn_etapas.c.cn_id,
                 cn_etapas.c.data_planejada,
                 cn_etapas.c.data_conclusao,
+                cn_etapas.c.data_recebimento,
             ),
             conexao,
         )
@@ -903,7 +1052,10 @@ def carregar_cns(database_url: str | None = None) -> pd.DataFrame:
             registros.at[idx, "status"] = status_cn
         for etapa in etapas_cn:
             etapa["status_calculado"] = _status_etapa(
-                etapa.get("data_planejada"), etapa.get("data_conclusao"), hoje
+                etapa.get("data_planejada"),
+                etapa.get("data_conclusao"),
+                hoje,
+                etapa.get("data_recebimento"),
             )
         mapa_etapas[int(registro["id"])] = etapas_cn
     if alteracoes_status:
@@ -1219,13 +1371,17 @@ def processar_escalonamentos(database_url: str | None = None) -> int:
                 cn_etapas.c.etapa,
                 cn_etapas.c.data_planejada,
                 cn_etapas.c.data_conclusao,
+                cn_etapas.c.data_recebimento,
             ).join(cn_etapas, cn_registros.c.id == cn_etapas.c.cn_id)
         ).mappings()
         hoje = date.today()
         for etapa in etapa_rows:
             mensagens: list[tuple[str, str]] = []
             if _status_etapa(
-                etapa["data_planejada"], etapa["data_conclusao"], hoje
+                etapa["data_planejada"],
+                etapa["data_conclusao"],
+                hoje,
+                etapa["data_recebimento"],
             ) == "ATRASADO":
                 mensagens.append(
                     (
@@ -1233,11 +1389,19 @@ def processar_escalonamentos(database_url: str | None = None) -> int:
                         f"A etapa {etapa['etapa']} da CN {etapa['numero_cn']} está atrasada.",
                     )
                 )
-            if etapa["etapa"] == "PPAP" and not etapa["data_conclusao"]:
+            if (
+                etapa["etapa"] == "PPAP"
+                and not etapa["data_conclusao"]
+                and not etapa["data_recebimento"]
+            ):
                 mensagens.append(
                     ("PPAP pendente", f"O PPAP da CN {etapa['numero_cn']} está pendente.")
                 )
-            if etapa["etapa"] == "DATA BP" and not etapa["data_conclusao"]:
+            if (
+                etapa["etapa"] == "DATA BP"
+                and not etapa["data_conclusao"]
+                and not etapa["data_recebimento"]
+            ):
                 mensagens.append(
                     (
                         "Data BP pendente",
