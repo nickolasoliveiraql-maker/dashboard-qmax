@@ -28,7 +28,9 @@ from config.settings import (
 from core.calibration_management import render_gestao_calibracao
 from core.pdf_batch import analisar_lote_certificados
 from core.quality_actions_dashboard import (
-    exibir_painel_executivo_acoes,
+    exibir_dashboard_operacional,
+    exibir_relatorios_acoes,
+    exibir_visao_executiva_acoes,
 )
 from database.connection import carregar_dataframe, salvar_dataframe
 
@@ -2461,10 +2463,22 @@ def _carregar_indicadores_central():
 
 PAINEIS = [
     (
-        "Ações da Qualidade",
+        "Dashboard Operacional",
         "📋",
-        "Ações da Qualidade",
-        "Acompanhe metas, andamento mensal e ações em aberto ou vencidas.",
+        "Dashboard Operacional",
+        "Acompanhe metas, andamento mensal e ações da qualidade.",
+    ),
+    (
+        "Visão Executiva Q-MAX",
+        "🎯",
+        "Visão Executiva Q-MAX",
+        "Indicadores essenciais para uma leitura executiva rápida.",
+    ),
+    (
+        "Relatórios",
+        "📊",
+        "Relatórios",
+        "Consulte relatórios de ações abertas e vencidas.",
     ),
     (
         "Custos da não Qualidade",
@@ -2504,7 +2518,11 @@ GRUPOS_FERRAMENTAS = {
         "titulo": "Conectados com a qualidade",
         "icone": "✅",
         "descricao": "Ações, acompanhamento e melhoria contínua da qualidade.",
-        "paineis": ("Ações da Qualidade",),
+        "paineis": (
+            "Dashboard Operacional",
+            "Visão Executiva Q-MAX",
+            "Relatórios",
+        ),
     },
     "grupo_confiabilidade": {
         "titulo": "Confiabilidade",
@@ -2550,7 +2568,9 @@ DESTINOS_VALIDOS = {
     *(painel[0] for painel in PAINEIS),
     *GRUPOS_FERRAMENTAS,
 }
-if st.session_state.get("painel_ativo") not in DESTINOS_VALIDOS:
+if st.session_state.get("painel_ativo") == "Ações da Qualidade":
+    st.session_state.painel_ativo = "Dashboard Operacional"
+elif st.session_state.get("painel_ativo") not in DESTINOS_VALIDOS:
     st.session_state.painel_ativo = "Home"
 
 tipo_painel = st.session_state.painel_ativo
@@ -2643,8 +2663,13 @@ if tipo_painel in GRUPOS_FERRAMENTAS:
 if st.button("⬅️ Voltar à Central de Cards", key="voltar_central_cards"):
     st.session_state.painel_ativo = "Home"
     st.rerun()
+titulo_painel = (
+    "Ações da Qualidade"
+    if tipo_painel == "Dashboard Operacional"
+    else tipo_painel
+)
 st.markdown(
-    f"<div class='header-blue'>{tipo_painel}</div>",
+    f"<div class='header-blue'>{titulo_painel}</div>",
     unsafe_allow_html=True,
 )
 
@@ -2664,12 +2689,12 @@ if tipo_painel == "Certificados de Calibração":
         key="arquivo_certificado_calibracao",
     )
 elif tipo_painel in {
-    "Ações da Qualidade",
+    "Dashboard Operacional",
     "Custos da não Qualidade",
     "Organograma Semanal",
 }:
     configuracao_upload = {
-        "Ações da Qualidade": (
+        "Dashboard Operacional": (
             "Carregue a planilha de dados",
             ["csv", "txt", "xlsx", "xlsm"],
             "arquivo_forms",
@@ -2948,10 +2973,14 @@ elif tipo_painel == "Organograma Semanal":
             st.error(f"Erro ao processar a planilha do organograma: {erro}")
     else:
         st.caption("Formatos aceitos: Excel (.xlsx, .xlsm, .xlsb).")
-elif tipo_painel == "Ações da Qualidade":
+elif tipo_painel in {
+    "Dashboard Operacional",
+    "Visão Executiva Q-MAX",
+    "Relatórios",
+}:
     try:
         mapa_equipe_upload = {}
-        if arquivo_usuario is not None:
+        if arquivo_usuario is not None and tipo_painel == "Dashboard Operacional":
             try:
                 df_bruto, linhas_invalidas = tentar_ler_conteudo_do_arquivo(
                     arquivo_usuario
@@ -3057,93 +3086,24 @@ elif tipo_painel == "Ações da Qualidade":
         if not meses_disponiveis:
             raise ValueError("Não foi possível identificar o mês da ação no campo MÊS da planilha FORMS.")
 
-        mes_selecionado, df_mes, indicadores = exibir_painel_executivo_acoes(
-            df_forms,
-            colunas,
-            meses_disponiveis,
-        )
-
-        tab_vencidos = st.tabs(["A\u00e7\u00f5es em Aberto e Vencidas"])[0]
-        with tab_vencidos:
-            st.subheader(f"🔍 Ações abertas e vencidas por setor — {mes_selecionado}")
-            df_vencidos_abertos = df_mes[
-                df_mes["_situacao_prazo_dashboard"] == "Vencida"
-            ].copy()
-
-            if len(df_vencidos_abertos) == 0:
-                st.success("Nenhuma ação em aberto e vencida foi identificada na aba FORMS.")
-            else:
-                setores_normalizados = df_vencidos_abertos[colunas["setor"]].apply(
-                    lambda setor: " ".join(str(setor).split()).casefold() or "(Sem setor)"
-                )
-                df_vencidos_abertos = df_vencidos_abertos.assign(_setor_normalizado=setores_normalizados)
-                df_agrupado_setor = (
-                    df_vencidos_abertos.groupby("_setor_normalizado", as_index=False)
-                    .agg(**{"Ações abertas e vencidas": (colunas["status"], "size")})
-                )
-                setor_original = (
-                    df_vencidos_abertos.groupby("_setor_normalizado")[colunas["setor"]]
-                    .first()
-                    .to_dict()
-                )
-                df_agrupado_setor["Setor"] = df_agrupado_setor["_setor_normalizado"].map(
-                    lambda setor: setor_original.get(setor, setor).strip() or "(Sem setor)"
-                )
-                email_enviado = df_vencidos_abertos[colunas["email"]].apply(
-                    lambda valor: chave_coluna(valor) == "E MAIL ENVIADO"
-                )
-                email_enviado_por_setor = (
-                    email_enviado.groupby(df_vencidos_abertos["_setor_normalizado"]).sum().to_dict()
-                )
-                df_agrupado_setor["% Notificado via E-mail"] = df_agrupado_setor.apply(
-                    lambda linha: 100
-                    * email_enviado_por_setor.get(linha["_setor_normalizado"], 0)
-                    / linha["Ações abertas e vencidas"],
-                    axis=1,
-                )
-                df_agrupado_setor = df_agrupado_setor.sort_values(
-                    "Ações abertas e vencidas",
-                    ascending=True,
-                )
-                total_vencidas = len(df_vencidos_abertos)
-                total_email_enviado = int(email_enviado.sum())
-                taxa_email_total = total_email_enviado / total_vencidas * 100
-                metrica_total, metrica_email = st.columns(2)
-                metrica_total.metric("Ações abertas e vencidas", total_vencidas)
-                metrica_email.metric("% notificadas por e-mail", f"{taxa_email_total:.1f}%")
-
-                fig_setores = go.Figure(
-                    data=[
-                        go.Bar(
-                            x=df_agrupado_setor["Ações abertas e vencidas"],
-                            y=df_agrupado_setor["Setor"],
-                            orientation="h",
-                            marker_color="#d9534f",
-                            text=df_agrupado_setor["Ações abertas e vencidas"],
-                            textposition="outside",
-                            customdata=df_agrupado_setor["% Notificado via E-mail"],
-                            hovertemplate=(
-                                "Setor: %{y}<br>Ações abertas e vencidas: %{x}"
-                                "<br>Notificadas por e-mail: %{customdata:.1f}%<extra></extra>"
-                            ),
-                        )
-                    ]
-                )
-                fig_setores.update_layout(
-                    title="Ações em aberto e vencidas por setor",
-                    xaxis_title="Quantidade de ações",
-                    yaxis_title="Setor",
-                    paper_bgcolor="rgba(0,0,0,0)",
-                    plot_bgcolor="rgba(0,0,0,0)",
-                    font=dict(color="#f7f9fc"),
-                    margin=dict(t=50, b=20, l=10, r=40),
-                    height=max(350, 48 * len(df_agrupado_setor)),
-                )
-                st.plotly_chart(fig_setores, use_container_width=True)
-                st.caption(
-                    "Uma ação só é considerada notificada quando a célula da coluna R contém exatamente "
-                    "“E-MAIL ENVIADO”; qualquer outro texto é desconsiderado."
-                )
+        if tipo_painel == "Dashboard Operacional":
+            exibir_dashboard_operacional(
+                df_forms,
+                colunas,
+                meses_disponiveis,
+            )
+        elif tipo_painel == "Visão Executiva Q-MAX":
+            exibir_visao_executiva_acoes(
+                df_forms,
+                colunas,
+                meses_disponiveis,
+            )
+        else:
+            exibir_relatorios_acoes(
+                df_forms,
+                colunas,
+                meses_disponiveis,
+            )
 
     except Exception as e:
         st.error(f"Erro ao processar dados do arquivo: {e}")
