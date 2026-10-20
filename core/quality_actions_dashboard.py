@@ -1,7 +1,11 @@
 import calendar
+import io
+import math
+import re
 import unicodedata
-from datetime import date
+from datetime import date, datetime
 
+import openpyxl
 import pandas as pd
 import plotly.graph_objects as go
 import streamlit as st
@@ -97,6 +101,370 @@ def calcular_indicadores_acoes(
         "meta_esperada": meta_esperada,
         "diferenca_meta": total_realizado - meta_esperada,
     }
+
+
+def _numero_target(valor):
+    if pd.isna(valor) or isinstance(valor, bool):
+        return 0.0
+    if isinstance(valor, (int, float)):
+        return float(valor)
+    texto = str(valor).strip()
+    if not texto or texto.startswith("="):
+        return 0.0
+    texto = texto.replace(" ", "")
+    if "," in texto and "." in texto:
+        texto = texto.replace(".", "").replace(",", ".")
+    else:
+        texto = texto.replace(",", ".")
+    try:
+        return float(texto)
+    except ValueError:
+        return 0.0
+
+
+def _normalizar_cabecalho_target(valor):
+    return re.sub(
+        r"\s+",
+        " ",
+        re.sub(
+            r"[^A-Z0-9]+",
+            " ",
+            normalizar_texto_dashboard(valor),
+        ),
+    ).strip()
+
+
+def calcular_distribuicao_target(linhas, meta_mensal, denominador=None):
+    dataframe = linhas.copy()
+    if dataframe.empty:
+        dataframe["Target Mensal Calculado"] = pd.Series(dtype=float)
+        dataframe["Total Realizado Calculado"] = pd.Series(dtype=float)
+        dataframe["Pendente Calculado"] = pd.Series(dtype=float)
+        dataframe["Atingimento"] = pd.Series(dtype=float)
+        return dataframe
+
+    if denominador is None:
+        denominador = float(
+            (dataframe["Peso"] * dataframe["Qtd. M.O"]).sum()
+        )
+    fatores = dataframe["Peso"] * dataframe["Qtd. M.O"]
+    if denominador > 0:
+        dataframe["Target Mensal Calculado"] = (
+            float(meta_mensal) * fatores / denominador
+        )
+    else:
+        dataframe["Target Mensal Calculado"] = 0.0
+    dataframe["Total Realizado Calculado"] = dataframe[
+        [coluna for coluna in dataframe.columns if coluna.startswith("Realizado WK")]
+    ].sum(axis=1)
+    dataframe["Pendente Calculado"] = (
+        dataframe["Target Mensal Calculado"]
+        - dataframe["Total Realizado Calculado"]
+    ).clip(lower=0).map(lambda valor: math.floor(valor + 0.5))
+    dataframe["Atingimento"] = dataframe.apply(
+        lambda linha: (
+            linha["Total Realizado Calculado"] / linha["Target Mensal Calculado"]
+            if linha["Target Mensal Calculado"] > 0
+            else 0.0
+        ),
+        axis=1,
+    )
+    return dataframe
+
+
+def ler_target_gerencia_excel(arquivo, hoje=None):
+    if arquivo is None:
+        raise ValueError("Selecione o arquivo Excel com a aba Target Gerência.")
+
+    workbook = openpyxl.load_workbook(
+        io.BytesIO(arquivo.getvalue()),
+        read_only=True,
+        data_only=False,
+    )
+    try:
+        worksheet = None
+        linhas = []
+        cabecalhos_requeridos = {"GERENTE", "PESO", "QTD M O", "TARGET MENSAL"}
+        for sheet in workbook.worksheets:
+            if not normalizar_texto_dashboard(sheet.title).startswith("TARGET GER"):
+                continue
+            linhas_candidatas = list(sheet.iter_rows(values_only=True))
+            if any(
+                cabecalhos_requeridos.issubset(
+                    {
+                        _normalizar_cabecalho_target(valor)
+                        for valor in linha
+                    }
+                )
+                for linha in linhas_candidatas
+            ):
+                worksheet = sheet
+                linhas = linhas_candidatas
+                break
+        if worksheet is None:
+            raise ValueError("A aba Target Gerência não foi encontrada no arquivo.")
+
+        regioes = []
+        for indice, linha in enumerate(linhas):
+            cabecalhos = [_normalizar_cabecalho_target(valor) for valor in linha]
+            if not {"GERENTE", "PESO", "QTD M O", "TARGET MENSAL"}.issubset(
+                set(cabecalhos)
+            ):
+                continue
+            indices = {
+                "responsavel": cabecalhos.index("GERENTE"),
+                "turno": cabecalhos.index("TURNO") if "TURNO" in cabecalhos else None,
+                "peso": cabecalhos.index("PESO"),
+                "pessoas": cabecalhos.index("QTD M O"),
+            }
+            indices["target_mensal"] = cabecalhos.index("TARGET MENSAL")
+            semanas = []
+            for coluna, cabecalho in enumerate(cabecalhos):
+                correspondencia = re.fullmatch(r"TARGET WEEK\s*(.+)", cabecalho)
+                if correspondencia:
+                    semana = correspondencia.group(1).strip()
+                    coluna_realizado = next(
+                        (
+                            indice_coluna
+                            for indice_coluna, titulo in enumerate(cabecalhos)
+                            if (
+                                titulo == "REALIZADO"
+                                or re.fullmatch(r"REALIZADO\s*\d+", titulo)
+                            )
+                            and indice_coluna > coluna
+                        ),
+                        None,
+                    )
+                    if coluna_realizado is not None:
+                        semanas.append((semana, coluna, coluna_realizado))
+
+            registros = []
+            for linha_dados in linhas[indice + 1 :]:
+                if len(linha_dados) <= max(
+                    indices["responsavel"],
+                    indices["peso"],
+                    indices["pessoas"],
+                ):
+                    break
+                valores_normalizados = {
+                    normalizar_texto_dashboard(valor) for valor in linha_dados
+                }
+                if "TOTAL PROGRAMADO MES" in valores_normalizados:
+                    break
+                nome = linha_dados[indices["responsavel"]]
+                if not nome:
+                    continue
+                if normalizar_texto_dashboard(nome) in {"GERENTE", "REG"}:
+                    break
+                peso = _numero_target(linha_dados[indices["peso"]])
+                pessoas = _numero_target(linha_dados[indices["pessoas"]])
+                if not peso or not pessoas:
+                    continue
+                registro = {
+                    "Responsável": str(nome).strip(),
+                    "Turno": (
+                        str(linha_dados[indices["turno"]]).strip()
+                        if indices["turno"] is not None
+                        and linha_dados[indices["turno"]] is not None
+                        else "(Não informado)"
+                    ),
+                    "Peso": peso,
+                    "Qtd. M.O": pessoas,
+                }
+                for semana, indice_target, indice_realizado in semanas:
+                    registro[f"Target WK {semana}"] = _numero_target(
+                        linha_dados[indice_target]
+                        if indice_target < len(linha_dados)
+                        else None
+                    )
+                    registro[f"Realizado WK {semana}"] = _numero_target(
+                        linha_dados[indice_realizado]
+                        if indice_realizado < len(linha_dados)
+                        else None
+                    )
+                registros.append(registro)
+            if registros:
+                nome_secao = "Gerentes" if not regioes else "Líderes"
+                regioes.append(
+                    {
+                        "nome": nome_secao,
+                        "registros": pd.DataFrame(registros),
+                    }
+                )
+
+        if not regioes:
+            raise ValueError(
+                "Não foi possível localizar os blocos de gerente e líder na aba Target Gerência."
+            )
+
+        hoje = hoje or date.today()
+        meta_mensal = None
+        meta_ano = hoje.year
+        for linha in linhas:
+            if len(linha) <= 25:
+                continue
+            ano = _numero_target(linha[24])
+            meta = _numero_target(linha[25])
+            if int(ano) == hoje.year and meta > 0:
+                meta_mensal = meta
+                meta_ano = int(ano)
+                break
+        if meta_mensal is None:
+            candidatos = [
+                (int(_numero_target(linha[24])), _numero_target(linha[25]))
+                for linha in linhas
+                if len(linha) > 25
+                and _numero_target(linha[24]) >= 2000
+                and _numero_target(linha[25]) > 0
+            ]
+            if candidatos:
+                meta_ano, meta_mensal = max(candidatos)
+        if meta_mensal is None:
+            meta_mensal = 560.0
+
+        denominador = float(
+            (
+                regioes[0]["registros"]["Peso"]
+                * regioes[0]["registros"]["Qtd. M.O"]
+            ).sum()
+        )
+        for regiao in regioes:
+            regiao["registros"] = calcular_distribuicao_target(
+                regiao["registros"],
+                meta_mensal,
+                denominador,
+            )
+        return {
+            "ano": meta_ano,
+            "meta_mensal": meta_mensal,
+            "grupos": regioes,
+        }
+    finally:
+        workbook.close()
+
+
+def exibir_painel_target_gerencia(target):
+    grupos = target["grupos"]
+    nome_grupo = st.radio(
+        "Visão do time",
+        [grupo["nome"] for grupo in grupos],
+        horizontal=True,
+        key="target_gerencia_grupo",
+    )
+    grupo = next(item for item in grupos if item["nome"] == nome_grupo)
+    dados = grupo["registros"].copy()
+    turnos = sorted(dados["Turno"].dropna().unique().tolist())
+    if len(turnos) > 1:
+        turno = st.selectbox("Turno", ["Todos", *turnos], key="target_gerencia_turno")
+        if turno != "Todos":
+            dados = dados[dados["Turno"] == turno]
+
+    meta = float(dados["Target Mensal Calculado"].sum())
+    realizado = float(dados["Total Realizado Calculado"].sum())
+    pendente = max(0.0, meta - realizado)
+    atingimento = realizado / meta if meta > 0 else 0.0
+    if atingimento < 0.8:
+        cor, situacao = "#dc2626", "DESEMPENHO CRÍTICO"
+    elif atingimento < 1:
+        cor, situacao = "#d97706", "EM PROGRESSO"
+    else:
+        cor, situacao = "#15803d", "META ATINGIDA"
+
+    st.caption(
+        f"Distribuição ponderada por peso × quantidade de mão de obra · Meta de referência {target['ano']}"
+    )
+    metricas = [
+        ("Meta mensal", f"{meta:,.0f}", "#1d4ed8"),
+        ("Realizado", f"{realizado:,.0f}", "#0f766e"),
+        ("Faltam para a meta", f"{pendente:,.0f}", "#b45309"),
+        ("% de atingimento", f"{atingimento:.1%}", cor),
+    ]
+    st.markdown(
+        """
+        <style>
+        .target-kpis { display:grid; grid-template-columns:repeat(4,minmax(0,1fr)); gap:14px; margin:12px 0; }
+        .target-kpi { background:linear-gradient(145deg,#fff,#f8fafc); border:1px solid #e2e8f0; border-radius:16px; padding:18px 20px; box-shadow:0 5px 18px rgba(15,23,42,.08); }
+        .target-kpi-title { font-size:13px; color:#64748b; font-weight:650; margin-bottom:12px; }
+        .target-kpi-value { font-size:32px; line-height:1.1; font-weight:760; }
+        .target-status { display:flex; align-items:center; gap:10px; border-radius:12px; padding:12px 16px; color:#fff; font-weight:750; letter-spacing:.04em; margin:12px 0 20px; }
+        .target-status-dot { background:#fff; width:12px; height:12px; border-radius:50%; box-shadow:0 0 0 4px rgba(255,255,255,.2); }
+        .target-week-grid { display:grid; grid-template-columns:repeat(4,minmax(0,1fr)); gap:12px; margin:8px 0 22px; }
+        .target-week { border:1px solid #e2e8f0; background:#fff; border-radius:12px; padding:14px; box-shadow:0 3px 12px rgba(15,23,42,.05); }
+        .target-week-title { color:#64748b; font-size:12px; font-weight:700; }
+        .target-week-value { color:#0f172a; font-size:20px; font-weight:750; margin:6px 0; }
+        .target-week-note { color:#64748b; font-size:11px; }
+        .target-person { background:#fff; border:1px solid #e2e8f0; border-radius:12px; padding:13px 15px; margin:0 0 10px; box-shadow:0 2px 10px rgba(15,23,42,.04); }
+        .target-person-head { display:flex; justify-content:space-between; gap:10px; align-items:center; }
+        .target-person-name { font-size:13px; font-weight:700; color:#0f172a; }
+        .target-person-value { font-size:12px; color:#475569; white-space:nowrap; }
+        .target-track { height:8px; background:#e2e8f0; border-radius:99px; overflow:hidden; margin:9px 0 5px; }
+        .target-fill { height:100%; border-radius:99px; }
+        .target-person-foot { display:flex; justify-content:space-between; color:#64748b; font-size:11px; }
+        @media(max-width:800px) { .target-kpis,.target-week-grid { grid-template-columns:repeat(2,minmax(0,1fr)); } }
+        @media(max-width:460px) { .target-kpis,.target-week-grid { grid-template-columns:1fr; } .target-person-head { align-items:flex-start; flex-direction:column; } }
+        </style>
+        """,
+        unsafe_allow_html=True,
+    )
+    kpis_html = "".join(
+        "<div class='target-kpi'>"
+        f"<div class='target-kpi-title'>{titulo}</div>"
+        f"<div class='target-kpi-value' style='color:{cor}'>{valor}</div>"
+        "</div>"
+        for titulo, valor, cor in metricas
+    )
+    st.markdown(f"<div class='target-kpis'>{kpis_html}</div>", unsafe_allow_html=True)
+    st.progress(min(1.0, max(0.0, atingimento)), text=f"Progresso mensal · {atingimento:.1%}")
+    st.markdown(
+        f"<div class='target-status' style='background:{cor}'>"
+        f"<span class='target-status-dot'></span>{situacao}</div>",
+        unsafe_allow_html=True,
+    )
+
+    semanas = [
+        coluna.removeprefix("Target ")
+        for coluna in dados.columns
+        if coluna.startswith("Target WK ")
+    ]
+    st.subheader("Ritmo semanal")
+    semanas_html = []
+    for semana in semanas:
+        target_semana = float(dados[f"Target {semana}"].sum())
+        realizado_semana = float(dados[f"Realizado {semana}"].sum())
+        percentual_semana = realizado_semana / target_semana if target_semana > 0 else 0.0
+        semanas_html.append(
+            "<div class='target-week'>"
+            f"<div class='target-week-title'>{semana}</div>"
+            f"<div class='target-week-value'>{realizado_semana:,.0f} / {target_semana:,.0f}</div>"
+            f"<div class='target-week-note'>{percentual_semana:.0%} do target semanal realizado</div>"
+            "</div>"
+        )
+    st.markdown(
+        f"<div class='target-week-grid'>{''.join(semanas_html)}</div>",
+        unsafe_allow_html=True,
+    )
+
+    st.subheader(f"Distribuição por {nome_grupo[:-1] if nome_grupo.endswith('s') else nome_grupo}")
+    dados = dados.sort_values(["Atingimento", "Responsável"], ascending=[True, True])
+    coluna_esquerda, coluna_direita = st.columns(2)
+    for indice, (_, linha) in enumerate(dados.iterrows()):
+        percentual = float(linha["Atingimento"])
+        cor_pessoa = "#dc2626" if percentual < 0.8 else "#d97706" if percentual < 1 else "#15803d"
+        largura = min(100.0, max(0.0, percentual * 100))
+        card_html = (
+            "<div class='target-person'><div class='target-person-head'>"
+            f"<span class='target-person-name'>{linha['Responsável']}</span>"
+            f"<span class='target-person-value'>{linha['Total Realizado Calculado']:,.0f} / "
+            f"{linha['Target Mensal Calculado']:,.1f} · {percentual:.0%}</span>"
+            "</div><div class='target-track'>"
+            f"<div class='target-fill' style='width:{largura:.1f}%;background:{cor_pessoa}'></div>"
+            "</div><div class='target-person-foot'>"
+            f"<span>Turno {linha['Turno']}</span>"
+            f"<span>Restante {max(0.0, linha['Pendente Calculado']):,.0f}</span>"
+            "</div></div>"
+        )
+        with (coluna_esquerda if indice % 2 == 0 else coluna_direita):
+            st.markdown(card_html, unsafe_allow_html=True)
 
 
 def exibir_dashboard_operacional(dataframe, colunas, meses_disponiveis):
