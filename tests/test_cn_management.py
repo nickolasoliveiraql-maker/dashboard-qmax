@@ -18,22 +18,34 @@ from core.cn_management import (
 from database.calibration_store import (
     DATABASE_URL_SECRET,
     _engine_para_url,
+    aprovar_solicitacao,
+    criar_usuario,
     provisionar_administrador,
 )
 from database.cn_store import (
     ETAPAS_CN,
+    administrar_responsavel,
     atualizar_etapa,
     carregar_auditoria,
+    carregar_auditoria_administracao,
     carregar_cns,
     carregar_notificacoes,
+    carregar_referencias_cns,
+    carregar_todas_notificacoes_administracao,
     confirmar_recebimento,
     criar_cn,
     data_para_iso,
+    excluir_cn,
     importar_cns,
     inicializar_banco,
+    limpar_cns_importadas,
+    listar_numeros_cns_importadas,
+    listar_responsaveis_administracao,
     processar_escalonamentos,
     registrar_alerta_importacao,
+    salvar_referencias_cns,
     salvar_responsavel,
+    resumir_cns,
 )
 
 
@@ -134,6 +146,39 @@ class CNManagementTests(unittest.TestCase):
         self.assertIsNone(cns.iloc[0]["etapas"][0]["data_conclusao"])
         self.assertEqual(cns.iloc[0]["etapas"][0]["status_calculado"], "ATRASADO")
 
+    def test_reference_lists_persist_for_family_description_and_line_code(self):
+        referencias = {
+            "linhas": [
+                {
+                    "familia": "Família A",
+                    "descricao": "Descrição A",
+                    "codigo_linha": "Linha automática",
+                },
+                {
+                    "familia": "Família B",
+                    "descricao": "Descrição B",
+                    "codigo_linha": "Linha B",
+                },
+            ]
+        }
+        salvar_referencias_cns(
+            referencias,
+            "admin@example.com",
+            self.database_url,
+        )
+
+        carregadas = carregar_referencias_cns(self.database_url)
+        self.assertEqual(carregadas["familias"], ["Família A", "Família B"])
+        self.assertEqual(
+            carregadas["descricoes"],
+            ["Descrição A", "Descrição B"],
+        )
+        self.assertEqual(
+            carregadas["codigo_linha"]["descrição a"],
+            "Linha automática",
+        )
+        self.assertEqual(carregadas["linhas"], referencias["linhas"])
+
     def test_multiple_dates_raise_auditable_import_warning(self):
         registros, alertas = analisar_planilha_cns(
             criar_planilha_cns("10/10/2026\n15/10/2026")
@@ -190,6 +235,326 @@ class CNManagementTests(unittest.TestCase):
             carregar_notificacoes("admin@example.com", self.database_url).iloc[0]["Tipo"],
             "CN Criada",
         )
+
+    def test_cn_summary_is_read_only_and_uses_calculated_stage_status(self):
+        etapas = {
+            nome: {
+                "data_planejada": (
+                    date.today() - timedelta(days=1)
+                    if nome == ETAPAS_CN[0]
+                    else "NA"
+                ),
+                "responsavel_email": "admin@example.com",
+            }
+            for nome in ETAPAS_CN
+        }
+        criar_cn(
+            {
+                "numero_cn": "CN-002",
+                "codigo_cn": "CODE-002",
+                "familia": "Família A",
+                "descricao": "Descrição A",
+                "codigo_linha": "Linha A",
+                "resumo_modificacao": "Mudança de teste",
+                "observacao": "",
+                "responsavel_email": "admin@example.com",
+                "criticidade": "Alta",
+            },
+            etapas,
+            "admin@example.com",
+            self.database_url,
+        )
+        auditoria_antes = len(carregar_auditoria(self.database_url))
+        notificacoes_antes = len(
+            carregar_notificacoes("admin@example.com", self.database_url)
+        )
+
+        with patch(
+            "database.cn_store.inicializar_banco",
+            side_effect=AssertionError("The summary must not initialize or migrate the database."),
+        ):
+            self.assertEqual(resumir_cns(self.database_url), (1, 1))
+
+        self.assertEqual(len(carregar_auditoria(self.database_url)), auditoria_antes)
+        self.assertEqual(
+            len(carregar_notificacoes("admin@example.com", self.database_url)),
+            notificacoes_antes,
+        )
+
+    def test_admin_management_updates_responsibles_and_preserves_delete_audit(self):
+        etapas = {
+            nome: {
+                "data_planejada": "NA",
+                "responsavel_email": "admin@example.com",
+            }
+            for nome in ETAPAS_CN
+        }
+        cn_id = criar_cn(
+            {
+                "numero_cn": "CN-DELETE",
+                "codigo_cn": "CODE-DELETE",
+                "familia": "Família A",
+                "descricao": "Descrição a excluir",
+                "codigo_linha": "Linha A",
+                "resumo_modificacao": "CN de teste administrativo",
+                "observacao": "",
+                "responsavel_email": "admin@example.com",
+                "criticidade": "Média",
+            },
+            etapas,
+            "admin@example.com",
+            self.database_url,
+        )
+        responsaveis = listar_responsaveis_administracao(
+            "admin@example.com",
+            self.database_url,
+        )
+        responsavel = responsaveis.iloc[0]
+        administrar_responsavel(
+            int(responsavel["id"]),
+            responsavel["usuario"],
+            responsavel["email"],
+            "Engenharia",
+            True,
+            "admin@example.com",
+            self.database_url,
+        )
+        self.assertEqual(
+            listar_responsaveis_administracao(
+                "admin@example.com",
+                self.database_url,
+            ).iloc[0]["setor"],
+            "Engenharia",
+        )
+
+        notificacoes = carregar_todas_notificacoes_administracao(
+            "admin@example.com",
+            self.database_url,
+        )
+        self.assertIn("admin@example.com", notificacoes["Destinatário"].tolist())
+        excluir_cn(cn_id, "admin@example.com", self.database_url)
+
+        self.assertTrue(carregar_cns(self.database_url).empty)
+        auditoria = carregar_auditoria_administracao(
+            "admin@example.com",
+            self.database_url,
+        )
+        exclusao = auditoria[auditoria["Tipo Alteração"] == "EXCLUSÃO"]
+        self.assertEqual(len(exclusao), 1)
+        self.assertEqual(exclusao.iloc[0]["CN"], "CN-DELETE")
+        self.assertIn("Descrição a excluir", exclusao.iloc[0]["Valor Antigo"])
+        self.assertTrue(
+            carregar_todas_notificacoes_administracao(
+                "admin@example.com",
+                self.database_url,
+            ).empty
+        )
+
+    def test_admin_cleans_only_imported_cns_and_preserves_audit(self):
+        registros, alertas = analisar_planilha_cns(criar_planilha_cns())
+        self.assertEqual(alertas, [])
+        registros[0]["responsavel_email"] = "admin@example.com"
+        importar_cns(registros, "admin@example.com", self.database_url)
+        etapas = {
+            nome: {
+                "data_planejada": "NA",
+                "responsavel_email": "admin@example.com",
+            }
+            for nome in ETAPAS_CN
+        }
+        criar_cn(
+            {
+                "numero_cn": "CN-MANUAL",
+                "codigo_cn": "CODE-MANUAL",
+                "familia": "Família A",
+                "descricao": "CN manual",
+                "codigo_linha": "Linha A",
+                "resumo_modificacao": "Cadastro manual",
+                "observacao": "",
+                "responsavel_email": "admin@example.com",
+                "criticidade": "Média",
+            },
+            etapas,
+            "admin@example.com",
+            self.database_url,
+        )
+
+        self.assertEqual(
+            listar_numeros_cns_importadas(
+                "admin@example.com",
+                self.database_url,
+            ),
+            ["7"],
+        )
+        self.assertEqual(
+            limpar_cns_importadas("admin@example.com", self.database_url),
+            1,
+        )
+
+        cns_restantes = carregar_cns(self.database_url)
+        self.assertEqual(cns_restantes["numero_cn"].tolist(), ["CN-MANUAL"])
+        notificacoes = carregar_todas_notificacoes_administracao(
+            "admin@example.com",
+            self.database_url,
+        )
+        self.assertEqual(notificacoes["CN"].tolist(), ["CN-MANUAL"])
+        auditoria = carregar_auditoria_administracao(
+            "admin@example.com",
+            self.database_url,
+        )
+        self.assertEqual(
+            len(
+                auditoria[
+                    (auditoria["CN"] == "7")
+                    & (auditoria["Campo"] == "Importação da planilha")
+                    & (auditoria["Tipo Alteração"] == "CRIAÇÃO")
+                ]
+            ),
+            1,
+        )
+        exclusoes = auditoria[
+            auditoria["Tipo Alteração"] == "LIMPEZA DE IMPORTAÇÃO"
+        ]
+        self.assertEqual(len(exclusoes), 1)
+        self.assertEqual(exclusoes.iloc[0]["CN"], "7")
+        self.assertIn("CN-700", exclusoes.iloc[0]["Valor Antigo"])
+
+    def test_cleanup_does_not_remove_manually_recreated_imported_number(self):
+        registros, alertas = analisar_planilha_cns(criar_planilha_cns())
+        self.assertEqual(alertas, [])
+        registros[0]["responsavel_email"] = "admin@example.com"
+        cn_id_importada = importar_cns(
+            registros,
+            "admin@example.com",
+            self.database_url,
+        )
+        self.assertEqual(cn_id_importada, {"novas": 1, "duplicadas": 0})
+        cn_importada = carregar_cns(self.database_url).iloc[0]
+        excluir_cn(
+            int(cn_importada["id"]),
+            "admin@example.com",
+            self.database_url,
+        )
+        etapas = {
+            nome: {
+                "data_planejada": "NA",
+                "responsavel_email": "admin@example.com",
+            }
+            for nome in ETAPAS_CN
+        }
+        criar_cn(
+            {
+                "numero_cn": "7",
+                "codigo_cn": "CODE-RECREATED",
+                "familia": "Família A",
+                "descricao": "CN recriada manualmente",
+                "codigo_linha": "Linha A",
+                "resumo_modificacao": "Cadastro manual",
+                "observacao": "",
+                "responsavel_email": "admin@example.com",
+                "criticidade": "Média",
+            },
+            etapas,
+            "admin@example.com",
+            self.database_url,
+        )
+
+        self.assertEqual(
+            listar_numeros_cns_importadas(
+                "admin@example.com",
+                self.database_url,
+            ),
+            [],
+        )
+        self.assertEqual(
+            limpar_cns_importadas("admin@example.com", self.database_url),
+            0,
+        )
+        self.assertEqual(carregar_cns(self.database_url).iloc[0]["descricao"], "CN recriada manualmente")
+
+    def test_admin_only_cn_management_endpoints_reject_non_admin_users(self):
+        solicitacao_id = criar_usuario(
+            "Pessoa Qualidade",
+            "qualidade@example.com",
+            "SenhaSegura!456",
+        )
+        aprovar_solicitacao(
+            solicitacao_id,
+            "admin@example.com",
+            "QUALIDADE",
+        )
+        with self.assertRaises(PermissionError):
+            listar_responsaveis_administracao(
+                "qualidade@example.com",
+                self.database_url,
+            )
+        with self.assertRaises(PermissionError):
+            carregar_auditoria_administracao(
+                "qualidade@example.com",
+                self.database_url,
+            )
+        with self.assertRaises(PermissionError):
+            carregar_todas_notificacoes_administracao(
+                "qualidade@example.com",
+                self.database_url,
+            )
+        with self.assertRaises(PermissionError):
+            listar_numeros_cns_importadas(
+                "qualidade@example.com",
+                self.database_url,
+            )
+        with self.assertRaises(PermissionError):
+            limpar_cns_importadas(
+                "qualidade@example.com",
+                self.database_url,
+            )
+
+    def test_admin_can_create_and_deactivate_cn_responsible(self):
+        solicitacao_id = criar_usuario(
+            "Pessoa Qualidade",
+            "qualidade@example.com",
+            "SenhaSegura!456",
+        )
+        aprovar_solicitacao(
+            solicitacao_id,
+            "admin@example.com",
+            "QUALIDADE",
+        )
+        administrar_responsavel(
+            None,
+            "Pessoa Qualidade",
+            "qualidade@example.com",
+            "Engenharia",
+            True,
+            "admin@example.com",
+            self.database_url,
+        )
+        responsaveis = listar_responsaveis_administracao(
+            "admin@example.com",
+            self.database_url,
+        )
+        novo = responsaveis[
+            responsaveis["email"] == "qualidade@example.com"
+        ].iloc[0]
+        self.assertEqual(int(novo["ativo"]), 1)
+
+        administrar_responsavel(
+            int(novo["id"]),
+            novo["usuario"],
+            novo["email"],
+            novo["setor"],
+            False,
+            "admin@example.com",
+            self.database_url,
+        )
+        responsaveis = listar_responsaveis_administracao(
+            "admin@example.com",
+            self.database_url,
+        )
+        novo = responsaveis[
+            responsaveis["email"] == "qualidade@example.com"
+        ].iloc[0]
+        self.assertEqual(int(novo["ativo"]), 0)
 
     def test_repeated_code_is_allowed_when_reference_number_differs(self):
         registros, _ = analisar_planilha_cns(criar_planilha_cns())

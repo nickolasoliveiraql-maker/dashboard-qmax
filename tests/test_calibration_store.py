@@ -29,6 +29,7 @@ from database.calibration_store import (
     provisionar_administrador,
     redefinir_senha_administrador,
     registrar_evento,
+    resumir_equipamentos,
 )
 from core.calibration_management import importar_planilha_cal
 
@@ -223,13 +224,31 @@ class CalibrationStoreTests(unittest.TestCase):
         historico = carregar_historico_equipamento("E 10060")
         self.assertEqual(len(historico), 3)
         self.assertIn("Equipamento excluído", historico["Campo"].tolist())
-
         eventos = carregar_auditoria_eventos()
         self.assertIn("Equipamento cadastrado", eventos["Tipo de Evento"].tolist())
         self.assertEqual(
             eventos["Tipo de Evento"].tolist().count("Importação realizada"),
             2,
         )
+
+    def test_equipment_summary_reads_existing_data_without_initializing_database(self):
+        quality = criar_usuario(
+            "Pessoa Qualidade",
+            "qualidade@example.com",
+            "SenhaSegura!456",
+        )
+        aprovar_solicitacao(quality, "admin@example.com", "QUALIDADE")
+        equipment = dataframe_equipamentos()
+        equipment.loc[0, "Próxima Calibração"] = pd.Timestamp(
+            date.today() - timedelta(days=1)
+        )
+        importar_equipamentos(equipment, "qualidade@example.com")
+
+        with patch(
+            "database.calibration_store.inicializar_banco",
+            side_effect=AssertionError("The summary must not initialize or migrate the database."),
+        ):
+            self.assertEqual(resumir_equipamentos(), (1, 1))
 
     def test_import_rejects_duplicate_normalized_codes_and_readers(self):
         quality = criar_usuario(

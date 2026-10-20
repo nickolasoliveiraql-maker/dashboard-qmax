@@ -27,6 +27,9 @@ from config.settings import (
 )
 from core.calibration_management import render_gestao_calibracao
 from core.pdf_batch import analisar_lote_certificados
+from core.quality_actions_dashboard import (
+    exibir_painel_executivo_acoes,
+)
 from database.connection import carregar_dataframe, salvar_dataframe
 
 st.set_page_config(page_title="Gestão avançada de indicadores da qualidade", layout="wide", page_icon="🎯")
@@ -1692,7 +1695,72 @@ def diagnosticar_estrutura_forms(df):
     return pd.DataFrame(diagnosticos)
 
 
-def construir_dataframe_forms(df_bruto):
+def chave_registro(valor):
+    if pd.isna(valor):
+        return ""
+    texto = str(valor).strip()
+    if texto.endswith(".0") and texto[:-2].isdigit():
+        return texto[:-2]
+    return texto
+
+
+def construir_mapa_equipe_excel(arquivo):
+    nome = str(getattr(arquivo, "name", "") or "").lower()
+    if not nome.endswith((".xlsx", ".xlsm")):
+        return {}
+
+    workbook = openpyxl.load_workbook(
+        io.BytesIO(arquivo.getvalue()),
+        read_only=True,
+        data_only=True,
+    )
+    try:
+        aba_mo = next(
+            (sheet for sheet in workbook.sheetnames if chave_coluna(sheet) == "MO"),
+            None,
+        )
+        if aba_mo is None:
+            return {}
+
+        worksheet = workbook[aba_mo]
+        linhas = list(worksheet.iter_rows(values_only=True))
+        linha_cabecalho = next(
+            (
+                indice
+                for indice, linha in enumerate(linhas[:15])
+                if "REGISTRO" in {chave_coluna(valor) for valor in linha if valor is not None}
+            ),
+            None,
+        )
+        if linha_cabecalho is None:
+            raise ValueError("A aba MO foi encontrada, mas não contém o cabeçalho REGISTRO.")
+
+        dataframe = pd.DataFrame(linhas[linha_cabecalho + 1 :], columns=linhas[linha_cabecalho])
+        colunas = {
+            "registro": localizar_coluna(dataframe, ["REGISTRO"]),
+            "gerente": localizar_coluna(dataframe, ["SUPERVISOR", "GERENTE"]),
+            "lider": localizar_coluna(dataframe, ["LIDER", "LÍDER"]),
+            "turno": localizar_coluna(dataframe, ["TURNO"]),
+        }
+        mapa = {}
+        for _, linha in dataframe.iterrows():
+            registro = chave_registro(linha[colunas["registro"]])
+            if not registro:
+                continue
+            mapa[registro] = {
+                nome: "" if pd.isna(linha[coluna]) else str(linha[coluna]).strip()
+                for nome, coluna in (
+                    ("Gerente", colunas["gerente"]),
+                    ("Líder", colunas["lider"]),
+                    ("Turno", colunas["turno"]),
+                )
+            }
+        return mapa
+    finally:
+        workbook.close()
+
+
+def construir_dataframe_forms(df_bruto, mapa_equipe=None):
     if df_bruto is None or df_bruto.empty:
         raise ValueError("Nenhum dado foi lido no arquivo carregado.")
 
@@ -1704,6 +1772,16 @@ def construir_dataframe_forms(df_bruto):
     col_setor = localizar_coluna(df, ["SETOR RESPONSAVEL PELA ACAO", "SETOR RESPONSAVEL PELA AÇÃO", "SETOR RESPONSAVEL PELA ACAO?", "SETOR RESPONSAVEL PELA AÇÃO?"], fallback_positions=[10, 11, 12])
     col_prazo = localizar_coluna(df, ["SITUACAO PRAZO", "SITUACAO PRAZO?", "SITUAÇÃO PRAZO", "SITUACAO"], fallback_positions=[14, 15])
     col_email = localizar_coluna(df, ["E MAIL", "E-MAIL", "EMAIL"], fallback_positions=[17, 18])
+    col_registro = localizar_coluna(df, ["REGISTRO"], fallback_positions=[1])
+    try:
+        col_data_prazo = localizar_coluna(
+            df,
+            ["PRAZO DA ACAO", "PRAZO DA AÇÃO", "DATA LIMITE"],
+            fallback_positions=[13],
+        )
+    except KeyError:
+        col_data_prazo = "_data_prazo_dashboard"
+        df[col_data_prazo] = ""
 
     for coluna in [col_status, col_mes, col_setor, col_prazo, col_email]:
         if coluna in df.columns:
@@ -1714,6 +1792,40 @@ def construir_dataframe_forms(df_bruto):
     df[col_prazo] = df[col_prazo].apply(lambda x: limpar_texto(x))
     df[col_setor] = df[col_setor].apply(lambda x: str(x).strip())
     df[col_email] = df[col_email].apply(lambda x: str(x).strip())
+
+    mapa_equipe = mapa_equipe or {}
+    colunas_diretas = {}
+    for destino, aliases in (
+        ("Gerente", ["GERENTE", "SUPERVISOR"]),
+        ("Líder", ["LIDER", "LÍDER", "QUEM É O LIDER DESSA PESSOA"]),
+        ("Turno", ["TURNO"]),
+    ):
+        try:
+            colunas_diretas[destino] = localizar_coluna(df, aliases)
+        except KeyError:
+            colunas_diretas[destino] = None
+
+    for destino in ("Gerente", "Líder", "Turno"):
+        if colunas_diretas[destino] is None:
+            df[destino] = ""
+        else:
+            df[destino] = df[colunas_diretas[destino]].fillna("").astype(str).str.strip()
+
+    if mapa_equipe:
+        equipe_por_registro = df[col_registro].map(
+            lambda registro: mapa_equipe.get(chave_registro(registro), {})
+        )
+        for destino in ("Gerente", "Líder", "Turno"):
+            valores_equipe = equipe_por_registro.map(
+                lambda pessoa: pessoa.get(destino, "")
+            )
+            df[destino] = valores_equipe.where(
+                valores_equipe.astype(str).str.strip().ne(""),
+                df[destino],
+            )
+
+    for destino in ("Gerente", "Líder", "Turno"):
+        df[destino] = df[destino].replace("", "(Não informado)")
 
     if df.empty:
         raise ValueError("A tabela FORMS foi carregada, mas não contém linhas válidas.")
@@ -1726,7 +1838,12 @@ def construir_dataframe_forms(df_bruto):
         "mes": col_mes,
         "setor": col_setor,
         "prazo": col_prazo,
+        "data_prazo": col_data_prazo,
         "email": col_email,
+        "registro": col_registro,
+        "gerente": "Gerente",
+        "lider": "Líder",
+        "turno": "Turno",
     }
 
 
@@ -2833,13 +2950,18 @@ elif tipo_painel == "Organograma Semanal":
         st.caption("Formatos aceitos: Excel (.xlsx, .xlsm, .xlsb).")
 elif tipo_painel == "Ações da Qualidade":
     try:
+        mapa_equipe_upload = {}
         if arquivo_usuario is not None:
             try:
                 df_bruto, linhas_invalidas = tentar_ler_conteudo_do_arquivo(
                     arquivo_usuario
                 )
+                mapa_equipe_upload = construir_mapa_equipe_excel(arquivo_usuario)
                 df_estrutura = diagnosticar_estrutura_forms(df_bruto)
-                df_forms_upload, _ = construir_dataframe_forms(df_bruto)
+                df_forms_upload, _ = construir_dataframe_forms(
+                    df_bruto,
+                    mapa_equipe_upload,
+                )
                 if df_estrutura.empty:
                     df_suspeitas, colunas_sem_validacao = validar_colunas_forms(
                         df_bruto
@@ -2920,242 +3042,36 @@ elif tipo_painel == "Ações da Qualidade":
                 "Ainda não há ações salvas. Carregue uma planilha para iniciar o histórico."
             )
             st.stop()
-        df_forms, colunas = construir_dataframe_forms(df_forms_historico)
+        df_forms, colunas = construir_dataframe_forms(
+            df_forms_historico,
+            mapa_equipe_upload,
+        )
         st.caption(
             f"Histórico consolidado: {len(df_forms)} ação(ões) carregadas do SQLite."
         )
 
-        meta_base = 560
         meses_disponiveis = sorted(
-            [
-                mes
-                for mes in df_forms[colunas["mes"]].dropna().unique().tolist()
-                if str(mes).strip()
-            ],
+            [mes for mes in df_forms[colunas["mes"]].dropna().unique() if str(mes).strip()],
             key=lambda mes: MONTH_ORDER.get(normalizar_mes(mes), 999),
         )
         if not meses_disponiveis:
             raise ValueError("Não foi possível identificar o mês da ação no campo MÊS da planilha FORMS.")
 
-        mes_atual = pd.Timestamp.today().strftime("%B").upper()
-        mes_atual = {
-            "JANUARY": "JANEIRO",
-            "FEBRUARY": "FEVEREIRO",
-            "MARCH": "MARÇO",
-            "APRIL": "ABRIL",
-            "MAY": "MAIO",
-            "JUNE": "JUNHO",
-            "JULY": "JULHO",
-            "AUGUST": "AGOSTO",
-            "SEPTEMBER": "SETEMBRO",
-            "OCTOBER": "OUTUBRO",
-            "NOVEMBER": "NOVEMBRO",
-            "DECEMBER": "DEZEMBRO",
-        }.get(mes_atual, mes_atual)
-        mes_vigente = (
-            mes_atual
-            if mes_atual in [normalizar_mes(m) for m in meses_disponiveis]
-            else meses_disponiveis[0]
+        mes_selecionado, df_mes, indicadores = exibir_painel_executivo_acoes(
+            df_forms,
+            colunas,
+            meses_disponiveis,
         )
 
-        seletor_mes_col, _ = st.columns([1, 2])
-        with seletor_mes_col:
-            mes_selecionado = st.selectbox(
-                "📅 Mês de análise",
-                meses_disponiveis,
-                index=meses_disponiveis.index(mes_vigente)
-                if mes_vigente in meses_disponiveis
-                else 0,
-                key="mes_analise_compartilhado",
-            )
-
-        tab_target, tab_vencidos = st.tabs(["🎯 Target Gerência outubro", "⚠️ Ações em Aberto e Vencidas"])
-
-        with tab_target:
-            target_mes_dinamico = st.number_input("Target Mensal (configurado manualmente)", min_value=1, value=meta_base, step=1)
-
-            df_mes = df_forms[df_forms[colunas["mes"]] == mes_selecionado].copy()
-            status_mes = df_mes[colunas["status"]].astype(str).str.upper().str.strip()
-            total_realizado_mes = len(df_mes)
-            total_aberto_mes = int((status_mes == "ABERTO").sum())
-            total_lancamentos_mes = len(df_mes)
-            total_status_nao_reconhecido = total_lancamentos_mes - int((status_mes == "CONCLUIDO").sum()) - total_aberto_mes
-            porcentagem_realizado = (total_realizado_mes / target_mes_dinamico) if target_mes_dinamico > 0 else 0.0
-            faltam_para_meta = max(0, target_mes_dinamico - total_realizado_mes)
-
-            st.caption(
-                f"Conferência da aba FORMS — {mes_selecionado}: {total_lancamentos_mes} lançamento(s) "
-                f"= {total_realizado_mes} concluído(s) + {total_aberto_mes} aberto(s) "
-                f"+ {total_status_nao_reconhecido} com status vazio ou não reconhecido."
-            )
-            if total_status_nao_reconhecido > 0:
-                st.warning(
-                    f"⚠️ {total_status_nao_reconhecido} lançamento(s) do mês não foram somados como "
-                    "concluídos nem abertos porque o STATUS está vazio ou tem outro texto."
-                )
-
-            st.markdown("<div class='header-blue'>Gestão avançada de indicadores da qualidade</div>", unsafe_allow_html=True)
-            col_esquerda, col_direita = st.columns([3, 1.5])
-
-            with col_esquerda:
-                card1, card2, card3 = st.columns(3)
-                with card1:
-                    st.markdown(f"<div class='kpi-card'><div class='kpi-title title-programado'>🎯 Total Programado Mês</div><div class='kpi-value val-programado'>{int(target_mes_dinamico)}</div></div>", unsafe_allow_html=True)
-                with card2:
-                    st.markdown(f"<div class='kpi-card'><div class='kpi-title title-realizado'>📋 Total Realizado Mês (qtd.)</div><div class='kpi-value val-realizado'>{total_realizado_mes}</div></div>", unsafe_allow_html=True)
-                with card3:
-                    st.markdown(f"<div class='kpi-card'><div class='kpi-title title-porcentagem'>📊 Total Realizado Mês (%)</div><div class='kpi-value val-porcentagem'>{int(porcentagem_realizado * 100)}%</div></div>", unsafe_allow_html=True)
-
-                if (porcentagem_realizado * 100) < 80:
-                    st.markdown("<div class='banner-critico'><span>⚠️ ATENÇÃO: DESEMPENHO CRÍTICO</span><span>Meta de atingimento: ≥ 80%</span></div>", unsafe_allow_html=True)
-                else:
-                    st.markdown("<div class='banner-critico' style='background-color:#e6f4ea; border-color:#b7e1cd; color:#137333;'><span>✅ DESEMPENHO DENTRO DA META</span><span>Meta de atingimento: ≥ 80%</span></div>", unsafe_allow_html=True)
-
-                st.markdown("<br>", unsafe_allow_html=True)
-                st.metric(label="📌 Ações em aberto", value=total_aberto_mes)
-
-                historico_dados = df_forms[
-                    df_forms[colunas["mes"]].astype(str).str.strip().ne("")
-                ].copy()
-                historico_dados["_mes_normalizado"] = historico_dados[colunas["mes"]].apply(normalizar_mes)
-                status_historico = historico_dados[colunas["status"]].astype(str).str.upper().str.strip()
-                prazo_historico = historico_dados[colunas["prazo"]].astype(str).str.upper().str.strip()
-                historico_dados["_situacao"] = "Não classificado"
-                historico_dados.loc[status_historico == "CONCLUIDO", "_situacao"] = "Concluído"
-                historico_dados.loc[
-                    (status_historico == "ABERTO") & (prazo_historico == "VENCIDO"),
-                    "_situacao",
-                ] = "Aberto e vencido"
-                historico_dados.loc[
-                    (status_historico == "ABERTO") & (prazo_historico == "NO PRAZO"),
-                    "_situacao",
-                ] = "Aberto no prazo"
-
-                ordem_meses = sorted(
-                    historico_dados["_mes_normalizado"].unique(),
-                    key=lambda mes: MONTH_ORDER.get(mes, 999),
-                )
-                ordem_situacoes = ["Concluído", "Aberto e vencido", "Aberto no prazo"]
-                st.subheader("📈 Ações por mês e situação")
-                mes_grafico = st.selectbox(
-                    "Filtrar gráfico por mês",
-                    ["Todos os meses", *ordem_meses],
-                    key="historico_mes_grafico",
-                )
-                historico_grafico = historico_dados
-                if mes_grafico != "Todos os meses":
-                    historico_grafico = historico_dados[
-                        historico_dados["_mes_normalizado"] == mes_grafico
-                    ]
-                meses_grafico = (
-                    [mes_grafico]
-                    if mes_grafico != "Todos os meses"
-                    else ordem_meses
-                )
-                historico_por_mes = (
-                    historico_grafico.groupby(["_mes_normalizado", "_situacao"])
-                    .size()
-                    .unstack(fill_value=0)
-                    .reindex(index=meses_grafico, columns=ordem_situacoes, fill_value=0)
-                )
-
-                historico_fig = go.Figure()
-                cores_situacoes = {
-                    "Concluído": "#00a65a",
-                    "Aberto e vencido": "#d9534f",
-                    "Aberto no prazo": "#f39c12",
-                }
-                for situacao in ordem_situacoes:
-                    historico_fig.add_trace(
-                        go.Bar(
-                            name=situacao,
-                            x=historico_por_mes.index,
-                            y=historico_por_mes[situacao],
-                            marker_color=cores_situacoes[situacao],
-                            text=historico_por_mes[situacao],
-                            textposition="outside",
-                            cliponaxis=False,
-                            hovertemplate=(
-                                "Mês: %{x}<br>Situação: "
-                                + situacao
-                                + "<br>Quantidade: %{y}<extra></extra>"
-                            ),
-                        )
-                    )
-                historico_fig.update_layout(
-                    barmode="group",
-                    xaxis=dict(categoryorder="array", categoryarray=meses_grafico),
-                    yaxis_title="Quantidade de ações",
-                    legend_title="Situação",
-                    paper_bgcolor="rgba(0,0,0,0)",
-                    plot_bgcolor="rgba(0,0,0,0)",
-                    font=dict(color="#f7f9fc"),
-                    margin=dict(t=20, b=20, l=10, r=10),
-                    height=400,
-                )
-                st.plotly_chart(historico_fig, use_container_width=True)
-                total_nao_classificado = int(
-                    (historico_grafico["_situacao"] == "Não classificado").sum()
-                )
-                if total_nao_classificado:
-                    st.warning(
-                        f"⚠️ {total_nao_classificado} lançamento(s) do histórico não entraram nas três "
-                        "situações do gráfico porque o STATUS ou a situação do prazo não foi reconhecido."
-                    )
-
-            with col_direita:
-                st.markdown("<div class='chart-box-header'>Desempenho do Mês</div>", unsafe_allow_html=True)
-                fig_rosca = go.Figure(
-                    data=[
-                        go.Pie(
-                            labels=["Atingimento", "Restante"],
-                            values=[porcentagem_realizado, max(0.0, 1.0 - porcentagem_realizado)],
-                            hole=0.75,
-                            marker_colors=["#f39c12", "#e0e0e0"],
-                            textinfo="none",
-                            showlegend=False,
-                        )
-                    ]
-                )
-                fig_rosca.update_layout(
-                    height=150,
-                    margin=dict(t=0, b=0, l=0, r=0),
-                    paper_bgcolor="rgba(0,0,0,0)",
-                    plot_bgcolor="rgba(0,0,0,0)",
-                    font=dict(color="#f7f9fc"),
-                    annotations=[
-                        dict(
-                            text=f"<b>{int(porcentagem_realizado*100)}%</b><br><span style='font-size:10px;'>ATINGIMENTO</span>",
-                            x=0.5,
-                            y=0.5,
-                            font_size=16,
-                            showarrow=False,
-                        )
-                    ],
-                )
-                st.plotly_chart(fig_rosca, use_container_width=True)
-                st.markdown(
-                    f"<div class='meta-box'><span style='font-size:10px; font-weight:bold; color:#5f6368;'>FALTAM PARA A META</span><br><span style='font-size:22px; font-weight:bold; color:#d93025;'>{faltam_para_meta}</span></div>",
-                    unsafe_allow_html=True,
-                )
-
+        tab_vencidos = st.tabs(["A\u00e7\u00f5es em Aberto e Vencidas"])[0]
         with tab_vencidos:
             st.subheader(f"🔍 Ações abertas e vencidas por setor — {mes_selecionado}")
-            df_mes_analise = df_forms[df_forms[colunas["mes"]] == mes_selecionado].copy()
-            status_forms = df_mes_analise[colunas["status"]].astype(str).str.upper().str.strip()
-            prazo_forms = df_mes_analise[colunas["prazo"]].astype(str).str.upper().str.strip()
-            df_vencidos_abertos = df_mes_analise[
-                (status_forms == "ABERTO")
-                & (prazo_forms == "VENCIDO")
+            df_vencidos_abertos = df_mes[
+                df_mes["_situacao_prazo_dashboard"] == "Vencida"
             ].copy()
 
             if len(df_vencidos_abertos) == 0:
                 st.success("Nenhuma ação em aberto e vencida foi identificada na aba FORMS.")
-                if not (prazo_forms == "VENCIDO").any():
-                    st.warning(
-                        f"Não foram encontrados valores VENCIDO na coluna P para {mes_selecionado}. "
-                        "Confirme se o arquivo foi salvo no Excel para atualizar os resultados das fórmulas."
-                    )
             else:
                 setores_normalizados = df_vencidos_abertos[colunas["setor"]].apply(
                     lambda setor: " ".join(str(setor).split()).casefold() or "(Sem setor)"
