@@ -13,21 +13,25 @@ from sqlalchemy import func, inspect, select
 
 from core.cn_management import (
     _contagens_status,
+    _codigo_linha_para_familia,
     _dados_gantt_cns,
     _figura_gantt_cns,
     _formatar_identificador_cn,
     _indicadores_dashboard,
+    _referencias_para_familia,
     analisar_planilha_cns,
 )
 from database.calibration_store import (
     DATABASE_URL_SECRET,
     _engine_para_url,
+    autenticar_usuario,
     aprovar_solicitacao,
     criar_usuario,
     provisionar_administrador,
 )
 from database.cn_store import (
     ETAPAS_CN,
+    FAMILIA_REFERENCIA_GLOBAL,
     administrar_responsavel,
     atualizar_etapa,
     carregar_auditoria,
@@ -213,6 +217,94 @@ class CNManagementTests(unittest.TestCase):
         )
         self.assertEqual(carregadas["linhas"], referencias["linhas"][:2])
 
+    def test_initial_master_catalog_is_seeded_once_with_family_description_and_line(self):
+        referencias = carregar_referencias_cns(self.database_url)
+        esperado = {
+            ("GM BSUV", "BODY BSUV"): "GM GEM-20M",
+            ("GM BSUV", "CONSOLE BSUV"): "GM GEM-80M",
+            ("GM BSUV", "FOG LAMP BSUV"): "GM GEM-60M",
+            ("GM BSUV", "FRONT BUMPER BSUV"): "GM GEM-90M",
+            ("GM BSUV", "FRONT DOOR CO DRIVER BSUV"): "GM BSUV-PKP-70M",
+            ("GM BSUV", "FRONT DOOR DRIVER BSUV"): "GM BSUV-PKP-74M",
+            ("GM BSUV", "IP EXTENSION BSUV"): "GM GEM-42M",
+            ("GM BSUV", "LIFT GATE JPR BSUV"): "GM GEM-43M",
+            ("GM BSUV", "LIFT GATE WRG BSUV"): "GM GEM-41M",
+            ("GM BSUV", "REAR BUMPER BSUV"): "GM GEM-91M",
+            ("GM BSUV", "REAR DOOR LEFT BSUV"): "GM GEM-75M",
+            ("GM BSUV", "REAR DOOR RIGHT BSUV"): "GM GEM-71M",
+            ("GM BSUV", "ROOF BSUV"): "GM GEM-50M",
+            ("GM BSUV", "SUN ROOF BSUV"): "GM GEM-50M",
+            ("GM PKP", "BODY PKP"): "GM PKP-21M",
+            ("GM PKP", "BODY REAR JPR PKP"): "GM PKP-110M",
+            ("GM PKP", "BODY REAR WRG PKP"): "GM PKP-121M",
+            ("GM PKP", "CARGO LAMP PKP"): "GM PKP-40M",
+            ("GM PKP", "CONSOLE PKP"): "GM PKP-81M",
+            ("GM PKP", "END GATE PKP"): "GM PKP-100M",
+            ("GM PKP", "FOG LAMP PKP"): "GM PKP-60M",
+            ("GM PKP", "FRONT BUMPER PKP"): "GM PKP-60/65M",
+            ("GM PKP", "FRONT DOOR CO DRIVER PKP"): "GM BSUV-PKP-70M",
+            ("GM PKP", "FRONT DOOR DRIVER PKP"): "GM BSUV-PKP-74M",
+            ("GM PKP", "IP EXTENSION PKP"): "GM PKP-42M",
+            ("GM PKP", "REAR BUMPER PKP"): "GM PKP-120M",
+            ("GM PKP", "REAR DOOR LEFT PKP"): "GM PKP-73M",
+            ("GM PKP", "REAR DOOR RIGHT PKP"): "GM PKP-72M",
+            ("GM PKP", "REAR VIEW CAMERA PKP"): "GM PKP-40M",
+            ("GM PKP", "ROOF PKP"): "GM PKP-51M",
+            ("GM BSUV/PKP", "CONSOLE BSUV/PKP"): "GM BSUV/PKP-82M BC",
+            ("GM BSUV/PKP", "ENGINE LINHA 1 - MM1"): "GM BSUV/PKP-34M",
+            ("GM BSUV/PKP", "ENGINE LINHA 2 - MM1"): "GM BSUV/PKP-30/32M",
+            ("GM BSUV/PKP", "ENGINE LINHA 3 - MM3"): "GM BSUV/PKP-31/33M",
+            ("GM BSUV/PKP", "IP BSUV/PKP"): "GM GEM-12M BC",
+            ("VW", "CABO MASSA"): "NF-91M/E",
+            ("VW", "CABO BATERIA"): "FX-92M/E",
+            ("VW", "AMAROK MIRGOR"): "AMK-80M BC/AMK-81M BC",
+            ("VW", "YAPP"): "VW YAPP-15M",
+            ("VW", "PRINCIPAL GP"): "VW GP -13M",
+            ("VW", "PRINCIPAL KSK 246"): "VW 246 - 20M BC",
+            ("GM BSUV/PKP", "ENGINE"): "GM BSUV/PKP-36M BC",
+            ("GM PKP", "ENGINE MM3"): "GM PKP-35M",
+            ("GM BSUV/PKP", "FRONT BUMPER PKP-BSUV"): "GM BSUV-PKP-60E",
+            (FAMILIA_REFERENCIA_GLOBAL, "GERAL"): "afeta todas as familias",
+        }
+        self.assertEqual(
+            {
+                (linha["familia"], linha["descricao"]): linha["codigo_linha"]
+                for linha in referencias["linhas"]
+            },
+            esperado,
+        )
+        referencias_gm = _referencias_para_familia(
+            referencias["linhas"],
+            "GM PKP",
+        )
+        self.assertIn(
+            {
+                "familia": FAMILIA_REFERENCIA_GLOBAL,
+                "descricao": "GERAL",
+                "codigo_linha": "afeta todas as familias",
+            },
+            referencias_gm,
+        )
+        self.assertIn(
+            {
+                "familia": "GM PKP",
+                "descricao": "ENGINE MM3",
+                "codigo_linha": "GM PKP-35M",
+            },
+            referencias_gm,
+        )
+        self.assertEqual(
+            _codigo_linha_para_familia(referencias_gm, "GM PKP", "GERAL"),
+            "afeta todas as familias",
+        )
+
+        linhas_antes = referencias["linhas"]
+        inicializar_banco(self.database_url)
+        self.assertEqual(
+            carregar_referencias_cns(self.database_url)["linhas"],
+            linhas_antes,
+        )
+
     def test_quality_user_updates_master_data_shared_with_other_users(self):
         solicitacao_id = criar_usuario(
             "Pessoa Qualidade",
@@ -244,6 +336,66 @@ class CNManagementTests(unittest.TestCase):
             carregar_referencias_cns(self.database_url)["linhas"],
             referencias["linhas"],
         )
+
+    def test_approved_users_share_cn_data_after_database_reconnect(self):
+        solicitacao_id = criar_usuario(
+            "Nickolas",
+            "nickolas@example.com",
+            "SenhaSegura!456",
+        )
+        aprovar_solicitacao(
+            solicitacao_id,
+            "admin@example.com",
+            "QUALIDADE",
+        )
+        solicitacao_id = criar_usuario(
+            "Giovana",
+            "giovana@example.com",
+            "SenhaSegura!789",
+        )
+        aprovar_solicitacao(
+            solicitacao_id,
+            "admin@example.com",
+            "LEITOR",
+        )
+
+        etapas = {
+            nome: {
+                "data_planejada": "NA",
+                "responsavel_email": "admin@example.com",
+            }
+            for nome in ETAPAS_CN
+        }
+        criar_cn(
+            {
+                "numero_cn": "CN-SHARED",
+                "codigo_cn": "CODE-SHARED",
+                "familia": "Família Compartilhada",
+                "descricao": "Descrição Compartilhada",
+                "codigo_linha": "Linha Compartilhada",
+                "resumo_modificacao": "Criada por Nickolas",
+                "observacao": "Dados globais da CN",
+                "responsavel_email": "admin@example.com",
+                "criticidade": "Alta",
+            },
+            etapas,
+            "nickolas@example.com",
+            self.database_url,
+        )
+
+        _engine_para_url(self.database_url).dispose()
+        giovana = autenticar_usuario(
+            "giovana@example.com",
+            "SenhaSegura!789",
+        )
+        self.assertIsNotNone(giovana)
+        cns = carregar_cns(self.database_url)
+        cn = cns.loc[cns["numero_cn"] == "CN-SHARED"].iloc[0]
+
+        self.assertEqual(cn["resumo_modificacao"], "Criada por Nickolas")
+        self.assertEqual(cn["observacao"], "Dados globais da CN")
+        self.assertEqual(len(cn["etapas"]), len(ETAPAS_CN))
+        self.assertEqual(cn["etapas"][0]["etapa"], ETAPAS_CN[0])
 
     def test_multiple_dates_raise_auditable_import_warning(self):
         registros, alertas = analisar_planilha_cns(

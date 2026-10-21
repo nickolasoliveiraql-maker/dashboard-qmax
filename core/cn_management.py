@@ -25,6 +25,7 @@ from database.calibration_store import (
 from database.cn_store import (
     CRITICIDADES,
     ETAPAS_CN,
+    FAMILIA_REFERENCIA_GLOBAL,
     atualizar_cn,
     atualizar_etapa,
     baixar_backup_cns,
@@ -797,6 +798,43 @@ def _dataframe_exibicao(dataframe: pd.DataFrame) -> pd.DataFrame:
     )
 
 
+def _referencias_para_familia(
+    linhas: list[dict[str, Any]],
+    familia: str,
+) -> list[dict[str, Any]]:
+    return [
+        linha
+        for linha in linhas
+        if linha["familia"] in {familia, FAMILIA_REFERENCIA_GLOBAL}
+    ]
+
+
+def _codigo_linha_para_familia(
+    linhas: list[dict[str, Any]],
+    familia: str,
+    descricao: str,
+) -> str:
+    linha_especifica = next(
+        (
+            linha["codigo_linha"]
+            for linha in linhas
+            if linha["familia"] == familia and linha["descricao"] == descricao
+        ),
+        None,
+    )
+    if linha_especifica is not None:
+        return linha_especifica
+    return next(
+        (
+            linha["codigo_linha"]
+            for linha in linhas
+            if linha["familia"] == FAMILIA_REFERENCIA_GLOBAL
+            and linha["descricao"] == descricao
+        ),
+        "",
+    )
+
+
 def _tela_cadastro(
     usuario: dict[str, Any],
     responsaveis: pd.DataFrame,
@@ -815,7 +853,13 @@ def _tela_cadastro(
         for linha in referencias["linhas"]
         if linha["familia"] and linha["descricao"]
     ]
-    familias = sorted({linha["familia"] for linha in linhas_validas})
+    familias = sorted(
+        {
+            linha["familia"]
+            for linha in linhas_validas
+            if linha["familia"] != FAMILIA_REFERENCIA_GLOBAL
+        }
+    )
     if not familias:
         st.info(
             "Cadastre Família e Descrição em ⚙ Administração ou atualize esses "
@@ -828,22 +872,17 @@ def _tela_cadastro(
         familias,
         key="nova_cn_familia",
     )
-    linhas_familia = [
-        linha for linha in linhas_validas if linha["familia"] == familia
-    ]
+    linhas_familia = _referencias_para_familia(linhas_validas, familia)
     descricoes = sorted({linha["descricao"] for linha in linhas_familia})
     descricao = descricao_col.selectbox(
         "Descrição *",
         descricoes,
         key="nova_cn_descricao",
     )
-    codigo_linha = next(
-        (
-            linha["codigo_linha"]
-            for linha in linhas_familia
-            if linha["descricao"] == descricao
-        ),
-        "",
+    codigo_linha = _codigo_linha_para_familia(
+        linhas_familia,
+        familia,
+        descricao,
     )
     with st.form("form_cadastro_cn", clear_on_submit=True):
         c1, c2, c3 = st.columns(3)

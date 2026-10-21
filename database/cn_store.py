@@ -136,6 +136,71 @@ cn_backups = Table(
     Column("conteudo_json", Text, nullable=False),
 )
 
+cn_migracoes = Table(
+    "cn_migracoes",
+    metadata,
+    Column("versao", String(100), primary_key=True),
+    Column("aplicada_em", DateTime(timezone=True), nullable=False),
+)
+
+FAMILIA_REFERENCIA_GLOBAL = "Todas as famílias"
+
+_VERSAO_REFERENCIAS_INICIAIS = "cn_referencias_mestres_2026_01"
+_VERSAO_REFERENCIAS_COMPLEMENTARES = "cn_referencias_mestres_2026_02"
+_REFERENCIAS_CNS_INICIAIS = (
+    ("GM BSUV", "BODY BSUV", "GM GEM-20M"),
+    ("GM BSUV", "CONSOLE BSUV", "GM GEM-80M"),
+    ("GM BSUV", "FOG LAMP BSUV", "GM GEM-60M"),
+    ("GM BSUV", "FRONT BUMPER BSUV", "GM GEM-90M"),
+    ("GM BSUV", "FRONT DOOR CO DRIVER BSUV", "GM BSUV-PKP-70M"),
+    ("GM BSUV", "FRONT DOOR DRIVER BSUV", "GM BSUV-PKP-74M"),
+    ("GM BSUV", "IP EXTENSION BSUV", "GM GEM-42M"),
+    ("GM BSUV", "LIFT GATE JPR BSUV", "GM GEM-43M"),
+    ("GM BSUV", "LIFT GATE WRG BSUV", "GM GEM-41M"),
+    ("GM BSUV", "REAR BUMPER BSUV", "GM GEM-91M"),
+    ("GM BSUV", "REAR DOOR LEFT BSUV", "GM GEM-75M"),
+    ("GM BSUV", "REAR DOOR RIGHT BSUV", "GM GEM-71M"),
+    ("GM BSUV", "ROOF BSUV", "GM GEM-50M"),
+    ("GM BSUV", "SUN ROOF BSUV", "GM GEM-50M"),
+    ("GM PKP", "BODY PKP", "GM PKP-21M"),
+    ("GM PKP", "BODY REAR JPR PKP", "GM PKP-110M"),
+    ("GM PKP", "BODY REAR WRG PKP", "GM PKP-121M"),
+    ("GM PKP", "CARGO LAMP PKP", "GM PKP-40M"),
+    ("GM PKP", "CONSOLE PKP", "GM PKP-81M"),
+    ("GM PKP", "END GATE PKP", "GM PKP-100M"),
+    ("GM PKP", "FOG LAMP PKP", "GM PKP-60M"),
+    ("GM PKP", "FRONT BUMPER PKP", "GM PKP-60/65M"),
+    ("GM PKP", "FRONT DOOR CO DRIVER PKP", "GM BSUV-PKP-70M"),
+    ("GM PKP", "FRONT DOOR DRIVER PKP", "GM BSUV-PKP-74M"),
+    ("GM PKP", "IP EXTENSION PKP", "GM PKP-42M"),
+    ("GM PKP", "REAR BUMPER PKP", "GM PKP-120M"),
+    ("GM PKP", "REAR DOOR LEFT PKP", "GM PKP-73M"),
+    ("GM PKP", "REAR DOOR RIGHT PKP", "GM PKP-72M"),
+    ("GM PKP", "REAR VIEW CAMERA PKP", "GM PKP-40M"),
+    ("GM PKP", "ROOF PKP", "GM PKP-51M"),
+    ("GM BSUV/PKP", "CONSOLE BSUV/PKP", "GM BSUV/PKP-82M BC"),
+    ("GM BSUV/PKP", "ENGINE LINHA 1 - MM1", "GM BSUV/PKP-34M"),
+    ("GM BSUV/PKP", "ENGINE LINHA 2 - MM1", "GM BSUV/PKP-30/32M"),
+    ("GM BSUV/PKP", "ENGINE LINHA 3 - MM3", "GM BSUV/PKP-31/33M"),
+    ("GM BSUV/PKP", "IP BSUV/PKP", "GM GEM-12M BC"),
+    ("VW", "AMAROK MIRGOR", "AMK-80M BC/AMK-81M BC"),
+    ("VW", "YAPP", "VW YAPP-15M"),
+    ("VW", "PRINCIPAL GP", "VW GP -13M"),
+    ("VW", "PRINCIPAL KSK 246", "VW 246 - 20M BC"),
+)
+_REFERENCIAS_CNS_COMPLEMENTARES = (
+    ("VW", "CABO MASSA", "NF-91M/E"),
+    ("VW", "CABO BATERIA", "FX-92M/E"),
+    ("GM BSUV/PKP", "ENGINE", "GM BSUV/PKP-36M BC"),
+    ("GM PKP", "ENGINE MM3", "GM PKP-35M"),
+    ("GM BSUV/PKP", "FRONT BUMPER PKP-BSUV", "GM BSUV-PKP-60E"),
+    (
+        FAMILIA_REFERENCIA_GLOBAL,
+        "GERAL",
+        "afeta todas as familias",
+    ),
+)
+
 
 def _agora() -> datetime:
     return datetime.now(timezone.utc).replace(microsecond=0)
@@ -175,6 +240,57 @@ def inicializar_banco(database_url: str | None = None) -> None:
         with engine.begin() as conexao:
             conexao.exec_driver_sql(
                 "ALTER TABLE cn_confirmacoes ADD COLUMN solicitada_em DATETIME"
+            )
+    with engine.begin() as conexao:
+        for versao, referencias in (
+            (_VERSAO_REFERENCIAS_INICIAIS, _REFERENCIAS_CNS_INICIAIS),
+            (
+                _VERSAO_REFERENCIAS_COMPLEMENTARES,
+                _REFERENCIAS_CNS_COMPLEMENTARES,
+            ),
+        ):
+            migracao_aplicada = conexao.execute(
+                select(cn_migracoes.c.versao).where(
+                    cn_migracoes.c.versao == versao
+                )
+            ).first()
+            if migracao_aplicada is not None:
+                continue
+
+            existentes = {
+                (linha["familia"], linha["descricao"]): linha["id"]
+                for linha in conexao.execute(
+                    select(
+                        cn_referencias.c.id,
+                        cn_referencias.c.familia,
+                        cn_referencias.c.descricao,
+                    )
+                ).mappings()
+            }
+            for familia, descricao, codigo_linha in referencias:
+                referencia_id = existentes.get((familia, descricao))
+                if referencia_id is None:
+                    resultado = conexao.execute(
+                        insert(cn_referencias).values(
+                            familia=familia,
+                            descricao=descricao,
+                            codigo_linha=codigo_linha,
+                        )
+                    )
+                    existentes[(familia, descricao)] = int(
+                        resultado.inserted_primary_key[0]
+                    )
+                else:
+                    conexao.execute(
+                        update(cn_referencias)
+                        .where(cn_referencias.c.id == referencia_id)
+                        .values(codigo_linha=codigo_linha)
+                    )
+            conexao.execute(
+                insert(cn_migracoes).values(
+                    versao=versao,
+                    aplicada_em=_agora(),
+                )
             )
 
 
