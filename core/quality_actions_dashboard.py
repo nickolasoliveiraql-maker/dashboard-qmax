@@ -3,7 +3,7 @@ import io
 import math
 import re
 import unicodedata
-from datetime import date, datetime
+from datetime import date
 
 import openpyxl
 import pandas as pd
