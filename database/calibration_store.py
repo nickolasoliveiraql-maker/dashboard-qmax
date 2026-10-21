@@ -2,6 +2,8 @@ from __future__ import annotations
 
 from datetime import date, datetime, timezone
 from functools import lru_cache
+import hashlib
+import json
 import logging
 import os
 from pathlib import Path
@@ -16,6 +18,7 @@ from sqlalchemy import (
     Column,
     DateTime,
     Integer,
+    LargeBinary,
     MetaData,
     String,
     Table,
@@ -87,6 +90,20 @@ equipamentos = Table(
         for nome in COLUNAS_EQUIPAMENTO
     ],
     Column("atualizado_em", DateTime(timezone=True), nullable=False),
+)
+
+certificados = Table(
+    "cal_certificados",
+    metadata,
+    Column("id", Integer, primary_key=True, autoincrement=True),
+    Column("chave_analise", String(64), nullable=False, unique=True),
+    Column("hash_pdf", String(64), nullable=False),
+    Column("nome_arquivo", Text, nullable=False),
+    Column("conteudo_pdf", LargeBinary, nullable=False),
+    Column("resultado_json", Text, nullable=False),
+    Column("medicoes_json", Text, nullable=False),
+    Column("usuario", String(320), nullable=False),
+    Column("criado_em", DateTime(timezone=True), nullable=False),
 )
 
 auditoria_alteracoes = Table(
@@ -718,6 +735,110 @@ def importar_equipamentos(dataframe: pd.DataFrame, usuario: str) -> dict[str, in
     }
 
 
+def salvar_analise_certificado(
+    nome_arquivo: str,
+    conteudo_pdf: bytes,
+    resultado: dict[str, Any],
+    medicoes: pd.DataFrame,
+    usuario: str = "Não autenticado",
+) -> int:
+    if not conteudo_pdf:
+        raise ValueError("O certificado PDF está vazio.")
+    hash_pdf = hashlib.sha256(conteudo_pdf).hexdigest()
+    criterio = str(resultado.get("Critério aplicado", "") or "")
+    chave_analise = hashlib.sha256(
+        f"{hash_pdf}\0{criterio}".encode("utf-8")
+    ).hexdigest()
+    resultado_json = pd.DataFrame([resultado]).to_json(
+        orient="records",
+        force_ascii=False,
+        date_format="iso",
+    )
+    medicoes_json = medicoes.to_json(
+        orient="records",
+        force_ascii=False,
+        date_format="iso",
+    )
+    inicializar_banco()
+    with _engine().begin() as conexao:
+        existente = conexao.execute(
+            select(certificados).where(
+                certificados.c.chave_analise == chave_analise
+            )
+        ).mappings().first()
+        valores = {
+            "hash_pdf": hash_pdf,
+            "nome_arquivo": str(nome_arquivo),
+            "conteudo_pdf": conteudo_pdf,
+            "resultado_json": resultado_json,
+            "medicoes_json": medicoes_json,
+            "usuario": _normalizar_email(usuario)
+            if usuario != "Não autenticado"
+            else usuario,
+            "criado_em": _agora(),
+        }
+        if existente is None:
+            chave = conexao.execute(
+                insert(certificados).values(
+                    chave_analise=chave_analise,
+                    **valores,
+                )
+            )
+            return int(chave.inserted_primary_key[0])
+        if all(
+            existente[campo] == valor
+            for campo, valor in valores.items()
+            if campo != "criado_em"
+        ):
+            return int(existente["id"])
+        conexao.execute(
+            update(certificados)
+            .where(certificados.c.id == existente["id"])
+            .values(**valores)
+        )
+        return int(existente["id"])
+
+
+def listar_analises_certificados(limite: int = 100) -> pd.DataFrame:
+    if limite < 1:
+        raise ValueError("O limite de análises deve ser maior que zero.")
+    inicializar_banco()
+    with _engine().connect() as conexao:
+        return pd.read_sql(
+            select(
+                certificados.c.id,
+                certificados.c.nome_arquivo.label("Arquivo"),
+                certificados.c.usuario.label("Analisado por"),
+                certificados.c.criado_em.label("Data/Hora"),
+                certificados.c.resultado_json,
+            )
+            .order_by(certificados.c.criado_em.desc())
+            .limit(limite),
+            conexao,
+        )
+
+
+def carregar_analise_certificado(analise_id: int) -> dict[str, Any]:
+    inicializar_banco()
+    with _engine().connect() as conexao:
+        registro = conexao.execute(
+            select(
+                certificados.c.nome_arquivo,
+                certificados.c.conteudo_pdf,
+                certificados.c.resultado_json,
+                certificados.c.medicoes_json,
+            ).where(certificados.c.id == analise_id)
+        ).mappings().first()
+    if registro is None:
+        raise ValueError("A análise de certificado selecionada não existe.")
+    return {
+        "nome_arquivo": registro["nome_arquivo"],
+        "conteudo_pdf": bytes(registro["conteudo_pdf"]),
+        "resultado": json.loads(registro["resultado_json"])[0],
+        "medicoes": pd.DataFrame(json.loads(registro["medicoes_json"])),
+    }
+
+
 def carregar_equipamentos() -> pd.DataFrame:
     inicializar_banco()
     with _engine().connect() as conexao:
@@ -878,6 +999,7 @@ __all__ = [
     "aprovar_solicitacao",
     "autenticar_usuario",
     "alterar_perfil_usuario",
+    "carregar_analise_certificado",
     "carregar_auditoria_alteracoes",
     "carregar_auditoria_eventos",
     "carregar_equipamentos",
@@ -887,6 +1009,7 @@ __all__ = [
     "exportar_dataframe_excel",
     "importar_equipamentos",
     "inicializar_banco",
+    "listar_analises_certificados",
     "listar_usuarios",
     "normalizar_codigo",
     "provisionar_administrador",
@@ -894,5 +1017,6 @@ __all__ = [
     "registrar_auditoria",
     "registrar_evento",
     "rejeitar_solicitacao",
+    "salvar_analise_certificado",
     "usuario_ativo",
 ]

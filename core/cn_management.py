@@ -27,6 +27,7 @@ from database.cn_store import (
     ETAPAS_CN,
     atualizar_cn,
     atualizar_etapa,
+    baixar_backup_cns,
     carregar_auditoria,
     carregar_auditoria_administracao,
     carregar_cns,
@@ -36,6 +37,7 @@ from database.cn_store import (
     carregar_todas_notificacoes_administracao,
     confirmar_recebimento_etapa,
     criar_cn,
+    criar_backup_cns,
     data_para_iso,
     excluir_cn,
     importar_cns,
@@ -43,11 +45,13 @@ from database.cn_store import (
     listar_numeros_cns_importadas,
     listar_responsaveis_administracao,
     limpar_cns_importadas,
+    limpar_dados_cns,
+    listar_backups_cns,
     marcar_notificacao_lida,
-    processar_escalonamentos,
+    processar_notificacoes_cns,
     registrar_alerta_importacao,
+    reimportar_base_cns,
     salvar_referencias_cns,
-    salvar_responsavel,
 )
 
 
@@ -131,6 +135,14 @@ def analisar_planilha_cns(conteudo: bytes) -> tuple[list[dict[str, Any]], list[d
             for linha in linhas_apoio
             if _valor_texto(linha[2])
         }
+        linha_por_familia_descricao = {
+            (
+                _valor_texto(linha[0]).casefold(),
+                _valor_texto(linha[2]).casefold(),
+            ): _valor_texto(linha[3])
+            for linha in linhas_apoio
+            if _valor_texto(linha[0]) and _valor_texto(linha[2])
+        }
         registros: list[dict[str, Any]] = []
         alertas: list[dict[str, Any]] = []
         for numero_linha, linha in enumerate(
@@ -152,8 +164,12 @@ def analisar_planilha_cns(conteudo: bytes) -> tuple[list[dict[str, Any]], list[d
             registro["numero_cn"] = _valor_texto(
                 valores[_COLUNAS_IMPORTACAO["numero_cn"]]
             ) or codigo
-            registro["codigo_linha"] = linha_por_descricao.get(
-                descricao.casefold(), ""
+            registro["codigo_linha"] = linha_por_familia_descricao.get(
+                (
+                    registro["familia"].casefold(),
+                    descricao.casefold(),
+                ),
+                linha_por_descricao.get(descricao.casefold(), ""),
             )
             if not registro["codigo_linha"]:
                 alertas.append(
@@ -206,11 +222,11 @@ def _usuario_autenticado() -> dict[str, Any] | None:
     return usuario
 
 
-def _render_autenticacao() -> dict[str, Any] | None:
+def _render_autenticacao(titulo: str = "Gestão de CN's") -> dict[str, Any] | None:
     usuario = _usuario_autenticado()
     if usuario is not None:
         return usuario
-    st.subheader("Acesso à Gestão de CN's")
+    st.subheader(f"Acesso à {titulo}")
     entrar, solicitar = st.tabs(["Entrar", "Solicitar acesso"])
     with entrar:
         with st.form("login_gestao_cns"):
@@ -781,7 +797,11 @@ def _dataframe_exibicao(dataframe: pd.DataFrame) -> pd.DataFrame:
     )
 
 
-def _tela_cadastro(usuario: dict[str, Any], responsaveis: pd.DataFrame, dataframe: pd.DataFrame) -> None:
+def _tela_cadastro(
+    usuario: dict[str, Any],
+    responsaveis: pd.DataFrame,
+    referencias: dict[str, Any],
+) -> None:
     st.subheader("Cadastrar CN")
     if responsaveis.empty:
         st.warning("Cadastre um responsável ativo antes de criar uma CN.")
@@ -790,41 +810,50 @@ def _tela_cadastro(usuario: dict[str, Any], responsaveis: pd.DataFrame, datafram
         f"{linha.usuario} · {linha.email} · {linha.setor}": linha.email
         for linha in responsaveis.itertuples(index=False)
     }
-    referencias = st.session_state.get("_referencias_cns", {})
-    familias = sorted(
-        set(referencias.get("familias", []))
-        | (set(dataframe["familia"].dropna().astype(str)) if not dataframe.empty else set())
-    )
-    descricoes = sorted(
-        set(referencias.get("descricoes", []))
-        | (set(dataframe["descricao"].dropna().astype(str)) if not dataframe.empty else set())
-    )
-    if not familias or not descricoes:
+    linhas_validas = [
+        linha
+        for linha in referencias["linhas"]
+        if linha["familia"] and linha["descricao"]
+    ]
+    familias = sorted({linha["familia"] for linha in linhas_validas})
+    if not familias:
         st.info(
-            "As listas de Família e Descrição são carregadas da aba Planilha1. "
-            "Para carregá-las, selecione a planilha em “Importar planilha”; "
-            "não é necessário clicar em “Importar CNs”."
+            "Cadastre Família e Descrição em ⚙ Administração ou atualize esses "
+            "cadastros pela importação da planilha antes de criar uma CN."
         )
-    mapa_linhas = referencias.get("codigo_linha", {})
-    if not mapa_linhas and not dataframe.empty:
-        mapa_linhas = {
-            str(linha.descricao).casefold(): str(linha.codigo_linha or "")
-            for linha in dataframe.dropna(subset=["descricao"])
-            .drop_duplicates("descricao")
-            .itertuples(index=False)
-        }
+        return
+    familia_col, descricao_col = st.columns(2)
+    familia = familia_col.selectbox(
+        "Família *",
+        familias,
+        key="nova_cn_familia",
+    )
+    linhas_familia = [
+        linha for linha in linhas_validas if linha["familia"] == familia
+    ]
+    descricoes = sorted({linha["descricao"] for linha in linhas_familia})
+    descricao = descricao_col.selectbox(
+        "Descrição *",
+        descricoes,
+        key="nova_cn_descricao",
+    )
+    codigo_linha = next(
+        (
+            linha["codigo_linha"]
+            for linha in linhas_familia
+            if linha["descricao"] == descricao
+        ),
+        "",
+    )
     with st.form("form_cadastro_cn", clear_on_submit=True):
         c1, c2, c3 = st.columns(3)
         numero = c1.text_input("Número CN *")
         codigo = c2.text_input("Código CN *")
-        familia = c3.selectbox("Família *", familias) if familias else c3.text_input("Família *")
-        descricao = c1.selectbox("Descrição *", descricoes) if descricoes else c1.text_input("Descrição *")
-        codigo_linha = mapa_linhas.get(str(descricao).casefold(), "")
         c2.text_input(
             "Código Linha (automático)",
             value=codigo_linha,
             disabled=True,
-            help="Derivado da descrição selecionada na planilha de referência.",
+            help="Derivado da descrição selecionada no cadastro mestre.",
         )
         responsavel_label = c3.selectbox("Responsável *", list(opcoes_resp))
         resumo = st.text_area("Resumo da Modificação")
@@ -897,8 +926,8 @@ def _tela_importacao(usuario: dict[str, Any], responsaveis: pd.DataFrame) -> Non
         st.error(f"Não foi possível salvar as listas de Família e Descrição: {erro}")
         return
     st.success(
-        "Listas de Família e Descrição atualizadas. "
-        "Elas ficarão disponíveis mesmo sem importar as CNs."
+        "Cadastros mestres atualizados no banco e disponíveis para os usuários "
+        "autorizados, mesmo sem importar as CNs."
     )
     if responsaveis.empty:
         st.warning("Cadastre pelo menos um responsável antes de importar.")
@@ -948,6 +977,193 @@ def _tela_importacao(usuario: dict[str, Any], responsaveis: pd.DataFrame) -> Non
                 f"{resultado['duplicadas']} duplicada(s) ignorada(s). "
                 f"{len(alertas)} alerta(s) de célula auditado(s)."
             )
+
+
+def _tela_backup_cns(usuario: dict[str, Any]) -> None:
+    st.subheader("Backup CN")
+    st.caption(
+        "Os backups são salvos no banco compartilhado e incluem CNs, etapas, "
+        "confirmações e notificações. Usuários, responsáveis, cadastros mestres "
+        "e auditoria não são removidos."
+    )
+    if st.button(
+        "Gerar backup agora",
+        type="primary",
+        key="gerar_backup_cns",
+    ):
+        try:
+            resultado = criar_backup_cns(usuario["email"])
+        except (PermissionError, SQLAlchemyError) as erro:
+            logger.exception("Falha ao gerar backup da base CN.")
+            st.error(f"Não foi possível gerar o backup: {erro}")
+        else:
+            st.success(
+                f"Backup #{resultado['id']} criado com "
+                f"{resultado['quantidade_cns']} CN(s)."
+            )
+            st.download_button(
+                "Baixar backup JSON",
+                resultado["conteudo"],
+                f"backup_cns_{resultado['id']}.json",
+                "application/json",
+                key=f"baixar_backup_cns_{resultado['id']}",
+            )
+    try:
+        backups = listar_backups_cns(usuario["email"])
+    except (PermissionError, SQLAlchemyError) as erro:
+        logger.exception("Falha ao listar backups CN.")
+        st.error(f"Não foi possível listar os backups: {erro}")
+        return
+    if backups.empty:
+        st.info("Ainda não há backups de CN.")
+        return
+    st.dataframe(backups, hide_index=True, use_container_width=True)
+    ids_backups = backups["id"].astype(int).tolist()
+    backup_id = st.selectbox(
+        "Backup para baixar",
+        ids_backups,
+        format_func=lambda item: f"Backup #{item}",
+        key="selecionar_backup_cns",
+    )
+    try:
+        conteudo = baixar_backup_cns(backup_id, usuario["email"])
+    except (PermissionError, SQLAlchemyError, ValueError) as erro:
+        logger.exception("Falha ao carregar backup CN para download.")
+        st.error(f"Não foi possível carregar o backup: {erro}")
+    else:
+        st.download_button(
+            "Baixar backup selecionado",
+            conteudo,
+            f"backup_cns_{backup_id}.json",
+            "application/json",
+            key=f"download_backup_selecionado_cns_{backup_id}",
+        )
+
+
+def _tela_limpar_dados_cns(usuario: dict[str, Any]) -> None:
+    st.subheader("Limpar Dados CN")
+    st.warning(
+        "A limpeza gera um backup persistido antes de excluir CNs, etapas, "
+        "confirmações e notificações. Usuários, permissões, responsáveis, "
+        "cadastros mestres e auditoria serão preservados."
+    )
+    st.caption("Digite exatamente: LIMPAR DADOS CN")
+    confirmacao = st.text_input(
+        "Confirmação",
+        key="confirmacao_limpeza_total_cns",
+    )
+    if st.button(
+        "Gerar backup e limpar dados CN",
+        type="secondary",
+        disabled=confirmacao != "LIMPAR DADOS CN",
+        key="limpar_dados_cns",
+    ):
+        try:
+            resultado = limpar_dados_cns(usuario["email"])
+            conteudo_backup = baixar_backup_cns(
+                resultado["backup_id"],
+                usuario["email"],
+            )
+        except (PermissionError, SQLAlchemyError, ValueError) as erro:
+            logger.exception("Falha ao gerar backup e limpar a base CN.")
+            st.error(f"Não foi possível concluir a limpeza: {erro}")
+        else:
+            st.success(
+                f"Backup #{resultado['backup_id']} concluído. "
+                f"{resultado['cns_removidas']} CN(s) removida(s); "
+                "usuários, permissões e auditoria preservados."
+            )
+            st.download_button(
+                "Baixar backup anterior à limpeza",
+                conteudo_backup,
+                f"backup_cns_{resultado['backup_id']}.json",
+                "application/json",
+                key=f"download_backup_limpeza_cns_{resultado['backup_id']}",
+            )
+            st.rerun()
+
+
+def _tela_reimportar_base_cns(
+    usuario: dict[str, Any],
+    responsaveis: pd.DataFrame,
+) -> None:
+    st.subheader("Reimportar Base CN")
+    st.caption(
+        "Valida a planilha primeiro; em seguida, gera backup, substitui "
+        "a base CN em uma transação e recalcula os indicadores no próximo carregamento."
+    )
+    arquivo = st.file_uploader(
+        "Planilha base de CN's (.xlsm ou .xlsx)",
+        type=["xlsm", "xlsx"],
+        key="reimportar_base_planilha_cns",
+    )
+    if arquivo is None:
+        st.info("A base atual permanecerá intacta até a confirmação da reimportação.")
+        return
+    try:
+        registros, alertas = analisar_planilha_cns(arquivo.getvalue())
+    except (ValueError, OSError) as erro:
+        st.error(str(erro))
+        return
+    if responsaveis.empty:
+        st.warning("Cadastre ao menos um responsável ativo antes de reimportar.")
+        return
+    opcoes_resp = {
+        f"{linha.usuario} · {linha.email} · {linha.setor}": linha.email
+        for linha in responsaveis.itertuples(index=False)
+    }
+    st.caption(f"{len(registros)} registro(s) válido(s) encontrados.")
+    if alertas:
+        st.warning(
+            f"{len(alertas)} alerta(s) de data serão registrados após a importação."
+        )
+    responsavel_label = st.selectbox(
+        "Responsável inicial para a nova base",
+        list(opcoes_resp),
+        key="responsavel_reimportacao_cns",
+    )
+    st.caption("Digite exatamente: REIMPORTAR BASE CN")
+    confirmacao = st.text_input(
+        "Confirmação",
+        key="confirmacao_reimportacao_cns",
+    )
+    if st.button(
+        "Gerar backup e reimportar base",
+        type="primary",
+        disabled=confirmacao != "REIMPORTAR BASE CN",
+        key="confirmar_reimportacao_cns",
+    ):
+        responsavel = opcoes_resp[responsavel_label]
+        for registro in registros:
+            registro["responsavel_email"] = responsavel
+        try:
+            resultado = reimportar_base_cns(
+                registros,
+                usuario["email"],
+                referencias=st.session_state["_referencias_cns"],
+            )
+            for alerta in alertas:
+                registrar_alerta_importacao(
+                    usuario["email"],
+                    alerta["numero_cn"],
+                    alerta["coluna"],
+                    alerta["linha"],
+                    alerta["detalhe"],
+                )
+        except (ValueError, SQLAlchemyError, PermissionError) as erro:
+            logger.exception("Falha ao reimportar a base CN.")
+            st.error(
+                "A reimportação falhou. A transação manteve a base CN anterior: "
+                f"{erro}"
+            )
+        else:
+            st.success(
+                f"Backup #{resultado['backup_id']} criado; "
+                f"{resultado['cns_removidas']} CN(s) substituída(s) por "
+                f"{resultado['novas']} nova(s), "
+                f"{resultado['duplicadas']} duplicada(s) ignorada(s)."
+            )
+            st.rerun()
 
 
 def _tela_acompanhamento(
@@ -1284,10 +1500,18 @@ def _render_detalhe_cn(
                 )
                 salvar_dados = st.form_submit_button("Salvar dados da CN")
             if salvar_dados:
-                linha_automatica = st.session_state.get(
-                    "_referencias_cns", {}
-                ).get("codigo_linha", {}).get(descricao.casefold(), registro["codigo_linha"])
                 try:
+                    referencias = carregar_referencias_cns()
+                    linha_automatica = next(
+                        (
+                            linha["codigo_linha"]
+                            for linha in referencias["linhas"]
+                            if linha["familia"].casefold() == familia.casefold()
+                            and linha["descricao"].casefold()
+                            == descricao.casefold()
+                        ),
+                        registro["codigo_linha"],
+                    )
                     atualizar_cn(
                         int(registro["id"]),
                         {
@@ -1308,52 +1532,6 @@ def _render_detalhe_cn(
                 else:
                     st.success("Dados da CN atualizados.")
                     st.rerun()
-
-
-def _tela_responsaveis(usuario: dict[str, Any]) -> None:
-    st.subheader("Cadastro de responsáveis")
-    try:
-        usuarios = listar_usuarios("ATIVO")
-        existentes = carregar_responsaveis()
-    except SQLAlchemyError as erro:
-        logger.exception("Falha ao carregar responsáveis.")
-        st.error(f"Não foi possível carregar usuários e responsáveis: {erro}")
-        return
-    if usuario["perfil"] not in PAPEIS_AUDITORIA:
-        st.info("Somente os perfis ADMIN e QUALIDADE podem manter o cadastro de responsáveis.")
-    else:
-        disponiveis = usuarios[
-            ~usuarios["email"].astype(str).str.casefold().isin(
-                existentes["email"].astype(str).str.casefold()
-            )
-        ] if not usuarios.empty and not existentes.empty else usuarios
-        if disponiveis.empty:
-            st.info("Não há usuários ativos sem cadastro de setor.")
-        else:
-            escolhas = {
-                f"{linha.nome} · {linha.email}": linha
-                for linha in disponiveis.itertuples(index=False)
-            }
-            with st.form("form_cadastro_responsavel_cn"):
-                selecao = st.selectbox("Usuário ativo", list(escolhas))
-                setor = st.text_input("Setor")
-                salvar = st.form_submit_button("Cadastrar responsável")
-            if salvar:
-                selecionado = escolhas[selecao]
-                try:
-                    salvar_responsavel(
-                        selecionado.nome,
-                        selecionado.email,
-                        setor,
-                        usuario["email"],
-                    )
-                except (ValueError, SQLAlchemyError) as erro:
-                    logger.exception("Falha ao cadastrar responsável CN.")
-                    st.error(f"Não foi possível salvar o responsável: {erro}")
-                else:
-                    st.success("Responsável cadastrado.")
-                    st.rerun()
-    st.dataframe(existentes.rename(columns={"usuario": "Usuário", "email": "E-mail", "setor": "Setor"}), hide_index=True, use_container_width=True)
 
 
 def _tela_auditoria(
@@ -1528,6 +1706,124 @@ def _tela_responsaveis_administracao(usuario: dict[str, Any]) -> None:
     )
 
 
+def _tela_cadastros_mestres(usuario: dict[str, Any]) -> None:
+    st.subheader("Famílias, descrições e código da linha")
+    try:
+        referencias = carregar_referencias_cns()
+    except SQLAlchemyError as erro:
+        logger.exception("Falha ao carregar os cadastros mestres de CN.")
+        st.error(f"Não foi possível carregar os cadastros mestres: {erro}")
+        return
+
+    if usuario["perfil"] in PAPEIS_AUDITORIA:
+        st.caption(
+            "Os cadastros são compartilhados pelo banco de dados. Edite a tabela "
+            "ou adicione linhas e salve; a planilha serve para importação inicial "
+            "e atualização em massa."
+        )
+        tabela = pd.DataFrame(
+            referencias["linhas"],
+            columns=["familia", "descricao", "codigo_linha"],
+        )
+        chave_tabela = hash(
+            tuple(
+                (linha["familia"], linha["descricao"], linha["codigo_linha"])
+                for linha in referencias["linhas"]
+            )
+        )
+        with st.form("form_cadastros_mestres_cns"):
+            editada = st.data_editor(
+                tabela,
+                num_rows="dynamic",
+                hide_index=True,
+                use_container_width=True,
+                column_config={
+                    "familia": st.column_config.TextColumn("Família"),
+                    "descricao": st.column_config.TextColumn("Descrição"),
+                    "codigo_linha": st.column_config.TextColumn("Código da Linha"),
+                },
+                key=f"tabela_cadastros_mestres_cns_{chave_tabela}",
+            )
+            salvar = st.form_submit_button(
+                "Salvar cadastros mestres",
+                type="primary",
+            )
+        if salvar:
+            try:
+                salvar_referencias_cns(
+                    {"linhas": editada.to_dict("records")},
+                    usuario["email"],
+                )
+            except (PermissionError, SQLAlchemyError, ValueError) as erro:
+                logger.exception("Falha ao salvar os cadastros mestres de CN.")
+                st.error(f"Não foi possível salvar os cadastros mestres: {erro}")
+            else:
+                st.success("Cadastros mestres salvos no banco de dados.")
+                st.rerun()
+    else:
+        st.info("Seu perfil tem acesso de consulta aos cadastros mestres.")
+        if referencias["linhas"]:
+            st.dataframe(
+                pd.DataFrame(referencias["linhas"]).rename(
+                    columns={
+                        "familia": "Família",
+                        "descricao": "Descrição",
+                        "codigo_linha": "Código da Linha",
+                    }
+                ),
+                hide_index=True,
+                use_container_width=True,
+            )
+        else:
+            st.info("Ainda não há famílias, descrições ou códigos de linha cadastrados.")
+
+
+def render_administracao_cadastros_mestres(
+    usuario: dict[str, Any] | None = None,
+) -> None:
+    usuario = usuario or _render_autenticacao("Administração")
+    if usuario is None:
+        return
+    try:
+        usuario_atual = usuario_ativo(usuario["email"])
+    except SQLAlchemyError as erro:
+        logger.exception("Falha ao validar acesso aos cadastros mestres.")
+        st.error(f"Não foi possível validar sua sessão: {erro}")
+        return
+    if usuario_atual is None or usuario_atual["perfil"] != "ADMIN":
+        st.error("Somente o perfil ADMIN pode acessar os cadastros mestres.")
+        return
+
+    if usuario["perfil"] == "ADMIN":
+        mestres, responsaveis = st.tabs(
+            ["Famílias, descrições e código da linha", "Responsáveis"]
+        )
+        with mestres:
+            _tela_cadastros_mestres(usuario)
+        with responsaveis:
+            _tela_responsaveis_administracao(usuario)
+    else:
+        _tela_cadastros_mestres(usuario)
+        st.subheader("Responsáveis ativos")
+        try:
+            responsaveis = carregar_responsaveis()
+        except SQLAlchemyError as erro:
+            logger.exception("Falha ao consultar os responsáveis cadastrados.")
+            st.error(f"Não foi possível carregar os responsáveis: {erro}")
+        else:
+            st.dataframe(
+                responsaveis.rename(
+                    columns={
+                        "usuario": "Usuário",
+                        "email": "E-mail",
+                        "setor": "Setor",
+                    }
+                ),
+                hide_index=True,
+                use_container_width=True,
+            )
+
+
 def _tela_notificacoes_administracao(usuario: dict[str, Any]) -> None:
     st.subheader("Central de notificações CN")
     try:
@@ -1689,7 +1985,9 @@ def _tela_administracao_cns(
         [
             "Registros CN",
             "Limpar importações",
-            "Responsáveis",
+            "📦 Backup CN",
+            "🔄 Reimportar Base",
+            "🗑 Limpar Dados CN",
             "Notificações CN",
             "Auditoria CN",
         ],
@@ -1701,8 +1999,12 @@ def _tela_administracao_cns(
         _tela_registros_administracao(usuario, responsaveis, dataframe)
     elif menu == "Limpar importações":
         _tela_limpeza_importacoes(usuario, dataframe)
-    elif menu == "Responsáveis":
-        _tela_responsaveis_administracao(usuario)
+    elif menu == "📦 Backup CN":
+        _tela_backup_cns(usuario)
+    elif menu == "🔄 Reimportar Base":
+        _tela_reimportar_base_cns(usuario, responsaveis)
+    elif menu == "🗑 Limpar Dados CN":
+        _tela_limpar_dados_cns(usuario)
     elif menu == "Notificações CN":
         _tela_notificacoes_administracao(usuario)
     elif menu == "Auditoria CN":
@@ -1712,7 +2014,7 @@ def _tela_administracao_cns(
 @st.fragment(run_every="60s")
 def _processar_escalonamentos_periodicamente() -> None:
     try:
-        notificacoes_criadas = processar_escalonamentos()
+        notificacoes_criadas = processar_notificacoes_cns()
     except SQLAlchemyError as erro:
         logger.exception("Falha ao processar escalonamentos de CN.")
         st.error(f"Não foi possível processar os lembretes das CNs: {erro}")
@@ -1747,8 +2049,6 @@ def render_gestao_cns() -> None:
         logger.exception("Falha ao inicializar a Gestão de CN's.")
         st.error(f"Não foi possível carregar os dados das CNs: {erro}")
         return
-    if referencias["familias"] or referencias["descricoes"]:
-        st.session_state["_referencias_cns"] = referencias
     st.session_state["_responsaveis_cns_nomes"] = {
         str(linha.email): str(linha.usuario)
         for linha in responsaveis.itertuples(index=False)
@@ -1761,9 +2061,7 @@ def render_gestao_cns() -> None:
         "Notificações",
     ]
     if usuario["perfil"] in PAPEIS_AUDITORIA:
-        opcoes.extend(
-            ["Cadastrar CN", "Importar planilha", "Responsáveis", "📜 Auditoria CN"]
-        )
+        opcoes.extend(["Cadastrar CN", "Importar planilha", "📜 Auditoria CN"])
     if usuario["perfil"] == "ADMIN":
         opcoes.append("⚙ Administração CN's")
     menu = st.radio(
@@ -1780,11 +2078,9 @@ def render_gestao_cns() -> None:
     elif menu == "Gantt anual":
         _render_gantt_anual(dataframe)
     elif menu == "Cadastrar CN":
-        _tela_cadastro(usuario, responsaveis, dataframe)
+        _tela_cadastro(usuario, responsaveis, referencias)
     elif menu == "Importar planilha":
         _tela_importacao(usuario, responsaveis)
-    elif menu == "Responsáveis":
-        _tela_responsaveis(usuario)
     elif menu == "Notificações":
         _tela_notificacoes(usuario)
     elif menu == "📜 Auditoria CN":
@@ -1793,4 +2089,8 @@ def render_gestao_cns() -> None:
         _tela_administracao_cns(usuario, responsaveis, dataframe)
 
 
-__all__ = ["analisar_planilha_cns", "render_gestao_cns"]
+__all__ = [
+    "analisar_planilha_cns",
+    "render_administracao_cadastros_mestres",
+    "render_gestao_cns",
+]

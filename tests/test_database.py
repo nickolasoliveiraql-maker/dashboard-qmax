@@ -1,12 +1,18 @@
 import inspect
+import os
 import sqlite3
 import tempfile
 import unittest
 from pathlib import Path
 
 import pandas as pd
+from unittest.mock import patch
 
 import database.connection as database
+from database.calibration_store import (
+    DATABASE_URL_SECRET,
+    _engine_para_url,
+)
 from database.connection import carregar_dataframe, inicializar_banco, salvar_dataframe
 
 
@@ -95,6 +101,79 @@ class DatabasePersistenceTests(unittest.TestCase):
                 pd.DataFrame({"__qmax_id": [1]}),
                 "acoes.xlsx",
             )
+
+    def test_shared_history_is_visible_across_sessions_and_deduplicated(self):
+        database_url = (
+            "sqlite:///" + (Path(self.temp_dir.name) / "shared.db").as_posix()
+        )
+        self.database_path_original = database.DATABASE_PATH
+        database.DATABASE_PATH = database._DEFAULT_DATABASE_PATH
+        with patch.dict(
+            os.environ,
+            {DATABASE_URL_SECRET: database_url},
+        ), patch("database.connection._migrar_historicos_sqlite_legados"):
+            _engine_para_url.cache_clear()
+            try:
+                dados = pd.DataFrame(
+                    {"Número da Ação": ["A-1"], "Status": ["Aberto"]}
+                )
+                self.assertEqual(
+                    salvar_dataframe("acoes_qualidade", dados, "acoes.xlsx"),
+                    1,
+                )
+                self.assertEqual(
+                    salvar_dataframe("acoes_qualidade", dados, "acoes.xlsx"),
+                    0,
+                )
+                outra_sessao = carregar_dataframe("acoes_qualidade")
+                self.assertEqual(outra_sessao["Número da Ação"].tolist(), ["A-1"])
+                self.assertEqual(outra_sessao["origem_arquivo"].tolist(), ["acoes.xlsx"])
+            finally:
+                _engine_para_url(database_url).dispose()
+                _engine_para_url.cache_clear()
+
+    def test_migrates_legacy_sqlite_history_into_shared_store_once(self):
+        legado = Path(self.temp_dir.name) / "quality-legacy.db"
+        conexao_legado = sqlite3.connect(legado)
+        try:
+            conexao_legado.execute(
+                'CREATE TABLE acoes_qualidade ('
+                '"__qmax_id" INTEGER PRIMARY KEY, '
+                '"__qmax_data_upload" TEXT NOT NULL, '
+                '"__qmax_arquivo_origem" TEXT NOT NULL, '
+                '"Ação" TEXT, "Status" TEXT)'
+            )
+            conexao_legado.execute(
+                "INSERT INTO acoes_qualidade VALUES (?, ?, ?, ?, ?)",
+                (1, "2026-10-01T10:00:00+00:00", "legado.xlsx", "Q-1", "Aberto"),
+            )
+            conexao_legado.commit()
+        finally:
+            conexao_legado.close()
+        database_url = (
+            "sqlite:///" + (Path(self.temp_dir.name) / "shared-migrated.db").as_posix()
+        )
+        self.database_path_original = database.DATABASE_PATH
+        self.database_default_original = database._DEFAULT_DATABASE_PATH
+        database.DATABASE_PATH = legado
+        database._DEFAULT_DATABASE_PATH = legado
+        with patch.dict(
+            os.environ,
+            {DATABASE_URL_SECRET: database_url},
+        ):
+            _engine_para_url.cache_clear()
+            try:
+                inicializar_banco()
+                inicializar_banco()
+                historico = carregar_dataframe("acoes_qualidade")
+                self.assertEqual(historico["Ação"].tolist(), ["Q-1"])
+                self.assertEqual(historico["Status"].tolist(), ["Aberto"])
+                self.assertEqual(len(historico), 1)
+            finally:
+                database.DATABASE_PATH = self.database_path_original
+                database._DEFAULT_DATABASE_PATH = self.database_default_original
+                _engine_para_url(database_url).dispose()
+                _engine_para_url.cache_clear()
 
 
 if __name__ == "__main__":

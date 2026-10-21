@@ -1,5 +1,6 @@
 from datetime import date, datetime, timedelta
 from io import BytesIO
+import json
 import os
 from pathlib import Path
 import tempfile
@@ -8,9 +9,12 @@ from unittest.mock import patch
 
 import openpyxl
 import pandas as pd
+from sqlalchemy import func, inspect, select
 
 from core.cn_management import (
     _contagens_status,
+    _dados_gantt_cns,
+    _figura_gantt_cns,
     _formatar_identificador_cn,
     _indicadores_dashboard,
     analisar_planilha_cns,
@@ -28,25 +32,36 @@ from database.cn_store import (
     atualizar_etapa,
     carregar_auditoria,
     carregar_auditoria_administracao,
+    baixar_backup_cns,
+    cn_auditoria,
+    cn_notificacoes,
+    cn_registros,
     carregar_cns,
     carregar_notificacoes,
     carregar_referencias_cns,
     carregar_todas_notificacoes_administracao,
     confirmar_recebimento,
+    confirmar_recebimento_etapa,
     criar_cn,
+    criar_backup_cns,
     data_para_iso,
     excluir_cn,
     importar_cns,
     inicializar_banco,
     limpar_cns_importadas,
+    limpar_dados_cns,
+    listar_backups_cns,
     listar_numeros_cns_importadas,
     listar_responsaveis_administracao,
     processar_escalonamentos,
     registrar_alerta_importacao,
+    reimportar_base_cns,
     salvar_referencias_cns,
     salvar_responsavel,
     resumir_cns,
+    sincronizar_status_cns,
 )
+from database.calibration_store import _engine
 
 
 def criar_planilha_cns(valor_etapa: object = datetime(2026, 10, 18)) -> bytes:
@@ -146,6 +161,20 @@ class CNManagementTests(unittest.TestCase):
         self.assertIsNone(cns.iloc[0]["etapas"][0]["data_conclusao"])
         self.assertEqual(cns.iloc[0]["etapas"][0]["status_calculado"], "ATRASADO")
 
+    def test_import_matches_line_code_by_family_and_description(self):
+        workbook = openpyxl.load_workbook(BytesIO(criar_planilha_cns()))
+        workbook["CONTROLE DE CN'S 2026"]["B3"] = "Família B"
+        workbook["Planilha1"].append(
+            ["Família B", None, "Descrição A", "Linha B"]
+        )
+        buffer = BytesIO()
+        workbook.save(buffer)
+        workbook.close()
+
+        registros, _ = analisar_planilha_cns(buffer.getvalue())
+
+        self.assertEqual(registros[0]["codigo_linha"], "Linha B")
+
     def test_reference_lists_persist_for_family_description_and_line_code(self):
         referencias = {
             "linhas": [
@@ -158,6 +187,11 @@ class CNManagementTests(unittest.TestCase):
                     "familia": "Família B",
                     "descricao": "Descrição B",
                     "codigo_linha": "Linha B",
+                },
+                {
+                    "familia": float("nan"),
+                    "descricao": float("nan"),
+                    "codigo_linha": float("nan"),
                 },
             ]
         }
@@ -177,7 +211,39 @@ class CNManagementTests(unittest.TestCase):
             carregadas["codigo_linha"]["descrição a"],
             "Linha automática",
         )
-        self.assertEqual(carregadas["linhas"], referencias["linhas"])
+        self.assertEqual(carregadas["linhas"], referencias["linhas"][:2])
+
+    def test_quality_user_updates_master_data_shared_with_other_users(self):
+        solicitacao_id = criar_usuario(
+            "Pessoa Qualidade",
+            "qualidade@example.com",
+            "SenhaSegura!456",
+        )
+        aprovar_solicitacao(
+            solicitacao_id,
+            "admin@example.com",
+            "QUALIDADE",
+        )
+        referencias = {
+            "linhas": [
+                {
+                    "familia": "Família Compartilhada",
+                    "descricao": "Descrição Compartilhada",
+                    "codigo_linha": "Linha Compartilhada",
+                }
+            ]
+        }
+
+        salvar_referencias_cns(
+            referencias,
+            "qualidade@example.com",
+            self.database_url,
+        )
+
+        self.assertEqual(
+            carregar_referencias_cns(self.database_url)["linhas"],
+            referencias["linhas"],
+        )
 
     def test_multiple_dates_raise_auditable_import_warning(self):
         registros, alertas = analisar_planilha_cns(
@@ -236,6 +302,25 @@ class CNManagementTests(unittest.TestCase):
             "CN Criada",
         )
 
+    def test_existing_cn_database_migrates_stage_receipt_columns(self):
+        engine = _engine_para_url(self.database_url)
+        with engine.begin() as conexao:
+            conexao.exec_driver_sql(
+                "ALTER TABLE cn_etapas DROP COLUMN data_recebimento"
+            )
+            conexao.exec_driver_sql(
+                "ALTER TABLE cn_etapas DROP COLUMN recebido_por"
+            )
+
+        inicializar_banco(self.database_url)
+
+        colunas = {
+            coluna["name"]
+            for coluna in inspect(engine).get_columns("cn_etapas")
+        }
+        self.assertIn("data_recebimento", colunas)
+        self.assertIn("recebido_por", colunas)
+
     def test_cn_summary_is_read_only_and_uses_calculated_stage_status(self):
         etapas = {
             nome: {
@@ -280,6 +365,113 @@ class CNManagementTests(unittest.TestCase):
             len(carregar_notificacoes("admin@example.com", self.database_url)),
             notificacoes_antes,
         )
+
+    def test_loading_cns_calculates_status_without_writing_records_audit_or_notifications(self):
+        etapas = {
+            nome: {
+                "data_planejada": (
+                    date.today() - timedelta(days=1)
+                    if nome == ETAPAS_CN[0]
+                    else "NA"
+                ),
+                "responsavel_email": "admin@example.com",
+            }
+            for nome in ETAPAS_CN
+        }
+        cn_id = criar_cn(
+            {
+                "numero_cn": "CN-READ-ONLY",
+                "codigo_cn": "CODE-READ-ONLY",
+                "familia": "Família A",
+                "descricao": "CN para teste de leitura",
+                "codigo_linha": "Linha A",
+                "resumo_modificacao": "Verificar consulta sem gravação",
+                "observacao": "",
+                "responsavel_email": "admin@example.com",
+                "criticidade": "Alta",
+            },
+            etapas,
+            "admin@example.com",
+            self.database_url,
+        )
+        engine = _engine(self.database_url)
+        with engine.connect() as conexao:
+            status_antes = conexao.execute(
+                select(cn_registros.c.status).where(cn_registros.c.id == cn_id)
+            ).scalar_one()
+            auditorias_antes = conexao.execute(
+                select(func.count()).select_from(cn_auditoria)
+            ).scalar_one()
+            notificacoes_antes = conexao.execute(
+                select(func.count()).select_from(cn_notificacoes)
+            ).scalar_one()
+
+        with patch(
+            "database.cn_store.inicializar_banco",
+            side_effect=AssertionError("A leitura não deve inicializar nem migrar o banco."),
+        ):
+            cns = carregar_cns(self.database_url)
+
+        self.assertEqual(cns.iloc[0]["status"], "ATRASADO")
+        with engine.connect() as conexao:
+            self.assertEqual(
+                conexao.execute(
+                    select(cn_registros.c.status).where(cn_registros.c.id == cn_id)
+                ).scalar_one(),
+                status_antes,
+            )
+            self.assertEqual(
+                conexao.execute(
+                    select(func.count()).select_from(cn_auditoria)
+                ).scalar_one(),
+                auditorias_antes,
+            )
+            self.assertEqual(
+                conexao.execute(
+                    select(func.count()).select_from(cn_notificacoes)
+                ).scalar_one(),
+                notificacoes_antes,
+            )
+
+    def test_status_sync_persists_calculated_changes_and_audits_them(self):
+        etapas = {
+            nome: {
+                "data_planejada": (
+                    date.today() - timedelta(days=1)
+                    if nome == ETAPAS_CN[0]
+                    else "NA"
+                ),
+                "responsavel_email": "admin@example.com",
+            }
+            for nome in ETAPAS_CN
+        }
+        cn_id = criar_cn(
+            {
+                "numero_cn": "CN-STATUS-SYNC",
+                "codigo_cn": "CODE-STATUS-SYNC",
+                "familia": "Família A",
+                "descricao": "CN para sincronização explícita",
+                "codigo_linha": "Linha A",
+                "resumo_modificacao": "Verificar sincronização explícita",
+                "observacao": "",
+                "responsavel_email": "admin@example.com",
+                "criticidade": "Alta",
+            },
+            etapas,
+            "admin@example.com",
+            self.database_url,
+        )
+
+        self.assertEqual(sincronizar_status_cns(self.database_url), 1)
+        with _engine(self.database_url).connect() as conexao:
+            self.assertEqual(
+                conexao.execute(
+                    select(cn_registros.c.status).where(cn_registros.c.id == cn_id)
+                ).scalar_one(),
+                "ATRASADO",
+            )
+        auditoria = carregar_auditoria(self.database_url)
+        self.assertIn("ALTERAÇÃO DE STATUS", auditoria["Tipo Alteração"].tolist())
 
     def test_admin_management_updates_responsibles_and_preserves_delete_audit(self):
         etapas = {
@@ -348,6 +540,143 @@ class CNManagementTests(unittest.TestCase):
                 "admin@example.com",
                 self.database_url,
             ).empty
+        )
+
+    def test_full_cleanup_backs_up_cn_data_and_preserves_users_master_and_audit(self):
+        registros, _ = analisar_planilha_cns(criar_planilha_cns())
+        registros[0]["responsavel_email"] = "admin@example.com"
+        importar_cns(registros, "admin@example.com", self.database_url)
+        salvar_referencias_cns(
+            {
+                "linhas": [
+                    {
+                        "familia": "Família A",
+                        "descricao": "Descrição A",
+                        "codigo_linha": "Linha automática",
+                    }
+                ]
+            },
+            "admin@example.com",
+            self.database_url,
+        )
+
+        resultado = limpar_dados_cns("admin@example.com", self.database_url)
+
+        self.assertEqual(resultado["cns_removidas"], 1)
+        self.assertEqual(resultado["cns_no_backup"], 1)
+        self.assertTrue(carregar_cns(self.database_url).empty)
+        self.assertTrue(
+            carregar_todas_notificacoes_administracao(
+                "admin@example.com",
+                self.database_url,
+            ).empty
+        )
+        self.assertEqual(
+            listar_responsaveis_administracao(
+                "admin@example.com",
+                self.database_url,
+            )["email"].tolist(),
+            ["admin@example.com"],
+        )
+        self.assertEqual(
+            carregar_referencias_cns(self.database_url)["familias"],
+            ["Família A"],
+        )
+        self.assertEqual(
+            carregar_auditoria_administracao(
+                "admin@example.com",
+                self.database_url,
+            )["Tipo Alteração"].tolist().count("LIMPEZA TOTAL"),
+            1,
+        )
+        backup = json.loads(
+            baixar_backup_cns(
+                resultado["backup_id"],
+                "admin@example.com",
+                self.database_url,
+            )
+        )
+        self.assertEqual(backup["cn_registros"][0]["numero_cn"], "7")
+        self.assertEqual(len(backup["cn_etapas"]), len(ETAPAS_CN))
+        self.assertEqual(
+            len(listar_backups_cns("admin@example.com", self.database_url)),
+            1,
+        )
+
+    def test_reimport_replaces_cn_base_atomically_and_generates_backup(self):
+        antigos, _ = analisar_planilha_cns(criar_planilha_cns())
+        antigos[0]["responsavel_email"] = "admin@example.com"
+        importar_cns(antigos, "admin@example.com", self.database_url)
+        novos, _ = analisar_planilha_cns(criar_planilha_cns())
+        novos[0]["numero_cn"] = "CN-NOVA"
+        novos[0]["codigo_cn"] = "CODE-NOVA"
+        novos[0]["responsavel_email"] = "admin@example.com"
+
+        resultado = reimportar_base_cns(
+            novos,
+            "admin@example.com",
+            self.database_url,
+        )
+
+        self.assertEqual(resultado["backup_id"], 1)
+        self.assertEqual(resultado["cns_removidas"], 1)
+        self.assertEqual(resultado["novas"], 1)
+        self.assertEqual(carregar_cns(self.database_url)["numero_cn"].tolist(), ["CN-NOVA"])
+        backup = json.loads(
+            baixar_backup_cns(
+                resultado["backup_id"],
+                "admin@example.com",
+                self.database_url,
+            )
+        )
+        self.assertEqual(backup["cn_registros"][0]["numero_cn"], "7")
+
+    def test_failed_reimport_rolls_back_cleanup_and_backup(self):
+        antigos, _ = analisar_planilha_cns(criar_planilha_cns())
+        antigos[0]["responsavel_email"] = "admin@example.com"
+        importar_cns(antigos, "admin@example.com", self.database_url)
+        referencias_antigas = {
+            "linhas": [
+                {
+                    "familia": "Família Antiga",
+                    "descricao": "Descrição Antiga",
+                    "codigo_linha": "Linha Antiga",
+                }
+            ]
+        }
+        salvar_referencias_cns(
+            referencias_antigas,
+            "admin@example.com",
+            self.database_url,
+        )
+        invalidos, _ = analisar_planilha_cns(criar_planilha_cns())
+        invalidos[0]["numero_cn"] = "CN-INVALIDA"
+        invalidos[0]["responsavel_email"] = "inexistente@example.com"
+        referencias_novas = {
+            "linhas": [
+                {
+                    "familia": "Família Nova",
+                    "descricao": "Descrição Nova",
+                    "codigo_linha": "Linha Nova",
+                }
+            ]
+        }
+
+        with self.assertRaisesRegex(ValueError, "responsável ativo"):
+            reimportar_base_cns(
+                invalidos,
+                "admin@example.com",
+                self.database_url,
+                referencias_novas,
+            )
+
+        self.assertEqual(carregar_cns(self.database_url)["numero_cn"].tolist(), ["7"])
+        self.assertEqual(
+            carregar_referencias_cns(self.database_url)["linhas"],
+            referencias_antigas["linhas"],
+        )
+        self.assertTrue(
+            listar_backups_cns("admin@example.com", self.database_url).empty
         )
 
     def test_admin_cleans_only_imported_cns_and_preserves_audit(self):
@@ -655,6 +984,117 @@ class CNManagementTests(unittest.TestCase):
         self.assertIn("ALTERAÇÃO DE DATAS", auditoria["Tipo Alteração"].tolist())
         notificacoes = carregar_notificacoes("admin@example.com", self.database_url)
         self.assertIn("CN Criada", notificacoes["Tipo"].tolist())
+
+    def test_stage_receipt_confirms_progress_and_closes_cn_after_all_stages(self):
+        etapas = {
+            nome: {
+                "data_planejada": date.today() + timedelta(days=10),
+                "responsavel_email": "admin@example.com",
+            }
+            for nome in ETAPAS_CN
+        }
+        cn_id = criar_cn(
+            {
+                "numero_cn": "CN-ETAPAS",
+                "codigo_cn": "CODE-ETAPAS",
+                "familia": "Família A",
+                "descricao": "CN por etapas",
+                "codigo_linha": "Linha A",
+                "resumo_modificacao": "Confirmação etapa a etapa",
+                "observacao": "",
+                "responsavel_email": "admin@example.com",
+                "criticidade": "Média",
+            },
+            etapas,
+            "admin@example.com",
+            self.database_url,
+        )
+
+        confirmar_recebimento_etapa(
+            cn_id,
+            ETAPAS_CN[0],
+            "admin@example.com",
+            self.database_url,
+        )
+        cn = carregar_cns(self.database_url).iloc[0]
+        primeira_etapa = next(
+            etapa for etapa in cn["etapas"] if etapa["etapa"] == ETAPAS_CN[0]
+        )
+        self.assertEqual(primeira_etapa["status_calculado"], "CONCLUÍDO")
+        self.assertEqual(primeira_etapa["data_recebimento"], date.today().isoformat())
+        self.assertEqual(primeira_etapa["data_conclusao"], date.today().isoformat())
+        self.assertEqual(cn["status_confirmacao"], "PENDENTE")
+        self.assertEqual(cn["status"], "PROGRAMADO")
+
+        for nome_etapa in ETAPAS_CN[1:]:
+            confirmar_recebimento_etapa(
+                cn_id,
+                nome_etapa,
+                "admin@example.com",
+                self.database_url,
+            )
+        cn = carregar_cns(self.database_url).iloc[0]
+        self.assertEqual(cn["status_confirmacao"], "CONFIRMADO")
+        self.assertEqual(cn["status"], "IMPLEMENTADO")
+        self.assertTrue(
+            all(etapa["data_recebimento"] for etapa in cn["etapas"])
+        )
+        auditoria = carregar_auditoria(self.database_url)
+        self.assertEqual(
+            int(auditoria["Tipo Alteração"].eq("CONFIRMAÇÃO DE RECEBIMENTO").sum()),
+            len(ETAPAS_CN) + 1,
+        )
+
+    def test_gantt_data_uses_schedule_dates_and_filters_by_year(self):
+        criada = date(2026, 1, 5)
+        dataframe = pd.DataFrame(
+            [
+                {
+                    "numero_cn": "CN-2026",
+                    "data_criacao": criada,
+                    "familia": "Família A",
+                    "etapas": [
+                        {
+                            "etapa": ETAPAS_CN[0],
+                            "data_planejada": "2026-01-15",
+                            "data_conclusao": "2026-01-12",
+                            "data_recebimento": None,
+                            "responsavel_email": "admin@example.com",
+                            "status_calculado": "CONCLUÍDO",
+                        },
+                        {
+                            "etapa": ETAPAS_CN[1],
+                            "data_planejada": "2026-02-10",
+                            "data_conclusao": None,
+                            "data_recebimento": None,
+                            "responsavel_email": "admin@example.com",
+                            "status_calculado": "EM ANDAMENTO",
+                        },
+                        {
+                            "etapa": ETAPAS_CN[2],
+                            "data_planejada": "2027-01-10",
+                            "data_conclusao": None,
+                            "data_recebimento": None,
+                            "responsavel_email": "admin@example.com",
+                            "status_calculado": "PENDENTE",
+                        },
+                    ],
+                }
+            ]
+        )
+
+        tarefas = _dados_gantt_cns(dataframe, 2026)
+
+        self.assertEqual(len(tarefas), 2)
+        self.assertEqual(tarefas.iloc[0]["Início"], date(2026, 1, 5))
+        self.assertEqual(tarefas.iloc[0]["Prazo"], date(2026, 1, 15))
+        self.assertEqual(tarefas.iloc[0]["Conclusão real"], date(2026, 1, 12))
+        self.assertEqual(tarefas.iloc[1]["Início"], date(2026, 1, 15))
+        self.assertEqual(tarefas.iloc[1]["Prazo"], date(2026, 2, 10))
+        figura = _figura_gantt_cns(tarefas, 2026)
+        self.assertTrue(any(trace.name == "Conclusão real" for trace in figura.data))
+        self.assertEqual(figura.layout.xaxis.range[0], date(2026, 1, 1))
+        self.assertEqual(figura.layout.xaxis.range[1], date(2027, 1, 1))
 
     def test_confirmation_escalation_emits_reminder_and_alert_after_72_hours(self):
         registros, _ = analisar_planilha_cns(criar_planilha_cns(None))

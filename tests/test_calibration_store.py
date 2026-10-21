@@ -19,16 +19,19 @@ from database.calibration_store import (
     autenticar_usuario,
     carregar_auditoria_alteracoes,
     carregar_auditoria_eventos,
+    carregar_analise_certificado,
     carregar_equipamentos,
     carregar_historico_equipamento,
     criar_usuario,
     importar_equipamentos,
     inicializar_banco,
     listar_usuarios,
+    listar_analises_certificados,
     _migrar_banco_local,
     provisionar_administrador,
     redefinir_senha_administrador,
     registrar_evento,
+    salvar_analise_certificado,
     resumir_equipamentos,
 )
 from core.calibration_management import importar_planilha_cal
@@ -275,6 +278,41 @@ class CalibrationStoreTests(unittest.TestCase):
         aprovar_solicitacao(leitor, "admin@example.com", "LEITOR")
         with self.assertRaises(PermissionError):
             importar_equipamentos(dataframe_equipamentos(), "leitor@example.com")
+
+    def test_certificate_analysis_is_persisted_and_shared(self):
+        pdf = b"%PDF-1.4 shared certificate"
+        resultado = {
+            "Arquivo": "certificado.pdf",
+            "Resultado": "Conforme",
+            "Equipamento": "E-10060",
+            "Critério aplicado": "± 1%",
+        }
+        medicoes = pd.DataFrame(
+            [{"Ponto": "1", "Erro": 0.1, "Resultado": "Conforme"}]
+        )
+
+        primeira_gravacao = salvar_analise_certificado(
+            "certificado.pdf",
+            pdf,
+            resultado,
+            medicoes,
+            "admin@example.com",
+        )
+        segunda_gravacao = salvar_analise_certificado(
+            "certificado.pdf",
+            pdf,
+            resultado,
+            medicoes,
+            "admin@example.com",
+        )
+
+        self.assertEqual(primeira_gravacao, segunda_gravacao)
+        historico = listar_analises_certificados()
+        self.assertEqual(len(historico), 1)
+        analise = carregar_analise_certificado(primeira_gravacao)
+        self.assertEqual(analise["conteudo_pdf"], pdf)
+        self.assertEqual(analise["resultado"]["Resultado"], "Conforme")
+        self.assertEqual(analise["medicoes"]["Ponto"].tolist(), ["1"])
 
     def test_importar_planilha_cal_loads_workbook_and_persists_it(self):
         quality = criar_usuario(

@@ -25,7 +25,18 @@ from config.settings import (
     MAX_CERTIFICATE_TEXT_CHARS,
     MONTH_ORDER,
 )
-from core.calibration_management import render_gestao_calibracao
+from core.calibration_management import (
+    render_gestao_calibracao,
+)
+from core.administration import render_administracao_global
+from core.home_navigation import (
+    CARDS_CENTRAL,
+    DESTINOS_VALIDOS,
+    GRUPOS_FERRAMENTAS,
+    PAINEIS,
+    PAINEIS_POR_NOME,
+)
+from core.text_utils import chave_coluna, limpar_texto, normalizar_mes
 from core.pdf_batch import analisar_lote_certificados
 from core.quality_actions_dashboard import (
     exibir_dashboard_operacional,
@@ -33,6 +44,11 @@ from core.quality_actions_dashboard import (
     exibir_painel_target_gerencia,
     exibir_visao_executiva_acoes,
     ler_target_gerencia_excel,
+)
+from database.calibration_store import (
+    carregar_analise_certificado,
+    listar_analises_certificados,
+    salvar_analise_certificado,
 )
 from database.connection import carregar_dataframe, salvar_dataframe
 
@@ -310,20 +326,6 @@ st.markdown(
 )
 
 
-def limpar_texto(valor):
-    if pd.isna(valor):
-        return ""
-    texto = str(valor).strip()
-    texto = unicodedata.normalize("NFKD", texto)
-    return "".join(ch for ch in texto if not unicodedata.combining(ch)).upper()
-
-
-def chave_coluna(valor):
-    texto = limpar_texto(valor)
-    texto = re.sub(r"[^A-Z0-9]+", " ", texto)
-    return " ".join(texto.split())
-
-
 def localizar_coluna(df, aliases, fallback_positions=None):
     lookup = {chave_coluna(col): col for col in df.columns}
     for alias in aliases:
@@ -452,19 +454,6 @@ def tentar_ler_conteudo_do_arquivo(file_uploader):
         return df, 0
 
     raise ValueError("Formato de arquivo não suportado. Envie CSV, TXT ou Excel (.xlsx/.xlsm).")
-
-
-def normalizar_mes(valor):
-    texto = limpar_texto(valor)
-    if not texto:
-        return texto
-    if texto in MONTH_ORDER:
-        return texto
-    base = texto.replace(" ", "")
-    for mes in MONTH_ORDER:
-        if base == mes.replace(" ", "") or texto.startswith(mes[:3]):
-            return mes
-    return texto
 
 
 def parece_criterio_nao_numerico(*valores):
@@ -2129,18 +2118,12 @@ def formatar_reais(valor):
 
 
 def salvar_upload_se_necessario(arquivo, tabela, dataframe):
-    assinatura = hashlib.sha256(arquivo.getvalue()).hexdigest()
-    uploads_salvos = st.session_state.setdefault("_uploads_historicos_salvos", set())
-    chave_upload = (tabela, assinatura)
-    if chave_upload in uploads_salvos:
-        return False
-    salvar_dataframe(tabela, dataframe, arquivo.name)
-    st.cache_data.clear()
-    uploads_salvos.add(chave_upload)
-    return True
+    quantidade = salvar_dataframe(tabela, dataframe, arquivo.name)
+    if quantidade:
+        st.cache_data.clear()
+    return quantidade > 0
 
 
-@st.cache_data
 def carregar_dataframe_cacheado(tabela):
     return carregar_dataframe(tabela)
 
@@ -2383,7 +2366,6 @@ def exibir_painel_organograma(arquivo):
         st.plotly_chart(figura_dias, width="stretch")
 
 
-@st.cache_data(ttl=300, show_spinner=False)
 def _carregar_indicadores_central():
     indicadores = {
         "grupo_qualidade": ("— ações abertas", "— vencidas"),
@@ -2463,120 +2445,6 @@ def _carregar_indicadores_central():
     return indicadores
 
 
-PAINEIS = [
-    (
-        "Dashboard Operacional",
-        "📋",
-        "Dashboard Operacional",
-        "Acompanhe metas, andamento mensal e ações da qualidade.",
-    ),
-    (
-        "Visão Executiva Q-MAX",
-        "🎯",
-        "Visão Executiva Q-MAX",
-        "Indicadores essenciais para uma leitura executiva rápida.",
-    ),
-    (
-        "Relatórios",
-        "📊",
-        "Relatórios",
-        "Consulte relatórios de ações abertas e vencidas.",
-    ),
-    (
-        "Target Gerência",
-        "🎯",
-        "Target Gerência",
-        "Acompanhe a distribuição ponderada da meta e o realizado semanal.",
-    ),
-    (
-        "Custos da não Qualidade",
-        "💰",
-        "Custos da não Qualidade",
-        "Explore lançamentos históricos, despesas por projeto e indicadores de custo.",
-    ),
-    (
-        "Organograma Semanal",
-        "🗓️",
-        "Organograma Semanal",
-        "Visualize a capacidade semanal, atividades e distribuição das horas.",
-    ),
-    (
-        "Certificados de Calibração",
-        "🔬",
-        "Certificados de Calibração",
-        "Analise certificados PDF com os critérios internos de calibração.",
-    ),
-    (
-        "Gestão de Calibração",
-        "📏",
-        "Gestão de Calibração",
-        "Acompanhe vencimentos, status, equipamentos e relatórios de calibração.",
-    ),
-    (
-        "Gestão de CN's",
-        "📋",
-        "Gestão de CN's",
-        "Gerencie CNs, etapas, prazos, responsáveis e confirmações em um só lugar.",
-    ),
-]
-
-PAINEIS_POR_NOME = {painel[0]: painel for painel in PAINEIS}
-GRUPOS_FERRAMENTAS = {
-    "grupo_qualidade": {
-        "titulo": "Conectados com a qualidade",
-        "icone": "✅",
-        "descricao": "Ações, acompanhamento e melhoria contínua da qualidade.",
-        "paineis": (
-            "Dashboard Operacional",
-            "Visão Executiva Q-MAX",
-            "Relatórios",
-            "Target Gerência",
-        ),
-    },
-    "grupo_confiabilidade": {
-        "titulo": "Confiabilidade",
-        "icone": "🏭",
-        "descricao": "Ferramentas independentes para capacidade e gestão de CNs.",
-        "paineis": ("Organograma Semanal", "Gestão de CN's"),
-    },
-    "grupo_calibracao": {
-        "titulo": "Calibração",
-        "icone": "📏",
-        "descricao": "Gestão dos equipamentos e análise de certificados.",
-        "paineis": ("Gestão de Calibração", "Certificados de Calibração"),
-    },
-}
-CARDS_CENTRAL = (
-    (
-        GRUPOS_FERRAMENTAS["grupo_qualidade"]["titulo"],
-        "✅",
-        GRUPOS_FERRAMENTAS["grupo_qualidade"]["descricao"],
-        "grupo_qualidade",
-    ),
-    (
-        "Custos da não Qualidade",
-        "💰",
-        "Explore lançamentos históricos, despesas por projeto e indicadores de custo.",
-        "Custos da não Qualidade",
-    ),
-    (
-        "Confiabilidade",
-        "🏭",
-        GRUPOS_FERRAMENTAS["grupo_confiabilidade"]["descricao"],
-        "grupo_confiabilidade",
-    ),
-    (
-        "Calibração",
-        "📏",
-        GRUPOS_FERRAMENTAS["grupo_calibracao"]["descricao"],
-        "grupo_calibracao",
-    ),
-)
-
-DESTINOS_VALIDOS = {
-    *(painel[0] for painel in PAINEIS),
-    *GRUPOS_FERRAMENTAS,
-}
 if st.session_state.get("painel_ativo") == "Ações da Qualidade":
     st.session_state.painel_ativo = "Dashboard Operacional"
 elif st.session_state.get("painel_ativo") not in DESTINOS_VALIDOS:
@@ -2620,8 +2488,15 @@ if tipo_painel == "Home":
                     "</div></div>"
                 )
                 st.markdown(card_html, unsafe_allow_html=True)
+                rotulo_botao = (
+                    "Abrir área →"
+                    if destino in GRUPOS_FERRAMENTAS
+                    else "Acessar custos →"
+                    if destino == "Custos da não Qualidade"
+                    else "Acessar administração →"
+                )
                 if st.button(
-                    "Abrir área →" if destino in GRUPOS_FERRAMENTAS else "Acessar custos →",
+                    rotulo_botao,
                     key=f"acessar_{inicio}_{destino}",
                     use_container_width=True,
                 ):
@@ -2922,6 +2797,27 @@ if tipo_painel == "Certificados de Calibração":
                 "resultados": df_resultados_pdf,
                 "detalhes": detalhes_pdf,
             }
+        for indice, arquivo in enumerate(arquivo_certificado):
+            resultado = df_resultados_pdf.iloc[indice].to_dict()
+            if str(resultado.get("Resultado", "")).startswith("Lote não analisado"):
+                continue
+            medicoes = detalhes_pdf.get(
+                f"{indice + 1}. {arquivo.name}",
+                pd.DataFrame(),
+            )
+            try:
+                salvar_analise_certificado(
+                    arquivo.name,
+                    arquivo.getvalue(),
+                    resultado,
+                    medicoes,
+                )
+            except (SQLAlchemyError, ValueError) as erro:
+                logger.exception("Falha ao persistir análise de certificado PDF.")
+                st.error(
+                    f"A análise de {arquivo.name} não foi salva para consulta "
+                    f"compartilhada: {erro}"
+                )
         st.dataframe(
             df_resultados_pdf,
             hide_index=True,
@@ -2938,6 +2834,58 @@ if tipo_painel == "Certificados de Calibração":
                         df_medicoes,
                         hide_index=True,
                         use_container_width=True,
+                    )
+        try:
+            historico_certificados = listar_analises_certificados()
+        except SQLAlchemyError as erro:
+            logger.exception("Falha ao consultar histórico compartilhado de certificados.")
+            st.error(f"Não foi possível carregar o histórico de certificados: {erro}")
+        else:
+            st.subheader("Histórico compartilhado de certificados")
+            if historico_certificados.empty:
+                st.info("Ainda não há análises de certificados salvas.")
+            else:
+                historico_exibicao = historico_certificados.copy()
+                historico_exibicao["Resultado"] = historico_exibicao[
+                    "resultado_json"
+                ].map(lambda valor: pd.read_json(io.StringIO(valor)).iloc[0].get("Resultado", ""))
+                st.dataframe(
+                    historico_exibicao.drop(columns=["resultado_json"]),
+                    hide_index=True,
+                    use_container_width=True,
+                )
+                analises = {
+                    f"#{int(linha.id)} · {linha.Arquivo} · {linha.Resultado}": int(
+                        linha.id
+                    )
+                    for linha in historico_exibicao.itertuples(index=False)
+                }
+                selecionada = st.selectbox(
+                    "Consultar análise salva",
+                    list(analises),
+                    key="historico_certificado_selecionado",
+                )
+                try:
+                    analise_salva = carregar_analise_certificado(
+                        analises[selecionada]
+                    )
+                except (SQLAlchemyError, ValueError) as erro:
+                    logger.exception("Falha ao abrir análise salva de certificado.")
+                    st.error(f"Não foi possível abrir a análise: {erro}")
+                else:
+                    st.json(analise_salva["resultado"])
+                    if not analise_salva["medicoes"].empty:
+                        st.dataframe(
+                            analise_salva["medicoes"],
+                            hide_index=True,
+                            use_container_width=True,
+                        )
+                    st.download_button(
+                        "Baixar certificado original",
+                        analise_salva["conteudo_pdf"],
+                        analise_salva["nome_arquivo"],
+                        "application/pdf",
+                        key=f"download_certificado_{analises[selecionada]}",
                     )
         st.warning(
             "A decisão considera Correção ± U frente aos limites C/D. "
@@ -2963,6 +2911,8 @@ elif tipo_painel == "Gestão de CN's":
         )
     else:
         render_gestao_cns()
+elif tipo_painel == "⚙ Administração":
+    render_administracao_global()
 elif tipo_painel == "Custos da não Qualidade":
     try:
         colunas_adicionais = None
@@ -2979,7 +2929,10 @@ elif tipo_painel == "Custos da não Qualidade":
                     f"✓ {len(df_custos_upload)} lançamento(s) adicionados ao histórico."
                 )
             else:
-                st.info("Este arquivo já foi registrado durante esta sessão.")
+                    st.info(
+                        "Este conteúdo já está no histórico compartilhado; "
+                        "nenhuma linha duplicada foi adicionada."
+                    )
 
         df_custos_historico = carregar_dataframe_cacheado("custos_qualidade")
         if df_custos_historico.empty:
@@ -3096,7 +3049,10 @@ elif tipo_painel in {
                         f"✓ {len(df_forms_upload)} ação(ões) adicionadas ao histórico."
                     )
                 else:
-                    st.info("Este arquivo já foi registrado durante esta sessão.")
+                    st.info(
+                        "Este conteúdo já está no histórico compartilhado; "
+                        "nenhuma ação duplicada foi adicionada."
+                    )
             except (
                 ValueError,
                 KeyError,

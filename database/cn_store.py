@@ -126,6 +126,16 @@ cn_notificacoes = Table(
     Column("lida", Integer, nullable=False, default=0),
 )
 
+cn_backups = Table(
+    "cn_backups",
+    metadata,
+    Column("id", Integer, primary_key=True, autoincrement=True),
+    Column("criado_em", DateTime(timezone=True), nullable=False),
+    Column("criado_por", String(320), nullable=False),
+    Column("quantidade_cns", Integer, nullable=False),
+    Column("conteudo_json", Text, nullable=False),
+)
+
 
 def _agora() -> datetime:
     return datetime.now(timezone.utc).replace(microsecond=0)
@@ -135,6 +145,10 @@ def _tem_valor(valor: Any) -> bool:
     if valor is None or pd.isna(valor):
         return False
     return str(valor).strip().upper() not in {"", "NA", "NAN", "NAT", "NONE"}
+
+
+def _texto_referencia(valor: Any) -> str:
+    return "" if valor is None or pd.isna(valor) else str(valor).strip()
 
 
 def inicializar_banco(database_url: str | None = None) -> None:
@@ -164,55 +178,68 @@ def inicializar_banco(database_url: str | None = None) -> None:
             )
 
 
+def _normalizar_linhas_referencias(
+    referencias: dict[str, Any],
+) -> set[tuple[str, str, str]]:
+    return {
+        (
+            _texto_referencia(linha.get("familia")),
+            _texto_referencia(linha.get("descricao")),
+            _texto_referencia(linha.get("codigo_linha")),
+        )
+        for linha in referencias.get("linhas", [])
+        if any(
+            _texto_referencia(linha.get(campo))
+            for campo in ("familia", "descricao", "codigo_linha")
+        )
+    }
+
+
+def _salvar_linhas_referencias_em_conexao(
+    conexao: Any,
+    linhas: set[tuple[str, str, str]],
+) -> None:
+    existentes = {
+        (
+            linha["familia"],
+            linha["descricao"],
+            linha["codigo_linha"],
+        )
+        for linha in conexao.execute(
+            select(
+                cn_referencias.c.familia,
+                cn_referencias.c.descricao,
+                cn_referencias.c.codigo_linha,
+            )
+        ).mappings()
+    }
+    if linhas == existentes:
+        return
+    conexao.execute(delete(cn_referencias))
+    if linhas:
+        conexao.execute(
+            insert(cn_referencias),
+            [
+                {
+                    "familia": familia,
+                    "descricao": descricao,
+                    "codigo_linha": codigo_linha,
+                }
+                for familia, descricao, codigo_linha in sorted(linhas)
+            ],
+        )
+
+
 def salvar_referencias_cns(
     referencias: dict[str, Any],
     usuario: str,
     database_url: str | None = None,
 ) -> None:
-    linhas = {
-        (
-            str(linha.get("familia") or "").strip(),
-            str(linha.get("descricao") or "").strip(),
-            str(linha.get("codigo_linha") or "").strip(),
-        )
-        for linha in referencias.get("linhas", [])
-        if any(
-            str(linha.get(campo) or "").strip()
-            for campo in ("familia", "descricao", "codigo_linha")
-        )
-    }
+    linhas = _normalizar_linhas_referencias(referencias)
     inicializar_banco(database_url)
     with _engine(database_url).begin() as conexao:
         _exigir_perfil(conexao, usuario, {"ADMIN", "QUALIDADE"})
-        existentes = {
-            (
-                linha["familia"],
-                linha["descricao"],
-                linha["codigo_linha"],
-            )
-            for linha in conexao.execute(
-                select(
-                    cn_referencias.c.familia,
-                    cn_referencias.c.descricao,
-                    cn_referencias.c.codigo_linha,
-                )
-            ).mappings()
-        }
-        if linhas == existentes:
-            return
-        conexao.execute(delete(cn_referencias))
-        if linhas:
-            conexao.execute(
-                insert(cn_referencias),
-                [
-                    {
-                        "familia": familia,
-                        "descricao": descricao,
-                        "codigo_linha": codigo_linha,
-                    }
-                    for familia, descricao, codigo_linha in sorted(linhas)
-                ],
-            )
+        _salvar_linhas_referencias_em_conexao(conexao, linhas)
 
 
 def carregar_referencias_cns(
@@ -288,6 +315,90 @@ def _notificar(
             lida=0,
         )
     )
+
+
+def _criar_backup_cns_em_conexao(
+    conexao: Any,
+    usuario: str,
+) -> tuple[int, str, int]:
+    tabelas = {
+        "cn_registros": cn_registros,
+        "cn_etapas": cn_etapas,
+        "cn_confirmacoes": cn_confirmacoes,
+        "cn_notificacoes": cn_notificacoes,
+    }
+    conteudo = {
+        nome: [
+            dict(linha)
+            for linha in conexao.execute(select(tabela)).mappings()
+        ]
+        for nome, tabela in tabelas.items()
+    }
+    conteudo_json = json.dumps(conteudo, ensure_ascii=False, default=str)
+    quantidade_cns = len(conteudo["cn_registros"])
+    resultado = conexao.execute(
+        insert(cn_backups).values(
+            criado_em=_agora(),
+            criado_por=usuario,
+            quantidade_cns=quantidade_cns,
+            conteudo_json=conteudo_json,
+        )
+    )
+    return int(resultado.inserted_primary_key[0]), conteudo_json, quantidade_cns
+
+
+def criar_backup_cns(
+    usuario: str,
+    database_url: str | None = None,
+) -> dict[str, Any]:
+    inicializar_banco(database_url)
+    with _engine(database_url).begin() as conexao:
+        actor = _exigir_perfil(conexao, usuario, {"ADMIN"})
+        backup_id, conteudo_json, quantidade_cns = _criar_backup_cns_em_conexao(
+            conexao,
+            actor["email"],
+        )
+    return {
+        "id": backup_id,
+        "conteudo": conteudo_json.encode("utf-8"),
+        "quantidade_cns": quantidade_cns,
+    }
+
+
+def listar_backups_cns(
+    usuario: str,
+    database_url: str | None = None,
+) -> pd.DataFrame:
+    inicializar_banco(database_url)
+    with _engine(database_url).connect() as conexao:
+        _exigir_perfil(conexao, usuario, {"ADMIN"})
+        return pd.read_sql(
+            select(
+                cn_backups.c.id,
+                cn_backups.c.criado_em.label("Criado em"),
+                cn_backups.c.criado_por.label("Criado por"),
+                cn_backups.c.quantidade_cns.label("Quantidade de CNs"),
+            ).order_by(cn_backups.c.id.desc()),
+            conexao,
+        )
+
+
+def baixar_backup_cns(
+    backup_id: int,
+    usuario: str,
+    database_url: str | None = None,
+) -> bytes:
+    inicializar_banco(database_url)
+    with _engine(database_url).connect() as conexao:
+        _exigir_perfil(conexao, usuario, {"ADMIN"})
+        conteudo = conexao.execute(
+            select(cn_backups.c.conteudo_json).where(
+                cn_backups.c.id == backup_id
+            )
+        ).scalar_one_or_none()
+    if conteudo is None:
+        raise ValueError("O backup de CN selecionado não existe.")
+    return conteudo.encode("utf-8")
 
 
 def _validar_codigo(codigo: Any, rotulo: str) -> str:
@@ -409,97 +520,186 @@ def criar_cn(
     return cn_id
 
 
+def _importar_cns_em_conexao(
+    conexao: Any,
+    registros: list[dict[str, Any]],
+    actor: Any,
+) -> dict[str, int]:
+    resultado = {"novas": 0, "duplicadas": 0}
+    for registro in registros:
+        numero = _validar_codigo(registro.get("numero_cn"), "Número CN")
+        codigo = _validar_codigo(registro.get("codigo_cn"), "Código CN")
+        existente = conexao.execute(
+            select(cn_registros.c.id).where(
+                cn_registros.c.numero_cn == numero
+            )
+        ).first()
+        if existente:
+            resultado["duplicadas"] += 1
+            continue
+        responsavel = _validar_codigo(
+            registro.get("responsavel_email"), "Responsável"
+        )
+        responsavel_ativo = conexao.execute(
+            select(cn_responsaveis.c.email).where(
+                cn_responsaveis.c.email == responsavel.casefold(),
+                cn_responsaveis.c.ativo == 1,
+            )
+        ).first()
+        if responsavel_ativo is None:
+            raise ValueError("Selecione um responsável ativo cadastrado.")
+        valores = {
+            "numero_cn": numero,
+            "familia": _validar_codigo(registro.get("familia"), "Família"),
+            "descricao": _validar_codigo(registro.get("descricao"), "Descrição"),
+            "codigo_linha": str(registro.get("codigo_linha") or ""),
+            "codigo_cn": codigo,
+            "resumo_modificacao": str(registro.get("resumo_modificacao") or ""),
+            "observacao": str(registro.get("observacao") or ""),
+            "status": "PROGRAMADO",
+            "responsavel_email": responsavel,
+            "criticidade": "Média",
+            "data_criacao": _agora(),
+            "data_atualizacao": _agora(),
+            "usuario_criacao": actor["email"],
+        }
+        try:
+            novo = conexao.execute(insert(cn_registros).values(**valores))
+        except IntegrityError:
+            resultado["duplicadas"] += 1
+            continue
+        cn_id = int(novo.inserted_primary_key[0])
+        for nome_etapa in ETAPAS_CN:
+            conexao.execute(
+                insert(cn_etapas).values(
+                    cn_id=cn_id,
+                    etapa=nome_etapa,
+                    data_planejada=_data_iso(
+                        registro.get("etapas", {}).get(nome_etapa, "NA"),
+                        f"Prazo de {nome_etapa}",
+                        permitir_na=True,
+                    ),
+                    data_conclusao=None,
+                    responsavel_email=responsavel,
+                )
+            )
+        conexao.execute(
+            insert(cn_confirmacoes).values(
+                cn_id=cn_id,
+                status="PENDENTE",
+                solicitada_em=_agora(),
+            )
+        )
+        _auditar(
+            conexao,
+            actor["email"],
+            numero,
+            "Importação da planilha",
+            "",
+            codigo,
+            "CRIAÇÃO",
+        )
+        _notificar(
+            conexao,
+            cn_id,
+            responsavel,
+            "CN Criada",
+            f"A CN {numero} foi importada e atribuída a você. Confirme o recebimento.",
+        )
+        resultado["novas"] += 1
+    return resultado
+
+
 def importar_cns(
     registros: list[dict[str, Any]],
     usuario: str,
     database_url: str | None = None,
 ) -> dict[str, int]:
     inicializar_banco(database_url)
-    resultado = {"novas": 0, "duplicadas": 0}
     with _engine(database_url).begin() as conexao:
         actor = _exigir_perfil(conexao, usuario, {"ADMIN", "QUALIDADE"})
-        for registro in registros:
-            numero = _validar_codigo(registro.get("numero_cn"), "Número CN")
-            codigo = _validar_codigo(registro.get("codigo_cn"), "Código CN")
-            existente = conexao.execute(
-                select(cn_registros.c.id).where(
-                    cn_registros.c.numero_cn == numero
-                )
-            ).first()
-            if existente:
-                resultado["duplicadas"] += 1
-                continue
-            responsavel = _validar_codigo(
-                registro.get("responsavel_email"), "Responsável"
-            )
-            responsavel_ativo = conexao.execute(
-                select(cn_responsaveis.c.email).where(
-                    cn_responsaveis.c.email == responsavel.casefold(),
-                    cn_responsaveis.c.ativo == 1,
-                )
-            ).first()
-            if responsavel_ativo is None:
-                raise ValueError("Selecione um responsável ativo cadastrado.")
-            valores = {
-                "numero_cn": numero,
-                "familia": _validar_codigo(registro.get("familia"), "Família"),
-                "descricao": _validar_codigo(registro.get("descricao"), "Descrição"),
-                "codigo_linha": str(registro.get("codigo_linha") or ""),
-                "codigo_cn": codigo,
-                "resumo_modificacao": str(registro.get("resumo_modificacao") or ""),
-                "observacao": str(registro.get("observacao") or ""),
-                "status": "PROGRAMADO",
-                "responsavel_email": responsavel,
-                "criticidade": "Média",
-                "data_criacao": _agora(),
-                "data_atualizacao": _agora(),
-                "usuario_criacao": actor["email"],
-            }
-            try:
-                novo = conexao.execute(insert(cn_registros).values(**valores))
-            except IntegrityError:
-                resultado["duplicadas"] += 1
-                continue
-            cn_id = int(novo.inserted_primary_key[0])
-            for nome_etapa in ETAPAS_CN:
-                conexao.execute(
-                    insert(cn_etapas).values(
-                        cn_id=cn_id,
-                        etapa=nome_etapa,
-                        data_planejada=_data_iso(
-                            registro.get("etapas", {}).get(nome_etapa, "NA"),
-                            f"Prazo de {nome_etapa}",
-                            permitir_na=True,
-                        ),
-                        data_conclusao=None,
-                        responsavel_email=responsavel,
-                    )
-                )
-            conexao.execute(
-                insert(cn_confirmacoes).values(
-                    cn_id=cn_id,
-                    status="PENDENTE",
-                    solicitada_em=_agora(),
-                )
-            )
-            _auditar(
+        return _importar_cns_em_conexao(conexao, registros, actor)
+
+
+def _limpar_todas_cns_em_conexao(
+    conexao: Any,
+    usuario: str,
+    backup_id: int,
+) -> int:
+    registros = conexao.execute(
+        select(cn_registros).order_by(cn_registros.c.id)
+    ).mappings().all()
+    for registro in registros:
+        _auditar(
+            conexao,
+            usuario,
+            registro["numero_cn"],
+            "Registro CN",
+            json.dumps(dict(registro), ensure_ascii=False, default=str),
+            "",
+            "LIMPEZA TOTAL",
+            f"CN removida após criação do backup #{backup_id}.",
+        )
+    conexao.execute(delete(cn_notificacoes))
+    conexao.execute(delete(cn_confirmacoes))
+    conexao.execute(delete(cn_etapas))
+    conexao.execute(delete(cn_registros))
+    return len(registros)
+
+
+def limpar_dados_cns(
+    usuario: str,
+    database_url: str | None = None,
+) -> dict[str, int]:
+    inicializar_banco(database_url)
+    with _engine(database_url).begin() as conexao:
+        actor = _exigir_perfil(conexao, usuario, {"ADMIN"})
+        backup_id, _, quantidade_cns = _criar_backup_cns_em_conexao(
+            conexao,
+            actor["email"],
+        )
+        removidas = _limpar_todas_cns_em_conexao(
+            conexao,
+            actor["email"],
+            backup_id,
+        )
+    return {
+        "backup_id": backup_id,
+        "cns_removidas": removidas,
+        "cns_no_backup": quantidade_cns,
+    }
+
+
+def reimportar_base_cns(
+    registros: list[dict[str, Any]],
+    usuario: str,
+    database_url: str | None = None,
+    referencias: dict[str, Any] | None = None,
+) -> dict[str, int]:
+    inicializar_banco(database_url)
+    with _engine(database_url).begin() as conexao:
+        actor = _exigir_perfil(conexao, usuario, {"ADMIN"})
+        backup_id, _, quantidade_cns = _criar_backup_cns_em_conexao(
+            conexao,
+            actor["email"],
+        )
+        removidas = _limpar_todas_cns_em_conexao(
+            conexao,
+            actor["email"],
+            backup_id,
+        )
+        if referencias is not None:
+            _salvar_linhas_referencias_em_conexao(
                 conexao,
-                actor["email"],
-                numero,
-                "Importação da planilha",
-                "",
-                codigo,
-                "CRIAÇÃO",
+                _normalizar_linhas_referencias(referencias),
             )
-            _notificar(
-                conexao,
-                cn_id,
-                responsavel,
-                "CN Criada",
-                f"A CN {numero} foi importada e atribuída a você. Confirme o recebimento.",
-            )
-            resultado["novas"] += 1
-    return resultado
+        importacao = _importar_cns_em_conexao(conexao, registros, actor)
+    return {
+        "backup_id": backup_id,
+        "cns_no_backup": quantidade_cns,
+        "cns_removidas": removidas,
+        **importacao,
+    }
 
 
 def atualizar_cn(
@@ -586,13 +786,17 @@ def excluir_cn(
         if registro is None:
             raise ValueError("A CN selecionada não existe.")
 
+        backup_id, _, _ = _criar_backup_cns_em_conexao(
+            conexao,
+            actor["email"],
+        )
         _excluir_registro_cn(
             conexao,
             actor["email"],
             cn_id,
             registro,
             "EXCLUSÃO",
-            "CN excluída pela Administração CN's.",
+            f"CN excluída pela Administração CN's após backup #{backup_id}.",
         )
 
 
@@ -608,6 +812,12 @@ def limpar_cns_importadas(
                 cn_registros.c.numero_cn.in_(_consulta_numeros_cns_importadas())
             )
         ).mappings().all()
+        backup_id = None
+        if registros:
+            backup_id, _, _ = _criar_backup_cns_em_conexao(
+                conexao,
+                actor["email"],
+            )
         for registro in registros:
             _excluir_registro_cn(
                 conexao,
@@ -615,7 +825,10 @@ def limpar_cns_importadas(
                 int(registro["id"]),
                 registro,
                 "LIMPEZA DE IMPORTAÇÃO",
-                "CN importada removida pela opção Limpar importações da Administração CN's.",
+                (
+                    "CN importada removida pela opção Limpar importações da Administração CN's. "
+                    f"Backup #{backup_id} gerado previamente."
+                ),
             )
     return len(registros)
 
@@ -992,8 +1205,9 @@ def resumir_cns(database_url: str | None = None) -> tuple[int, int]:
     return len(registros), int(atrasadas)
 
 
-def carregar_cns(database_url: str | None = None) -> pd.DataFrame:
-    inicializar_banco(database_url)
+def _carregar_cns_com_status_persistido(
+    database_url: str | None = None,
+) -> tuple[pd.DataFrame, dict[int, str]]:
     engine = _engine(database_url)
     with engine.connect() as conexao:
         registros = pd.read_sql(
@@ -1017,39 +1231,20 @@ def carregar_cns(database_url: str | None = None) -> pd.DataFrame:
         )
         etapas = pd.read_sql(select(cn_etapas), conexao)
     if registros.empty:
-        return registros
+        return registros, {}
+    status_persistidos = {
+        int(registro["id"]): registro["status"]
+        for registro in registros.to_dict("records")
+    }
     mapa_etapas: dict[int, list[dict[str, Any]]] = {}
     if not etapas.empty:
         for item in etapas.to_dict("records"):
             mapa_etapas.setdefault(int(item["cn_id"]), []).append(item)
     hoje = date.today()
-    alteracoes_status: list[tuple[int, str, str, str]] = []
     for idx, registro in registros.iterrows():
         etapas_cn = mapa_etapas.get(int(registro["id"]), [])
         status_cn = _status_cn(etapas_cn, hoje)
-        if status_cn == "ATRASADO":
-            _notificacao_existente = False
-            with engine.connect() as leitura:
-                _notificacao_existente = leitura.execute(
-                    select(cn_notificacoes.c.id).where(
-                        cn_notificacoes.c.cn_id == int(registro["id"]),
-                        cn_notificacoes.c.tipo == "CN Atrasada",
-                    )
-                ).first() is not None
-            if not _notificacao_existente:
-                with engine.begin() as escrita:
-                    _notificar(
-                        escrita,
-                        int(registro["id"]),
-                        registro["responsavel_email"],
-                        "CN Atrasada",
-                        f"A CN {registro['numero_cn']} possui etapa(s) vencida(s).",
-                    )
-        if registro["status"] != status_cn:
-            alteracoes_status.append(
-                (int(registro["id"]), registro["numero_cn"], registro["status"], status_cn)
-            )
-            registros.at[idx, "status"] = status_cn
+        registros.at[idx, "status"] = status_cn
         for etapa in etapas_cn:
             etapa["status_calculado"] = _status_etapa(
                 etapa.get("data_planejada"),
@@ -1058,26 +1253,49 @@ def carregar_cns(database_url: str | None = None) -> pd.DataFrame:
                 etapa.get("data_recebimento"),
             )
         mapa_etapas[int(registro["id"])] = etapas_cn
-    if alteracoes_status:
-        with engine.begin() as conexao:
-            for cn_id, numero, antigo, novo in alteracoes_status:
-                _auditar(
-                    conexao,
-                    "sistema",
-                    numero,
-                    "Status",
-                    antigo,
-                    novo,
-                    "ALTERAÇÃO DE STATUS",
-                    "Status calculado automaticamente pelas etapas.",
-                )
-                conexao.execute(
-                    update(cn_registros)
-                    .where(cn_registros.c.id == cn_id)
-                    .values(status=novo)
-                )
     registros["etapas"] = registros["id"].map(mapa_etapas)
+    return registros, status_persistidos
+
+
+def carregar_cns(database_url: str | None = None) -> pd.DataFrame:
+    registros, _ = _carregar_cns_com_status_persistido(database_url)
     return registros
+
+
+def sincronizar_status_cns(database_url: str | None = None) -> int:
+    inicializar_banco(database_url)
+    registros, status_persistidos = _carregar_cns_com_status_persistido(database_url)
+    alteracoes = [
+        (
+            int(registro["id"]),
+            registro["numero_cn"],
+            status_persistidos[int(registro["id"])],
+            registro["status"],
+        )
+        for registro in registros.to_dict("records")
+        if status_persistidos[int(registro["id"])] != registro["status"]
+    ]
+    if not alteracoes:
+        return 0
+
+    with _engine(database_url).begin() as conexao:
+        for cn_id, numero, antigo, novo in alteracoes:
+            _auditar(
+                conexao,
+                "sistema",
+                numero,
+                "Status",
+                antigo,
+                novo,
+                "ALTERAÇÃO DE STATUS",
+                "Status calculado automaticamente pelas etapas.",
+            )
+            conexao.execute(
+                update(cn_registros)
+                .where(cn_registros.c.id == cn_id)
+                .values(status=novo)
+            )
+    return len(alteracoes)
 
 
 def carregar_responsaveis(database_url: str | None = None) -> pd.DataFrame:
@@ -1426,6 +1644,31 @@ def processar_escalonamentos(database_url: str | None = None) -> int:
                     )
                     criadas += 1
     return criadas
+
+
+def processar_notificacoes_cns(database_url: str | None = None) -> int:
+    inicializar_banco(database_url)
+    registros = carregar_cns(database_url)
+    notificacoes_atraso = 0
+    with _engine(database_url).begin() as conexao:
+        atrasadas = registros[registros["status"] == "ATRASADO"]
+        for registro in atrasadas.to_dict("records"):
+            existente = conexao.execute(
+                select(cn_notificacoes.c.id).where(
+                    cn_notificacoes.c.cn_id == int(registro["id"]),
+                    cn_notificacoes.c.tipo == "CN Atrasada",
+                )
+            ).first()
+            if existente is None:
+                _notificar(
+                    conexao,
+                    int(registro["id"]),
+                    registro["responsavel_email"],
+                    "CN Atrasada",
+                    f"A CN {registro['numero_cn']} possui etapa(s) vencida(s).",
+                )
+                notificacoes_atraso += 1
+    return notificacoes_atraso + processar_escalonamentos(database_url)
 
 
 def registrar_alerta_importacao(

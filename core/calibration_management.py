@@ -23,6 +23,7 @@ from pypdf.generic import (
 )
 from sqlalchemy.exc import SQLAlchemyError
 
+from core.authentication import render_autenticacao
 from database.calibration_store import (
     PAPEIS_AUDITORIA,
     PERFIS_USUARIO,
@@ -1090,7 +1091,7 @@ def _gerar_tela_auditoria(usuario: dict[str, Any]) -> None:
         )
 
 
-def _gerar_tela_administracao_usuarios(usuario: dict[str, Any]) -> None:
+def _gerar_tela_solicitacoes_acesso(usuario: dict[str, Any]) -> None:
     if usuario["perfil"] != "ADMIN":
         st.error("Somente o perfil ADMIN pode administrar acessos.")
         return
@@ -1141,8 +1142,17 @@ def _gerar_tela_administracao_usuarios(usuario: dict[str, Any]) -> None:
                 rejeitar_solicitacao(rotulos[escolha], usuario["email"])
                 st.success("Solicitação rejeitada.")
                 st.rerun()
+    except (SQLAlchemyError, ValueError, PermissionError) as erro:
+        logger.exception("Falha ao administrar solicitações de acesso.")
+        st.error(f"Não foi possível concluir a operação de solicitações: {erro}")
 
-        st.subheader("Perfis ativos")
+
+def _gerar_tela_usuarios(usuario: dict[str, Any]) -> None:
+    if usuario["perfil"] != "ADMIN":
+        st.error("Somente o perfil ADMIN pode administrar acessos.")
+        return
+    st.subheader("Usuários")
+    try:
         ativos = listar_usuarios("ATIVO")
         if ativos.empty:
             st.info("Não há usuários ativos.")
@@ -1152,6 +1162,21 @@ def _gerar_tela_administracao_usuarios(usuario: dict[str, Any]) -> None:
             hide_index=True,
             use_container_width=True,
         )
+    except (SQLAlchemyError, ValueError, PermissionError) as erro:
+        logger.exception("Falha ao consultar usuários ativos.")
+        st.error(f"Não foi possível carregar os usuários: {erro}")
+
+
+def _gerar_tela_perfis_permissoes(usuario: dict[str, Any]) -> None:
+    if usuario["perfil"] != "ADMIN":
+        st.error("Somente o perfil ADMIN pode administrar permissões.")
+        return
+    st.subheader("Perfis e permissões")
+    try:
+        ativos = listar_usuarios("ATIVO")
+        if ativos.empty:
+            st.info("Não há usuários ativos.")
+            return
         alteraveis = ativos[ativos["email"] != usuario["email"]]
         if alteraveis.empty:
             st.caption("Não há outros usuários ativos para alterar.")
@@ -1166,7 +1191,7 @@ def _gerar_tela_administracao_usuarios(usuario: dict[str, Any]) -> None:
             key="usuario_cal_alterar_perfil",
         )
         novo_perfil = st.selectbox(
-            "Novo perfil",
+            "Perfil",
             list(PERFIS_USUARIO),
             index=list(PERFIS_USUARIO).index(opcoes[selecionado].perfil),
             key="novo_perfil_cal",
@@ -1180,83 +1205,96 @@ def _gerar_tela_administracao_usuarios(usuario: dict[str, Any]) -> None:
             st.success("Perfil atualizado.")
             st.rerun()
     except (SQLAlchemyError, ValueError, PermissionError) as erro:
-        logger.exception("Falha ao administrar usuários de calibração.")
-        st.error(f"Não foi possível concluir a operação de usuários: {erro}")
+        logger.exception("Falha ao alterar perfil de usuário.")
+        st.error(f"Não foi possível atualizar o perfil: {erro}")
+
+
+def _gerar_tela_administracao_global(usuario: dict[str, Any]) -> None:
+    if usuario["perfil"] != "ADMIN":
+        st.error("Somente o perfil ADMIN pode acessar a Administração.")
+        return
+    st.markdown("## ⚙ Administração")
+    usuarios, solicitacoes, permissoes, auditoria, notificacoes, logs, configuracoes = (
+        st.tabs(
+            [
+                "Usuários",
+                "Solicitações de Acesso",
+                "Perfis e Permissões",
+                "Auditoria Geral",
+                "Notificações",
+                "Logs",
+                "Configurações",
+            ]
+        )
+    )
+    with usuarios:
+        _gerar_tela_usuarios(usuario)
+    with solicitacoes:
+        _gerar_tela_solicitacoes_acesso(usuario)
+    with permissoes:
+        _gerar_tela_perfis_permissoes(usuario)
+    with auditoria:
+        st.subheader("Auditoria Geral")
+        try:
+            calibracao = carregar_auditoria_alteracoes()
+            eventos = carregar_auditoria_eventos()
+            from database.cn_store import carregar_auditoria_administracao
+
+            cns = carregar_auditoria_administracao(usuario["email"])
+        except (SQLAlchemyError, PermissionError) as erro:
+            logger.exception("Falha ao carregar auditoria geral.")
+            st.error(f"Não foi possível carregar a auditoria geral: {erro}")
+        else:
+            auditoria_geral = pd.concat(
+                [
+                    calibracao.assign(Módulo="Calibração"),
+                    eventos.assign(Módulo="Eventos"),
+                    cns.assign(Módulo="CN"),
+                ],
+                ignore_index=True,
+                sort=False,
+            )
+            st.dataframe(
+                auditoria_geral,
+                hide_index=True,
+                use_container_width=True,
+            )
+    with notificacoes:
+        st.subheader("Notificações")
+        try:
+            from database.cn_store import carregar_todas_notificacoes_administracao
+
+            notificacoes_cns = carregar_todas_notificacoes_administracao(
+                usuario["email"]
+            )
+        except (SQLAlchemyError, PermissionError) as erro:
+            logger.exception("Falha ao carregar notificações globais.")
+            st.error(f"Não foi possível carregar as notificações: {erro}")
+        else:
+            if notificacoes_cns.empty:
+                st.info("Não há notificações administrativas registradas.")
+            else:
+                st.dataframe(
+                    notificacoes_cns,
+                    hide_index=True,
+                    use_container_width=True,
+                )
+    with logs:
+        st.subheader("Logs")
+        st.info("Não há um repositório de logs de aplicação configurado.")
+    with configuracoes:
+        st.subheader("Configurações")
+        st.info("Não há configurações globais persistidas para administrar.")
+
+
+def _gerar_tela_administracao_usuarios(usuario: dict[str, Any]) -> None:
+    _gerar_tela_solicitacoes_acesso(usuario)
+    _gerar_tela_usuarios(usuario)
+    _gerar_tela_perfis_permissoes(usuario)
 
 
 def _render_autenticacao() -> dict[str, Any] | None:
-    usuario_sessao = st.session_state.get("_usuario_gestao_calibracao")
-    if isinstance(usuario_sessao, dict):
-        try:
-            usuario_atual = usuario_ativo(usuario_sessao["email"])
-        except SQLAlchemyError as erro:
-            logger.exception("Falha ao validar sessão da gestão de calibração.")
-            st.error(f"Não foi possível validar sua sessão: {erro}")
-            return None
-        if usuario_atual is not None:
-            st.session_state["_usuario_gestao_calibracao"] = usuario_atual
-            return usuario_atual
-        st.session_state.pop("_usuario_gestao_calibracao", None)
-
-    st.subheader("Acesso à Gestão de Calibração")
-    entrar, solicitar = st.tabs(["Entrar", "Solicitar acesso"])
-    with entrar:
-        with st.form("login_gestao_calibracao"):
-            email = st.text_input("E-mail", key="login_cal_email")
-            senha = st.text_input("Senha", type="password", key="login_cal_senha")
-            entrar_enviado = st.form_submit_button("Entrar", type="primary")
-        if entrar_enviado:
-            try:
-                usuario = autenticar_usuario(email, senha)
-            except (ValueError, SQLAlchemyError) as erro:
-                logger.exception("Falha na autenticação da gestão de calibração.")
-                st.error(f"Não foi possível autenticar: {erro}")
-            else:
-                if usuario is None:
-                    st.error("Credenciais inválidas ou solicitação ainda não aprovada.")
-                else:
-                    st.session_state["_usuario_gestao_calibracao"] = usuario
-                    st.rerun()
-    with solicitar:
-        with st.form("solicitar_acesso_calibracao"):
-            nome = st.text_input("Nome completo", key="solicitar_cal_nome")
-            email_novo = st.text_input("E-mail corporativo", key="solicitar_cal_email")
-            senha_nova = st.text_input(
-                "Senha (mínimo 12 caracteres)",
-                type="password",
-                key="solicitar_cal_senha",
-            )
-            senha_confirmacao = st.text_input(
-                "Confirme a senha",
-                type="password",
-                key="solicitar_cal_confirmar_senha",
-            )
-            solicitar_enviado = st.form_submit_button("Enviar solicitação")
-        if solicitar_enviado:
-            if senha_nova != senha_confirmacao:
-                st.error("As senhas não coincidem.")
-            else:
-                try:
-                    criar_usuario(nome, email_novo, senha_nova)
-                except (ValueError, SQLAlchemyError) as erro:
-                    logger.exception("Falha ao criar solicitação de acesso.")
-                    st.error(f"Não foi possível solicitar acesso: {erro}")
-                else:
-                    st.success(
-                        "Solicitação registrada. O acesso ficará disponível após aprovação."
-                    )
-    try:
-        usuarios_cadastrados = listar_usuarios()
-    except SQLAlchemyError as erro:
-        logger.exception("Falha ao consultar a configuração de usuários.")
-        st.error(f"Não foi possível consultar o banco de usuários: {erro}")
-    else:
-        if usuarios_cadastrados.empty:
-            st.info(
-                "Ainda não existe administrador. No ambiente local, crie o primeiro "
-                "administrador com `python -m database.provision_calibration_admin`."
-            )
-    return None
+    return render_autenticacao()
 
 
 def gerar_dashboard(dataframe: pd.DataFrame) -> None:
@@ -1336,8 +1374,6 @@ def render_gestao_calibracao() -> None:
     opcoes_menu = ["Dashboard", "Equipamentos", "Alertas", "Relatórios"]
     if usuario["perfil"] in {"ADMIN", "QUALIDADE"}:
         opcoes_menu.append("📜 Auditoria")
-    if usuario["perfil"] == "ADMIN":
-        opcoes_menu.append("Administração de Acesso")
     menu = st.radio(
         "Menu Gestão de Calibração",
         opcoes_menu,
@@ -1364,8 +1400,12 @@ def render_gestao_calibracao() -> None:
         gerar_relatorios(dataframe)
     elif menu == "📜 Auditoria":
         _gerar_tela_auditoria(usuario)
-    elif menu == "Administração de Acesso":
-        _gerar_tela_administracao_usuarios(usuario)
+
+
+def render_administracao_global() -> None:
+    from core.administration import render_administracao_global as renderizar
+
+    renderizar()
 
 
 __all__ = [
@@ -1387,6 +1427,7 @@ __all__ = [
     "inicializar_banco",
     "normalizar_codigo",
     "registrar_auditoria",
+    "render_administracao_global",
     "render_gestao_calibracao",
     "validar_estrutura_cal",
 ]
