@@ -3,9 +3,11 @@ import os
 import sqlite3
 import tempfile
 import unittest
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import pandas as pd
+from sqlalchemy import inspect as inspect_database
 from unittest.mock import patch
 
 import database.connection as database
@@ -13,7 +15,12 @@ from database.calibration_store import (
     DATABASE_URL_SECRET,
     _engine_para_url,
 )
-from database.connection import carregar_dataframe, inicializar_banco, salvar_dataframe
+from database.connection import (
+    _salvar_no_banco_compartilhado,
+    carregar_dataframe,
+    inicializar_banco,
+    salvar_dataframe,
+)
 
 
 class DatabasePersistenceTests(unittest.TestCase):
@@ -110,7 +117,10 @@ class DatabasePersistenceTests(unittest.TestCase):
         database.DATABASE_PATH = database._DEFAULT_DATABASE_PATH
         with patch.dict(
             os.environ,
-            {DATABASE_URL_SECRET: database_url},
+            {
+                DATABASE_URL_SECRET: database_url,
+                "QMAX_REQUIRE_SHARED_DATABASE": "false",
+            },
         ), patch("database.connection._migrar_historicos_sqlite_legados"):
             _engine_para_url.cache_clear()
             try:
@@ -125,9 +135,37 @@ class DatabasePersistenceTests(unittest.TestCase):
                     salvar_dataframe("acoes_qualidade", dados, "acoes.xlsx"),
                     0,
                 )
+                dados_concorrentes = pd.DataFrame(
+                    {"Número da Ação": ["A-2"], "Status": ["Aberto"]}
+                )
+                with ThreadPoolExecutor(max_workers=8) as executor:
+                    resultados = list(
+                        executor.map(
+                            lambda _: _salvar_no_banco_compartilhado(
+                                "acoes_qualidade",
+                                dados_concorrentes,
+                                "acoes.xlsx",
+                            ),
+                            range(8),
+                        )
+                    )
+                self.assertEqual(sum(resultados), 1)
                 outra_sessao = carregar_dataframe("acoes_qualidade")
-                self.assertEqual(outra_sessao["Número da Ação"].tolist(), ["A-1"])
-                self.assertEqual(outra_sessao["origem_arquivo"].tolist(), ["acoes.xlsx"])
+                self.assertEqual(
+                    outra_sessao["Número da Ação"].tolist(),
+                    ["A-1", "A-2"],
+                )
+                self.assertEqual(
+                    outra_sessao["origem_arquivo"].tolist(),
+                    ["acoes.xlsx", "acoes.xlsx"],
+                )
+                indices = {
+                    indice["name"]
+                    for indice in inspect_database(
+                        _engine_para_url(database_url)
+                    ).get_indexes("qmax_historicos")
+                }
+                self.assertIn("ix_qmax_historicos_tabela_id", indices)
             finally:
                 _engine_para_url(database_url).dispose()
                 _engine_para_url.cache_clear()
@@ -159,7 +197,10 @@ class DatabasePersistenceTests(unittest.TestCase):
         database._DEFAULT_DATABASE_PATH = legado
         with patch.dict(
             os.environ,
-            {DATABASE_URL_SECRET: database_url},
+            {
+                DATABASE_URL_SECRET: database_url,
+                "QMAX_REQUIRE_SHARED_DATABASE": "false",
+            },
         ):
             _engine_para_url.cache_clear()
             try:

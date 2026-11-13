@@ -3,6 +3,7 @@ from __future__ import annotations
 from datetime import date, timedelta
 from io import BytesIO
 import logging
+from time import monotonic
 from typing import Any
 import zipfile
 
@@ -13,13 +14,30 @@ import plotly.graph_objects as go
 import streamlit as st
 from sqlalchemy.exc import SQLAlchemyError
 
+from config.settings import MAX_SPREADSHEET_FILE_MB
+from core.dashboard_imports import validar_planilha_conteudo
+from core.pagination import (
+    exibir_controles_paginacao,
+    parametros_paginacao,
+    separar_pagina,
+)
+from core.time_utils import converter_para_horario_local
+from core.ui_feedback import (
+    STATUS_CORES,
+    exibir_erro_operacao,
+    formatar_status,
+    normalizar_status_visual,
+)
 from database.calibration_store import (
     PAPEIS_AUDITORIA,
+    _engine,
+    administrador_configurado,
     autenticar_usuario,
     criar_usuario,
     exportar_dataframe_csv,
     exportar_dataframe_excel,
     listar_usuarios,
+    listar_usuarios_para_responsaveis,
     usuario_ativo,
 )
 from database.cn_store import (
@@ -53,6 +71,7 @@ from database.cn_store import (
     registrar_alerta_importacao,
     reimportar_base_cns,
     salvar_referencias_cns,
+    salvar_responsavel,
 )
 
 
@@ -76,6 +95,7 @@ def _valor_texto(valor: Any) -> str:
 
 
 def analisar_planilha_cns(conteudo: bytes) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    validar_planilha_conteudo(conteudo, "controle_cns.xlsx")
     try:
         workbook = openpyxl.load_workbook(
             BytesIO(conteudo),
@@ -273,12 +293,12 @@ def _render_autenticacao(titulo: str = "Gestão de CN's") -> dict[str, Any] | No
                 else:
                     st.success("Solicitação registrada para aprovação.")
     try:
-        usuarios = listar_usuarios()
+        admin_configurado = administrador_configurado()
     except SQLAlchemyError as erro:
         logger.exception("Falha ao consultar usuários da Gestão de CN's.")
         st.error(f"Não foi possível consultar usuários: {erro}")
     else:
-        if usuarios.empty:
+        if not admin_configurado:
             st.info(
                 "Ainda não existe administrador. No ambiente local, crie o primeiro "
                 "administrador com `python -m database.provision_calibration_admin`."
@@ -295,6 +315,22 @@ def _formatar_data(valor: Any) -> date | None:
         return None
 
 
+def _formatar_data_hora_local(valor: Any) -> str:
+    if valor is None or pd.isna(valor):
+        return "—"
+    try:
+        data_hora = pd.Timestamp(valor)
+    except (TypeError, ValueError, OverflowError):
+        return _valor_texto(valor) or "—"
+    if pd.isna(data_hora):
+        return "—"
+    if data_hora.tzinfo is None:
+        data_hora = data_hora.tz_localize("UTC")
+    return converter_para_horario_local(data_hora.to_pydatetime()).strftime(
+        "%d/%m/%Y %H:%M:%S"
+    )
+
+
 def _formatar_identificador_cn(valor: Any) -> str:
     texto = _valor_texto(valor)
     if not texto:
@@ -307,12 +343,7 @@ def _formatar_identificador_cn(valor: Any) -> str:
 
 
 def _normalizar_status_visual(valor: Any) -> str:
-    texto = _valor_texto(valor).upper()
-    return {
-        "IMPLEMENTADA": "IMPLEMENTADO",
-        "PROGRAMADA": "PROGRAMADO",
-        "ATRASADA": "ATRASADO",
-    }.get(texto, texto)
+    return normalizar_status_visual(_valor_texto(valor))
 
 
 def _contagens_status(dataframe: pd.DataFrame) -> dict[str, int]:
@@ -373,11 +404,92 @@ def _indicadores_dashboard(dataframe: pd.DataFrame) -> dict[str, int]:
     }
 
 
+def _acoes_prioritarias(
+    dataframe: pd.DataFrame,
+    hoje: date | None = None,
+) -> pd.DataFrame:
+    hoje = hoje or date.today()
+    acoes: list[dict[str, Any]] = []
+    for registro in dataframe.to_dict("records"):
+        for etapa in registro.get("etapas") or []:
+            prazo = _formatar_data(etapa.get("data_planejada"))
+            status = _valor_texto(etapa.get("status_calculado")).upper()
+            if prazo is None or _formatar_data(etapa.get("data_conclusao")) is not None:
+                continue
+            dias = (prazo - hoje).days
+            if status == "ATRASADO":
+                situacao = "Atrasada"
+            elif 0 <= dias <= 14:
+                situacao = "Prazo próximo"
+            else:
+                continue
+            acoes.append(
+                {
+                    "CN": _formatar_identificador_cn(registro["numero_cn"]),
+                    "Etapa": etapa["etapa"],
+                    "Situação": situacao,
+                    "Prazo": prazo,
+                    "Dias": abs(dias) if situacao == "Atrasada" else dias,
+                    "Responsável": etapa.get("responsavel_email") or "—",
+                    "Criticidade": registro.get("criticidade") or "—",
+                }
+            )
+    return pd.DataFrame(acoes).sort_values(
+        ["Situação", "Dias", "Prazo"],
+        ascending=[True, False, True],
+        kind="stable",
+        ignore_index=True,
+    ) if acoes else pd.DataFrame(
+        columns=[
+            "CN", "Etapa", "Situação", "Prazo", "Dias",
+            "Responsável", "Criticidade",
+        ]
+    )
+
+
 def _gerar_dashboard(dataframe: pd.DataFrame) -> None:
     st.subheader("Dashboard executivo")
     if dataframe.empty:
         st.info("Cadastre uma CN ou importe a planilha para iniciar o acompanhamento.")
         return
+    filtros = st.columns(3)
+    familia_selecionada = filtros[0].selectbox(
+        "Família",
+        ["Todas", *sorted(dataframe["familia"].fillna("Não informada").astype(str).unique())],
+        key="dashboard_cns_familia",
+    )
+    status_selecionado = filtros[1].selectbox(
+        "Status",
+        ["Todos", "IMPLEMENTADO", "PROGRAMADO", "ATRASADO", "OUTROS"],
+        key="dashboard_cns_status",
+    )
+    criticidade_selecionada = filtros[2].selectbox(
+        "Criticidade",
+        ["Todas", *sorted(dataframe["criticidade"].fillna("Não informada").astype(str).unique())],
+        key="dashboard_cns_criticidade",
+    )
+    dataframe = dataframe.copy()
+    if familia_selecionada != "Todas":
+        dataframe = dataframe[
+            dataframe["familia"].fillna("Não informada").astype(str)
+            == familia_selecionada
+        ]
+    if status_selecionado != "Todos":
+        status_normalizado = dataframe["status"].map(_normalizar_status_visual)
+        dataframe = dataframe[
+            ~status_normalizado.isin(("IMPLEMENTADO", "PROGRAMADO", "ATRASADO"))
+            if status_selecionado == "OUTROS"
+            else status_normalizado == status_selecionado
+        ]
+    if criticidade_selecionada != "Todas":
+        dataframe = dataframe[
+            dataframe["criticidade"].fillna("Não informada").astype(str)
+            == criticidade_selecionada
+        ]
+    if dataframe.empty:
+        st.info("Nenhuma CN corresponde aos filtros selecionados.")
+        return
+    st.caption(f"Indicadores calculados para {len(dataframe)} CN(s) filtrada(s).")
     indicadores = _indicadores_dashboard(dataframe)
     kpis = (
         ("Total CNs", indicadores["total"]),
@@ -411,6 +523,20 @@ def _gerar_dashboard(dataframe: pd.DataFrame) -> None:
     )
 
     registros = dataframe.to_dict("records")
+    st.subheader("Atenção prioritária")
+    acoes = _acoes_prioritarias(dataframe)
+    if acoes.empty:
+        st.success("Nenhuma etapa atrasada ou próxima do prazo nos próximos 14 dias.")
+    else:
+        st.dataframe(
+            acoes.head(10),
+            hide_index=True,
+            use_container_width=True,
+            column_config={
+                "Prazo": st.column_config.DateColumn("Prazo", format="DD/MM/YYYY"),
+                "Dias": st.column_config.NumberColumn("Dias", format="%d"),
+            },
+        )
     etapas_atrasadas = [
         {
             "CN": _formatar_identificador_cn(registro["numero_cn"]),
@@ -504,6 +630,7 @@ def _gerar_dashboard(dataframe: pd.DataFrame) -> None:
 
 def _dados_gantt_cns(dataframe: pd.DataFrame, ano: int) -> pd.DataFrame:
     tarefas: list[dict[str, Any]] = []
+    etapa_ordem = {etapa: indice for indice, etapa in enumerate(ETAPAS_CN)}
     for registro in dataframe.to_dict("records"):
         etapas_por_nome = {
             etapa["etapa"]: etapa for etapa in registro.get("etapas") or []
@@ -537,6 +664,7 @@ def _dados_gantt_cns(dataframe: pd.DataFrame, ano: int) -> pd.DataFrame:
                             "Família": registro.get("familia") or "—",
                             "Responsável": etapa.get("responsavel_email") or "—",
                             "Status": etapa.get("status_calculado") or "PENDENTE",
+                            "Ordem etapa": etapa_ordem.get(nome_etapa, 999),
                         }
                     )
                 data_anterior = prazo
@@ -550,9 +678,11 @@ def _dados_gantt_cns(dataframe: pd.DataFrame, ano: int) -> pd.DataFrame:
         "Família",
         "Responsável",
         "Status",
+        "Ordem etapa",
     )
     return pd.DataFrame(tarefas, columns=colunas).sort_values(
-        ["Prazo", "CN", "Etapa"],
+        ["CN", "Ordem etapa", "Prazo"],
+        kind="stable",
         ignore_index=True,
     )
 
@@ -583,39 +713,88 @@ def _render_gantt_anual(dataframe: pd.DataFrame) -> None:
         st.info(f"Não há etapas com prazo planejado em {ano}.")
         return
 
-    col_filtro, col_indicador = st.columns([2, 3])
-    pesquisa = col_filtro.text_input(
+    col_pesquisa, col_familia, col_etapa, col_status = st.columns(4)
+    pesquisa = col_pesquisa.text_input(
         "Filtrar CN",
         placeholder="Digite o número da CN",
         key="gantt_cns_pesquisa",
     ).strip().casefold()
-    status_opcoes = ["Todos", *sorted(tarefas["Status"].dropna().unique())]
-    status = col_filtro.selectbox(
+    familia = col_familia.selectbox(
+        "Família",
+        ["Todas", *sorted(tarefas["Família"].dropna().unique())],
+        key="gantt_cns_familia",
+    )
+    etapa = col_etapa.selectbox(
+        "Etapa",
+        ["Todas", *[nome for nome in ETAPAS_CN if nome in set(tarefas["Etapa"])]],
+        key="gantt_cns_etapa",
+    )
+    status_opcoes = ["Todos", "ATRASADO", "EM ANDAMENTO", "PENDENTE", "CONCLUÍDO"]
+    status = col_status.selectbox(
         "Status das etapas",
         status_opcoes,
+        format_func=lambda valor: (
+            "Todos" if valor == "Todos" else formatar_status(valor)
+        ),
         key="gantt_cns_status",
     )
+
     if pesquisa:
         tarefas = tarefas[
             tarefas["CN"].str.casefold().str.contains(pesquisa, regex=False)
         ]
+    if familia != "Todas":
+        tarefas = tarefas[tarefas["Família"] == familia]
+    if etapa != "Todas":
+        tarefas = tarefas[tarefas["Etapa"] == etapa]
     if status != "Todos":
         tarefas = tarefas[tarefas["Status"] == status]
-    col_indicador.metric(
-        "Etapas no cronograma",
-        len(tarefas),
-        f"{tarefas['CN'].nunique()} CN(s)" if not tarefas.empty else "Nenhuma CN",
-    )
+
     if tarefas.empty:
         st.info("Nenhuma etapa corresponde aos filtros selecionados.")
         return
 
+    hoje = date.today()
+    atrasadas = int((tarefas["Status"] == "ATRASADO").sum())
+    proximos_30_dias = int(
+        (
+            tarefas["Conclusão real"].isna()
+            & tarefas["Prazo"].between(hoje, hoje + timedelta(days=30))
+        ).sum()
+    )
+    c1, c2, c3, c4 = st.columns(4)
+    c1.metric("CNs no período", tarefas["CN"].nunique())
+    c2.metric("Etapas visíveis", len(tarefas))
+    c3.metric("Etapas atrasadas", atrasadas)
+    c4.metric("Prazo nos próximos 30 dias", proximos_30_dias)
 
     st.caption(
-        "Cada barra mostra a janela entre a data de criação (ou o prazo da etapa "
-        "anterior) e o prazo planejado desta etapa. O losango marca a conclusão real."
+        "Cada barra representa a janela entre o cadastro (ou o prazo anterior) e o "
+        "prazo planejado da etapa. Losango amarelo indica conclusão real; barras vermelhas, atrasos."
     )
     st.plotly_chart(_figura_gantt_cns(tarefas, ano), use_container_width=True)
+
+    tabela = tarefas.copy()
+
+    def calcular_dias_atraso(linha: pd.Series) -> int:
+        conclusao = linha["Conclusão real"]
+        if not pd.isna(conclusao):
+            return max(0, (conclusao - linha["Prazo"]).days)
+        if linha["Prazo"] < hoje:
+            return (hoje - linha["Prazo"]).days
+        return 0
+
+    tabela["Dias de atraso"] = tabela.apply(calcular_dias_atraso, axis=1)
+    st.dataframe(
+        tabela[
+            [
+                "CN", "Etapa", "Família", "Responsável", "Status",
+                "Início", "Prazo", "Conclusão real", "Dias de atraso",
+            ]
+        ].sort_values(["CN", "Ordem etapa", "Prazo"]),
+        use_container_width=True,
+        hide_index=True,
+    )
 
 
 def _figura_gantt_cns(tarefas: pd.DataFrame, ano: int) -> go.Figure:
@@ -625,12 +804,7 @@ def _figura_gantt_cns(tarefas: pd.DataFrame, ano: int) -> go.Figure:
         x_end="Prazo",
         y="Atividade",
         color="Status",
-        color_discrete_map={
-            "CONCLUÍDO": "#36a269",
-            "EM ANDAMENTO": "#e5a33d",
-            "PENDENTE": "#4da3ff",
-            "ATRASADO": "#e05252",
-        },
+        color_discrete_map=STATUS_CORES,
         hover_data={
             "CN": True,
             "Etapa": True,
@@ -665,6 +839,7 @@ def _figura_gantt_cns(tarefas: pd.DataFrame, ano: int) -> go.Figure:
                 ),
             )
         )
+    categorias = tarefas.sort_values(["CN", "Ordem etapa", "Prazo"])["Atividade"].drop_duplicates().tolist()
     figura.update_layout(
         paper_bgcolor="rgba(0,0,0,0)",
         plot_bgcolor="rgba(0,0,0,0)",
@@ -674,7 +849,18 @@ def _figura_gantt_cns(tarefas: pd.DataFrame, ano: int) -> go.Figure:
         legend_title_text="Situação",
         xaxis_title="Data",
         yaxis_title=None,
+        hovermode="closest",
     )
+    hoje = date.today()
+    if date(ano, 1, 1) <= hoje <= date(ano, 12, 31):
+        figura.add_vline(
+            x=hoje.isoformat(),
+            line_width=2,
+            line_dash="dot",
+            line_color="#f8fafc",
+            annotation_text="Hoje",
+            annotation_position="top left",
+        )
     figura.update_xaxes(
         range=[date(ano, 1, 1), date(ano + 1, 1, 1)],
         dtick="M1",
@@ -682,7 +868,7 @@ def _figura_gantt_cns(tarefas: pd.DataFrame, ano: int) -> go.Figure:
         showgrid=True,
         gridcolor="rgba(148,163,184,.2)",
     )
-    figura.update_yaxes(autorange="reversed")
+    figura.update_yaxes(categoryorder="array", categoryarray=categorias, autorange="reversed")
     return figura
 
 
@@ -747,6 +933,9 @@ def _filtrar_cns(dataframe: pd.DataFrame) -> pd.DataFrame:
     status = controles[0].selectbox(
         "Status",
         ["Todos", "PROGRAMADO", "IMPLEMENTADO", "ATRASADO"],
+        format_func=lambda valor: (
+            "Todos" if valor == "Todos" else formatar_status(valor)
+        ),
         key="filtro_cns_status",
     )
     if status != "Todos":
@@ -773,11 +962,6 @@ def _filtrar_cns(dataframe: pd.DataFrame) -> pd.DataFrame:
 
 
 def _dataframe_exibicao(dataframe: pd.DataFrame) -> pd.DataFrame:
-    status_icon = {
-        "IMPLEMENTADO": "🟢 Implementado",
-        "PROGRAMADO": "🟡 Programado",
-        "ATRASADO": "🔴 Atrasado",
-    }
     responsaveis = st.session_state.get("_responsaveis_cns_nomes", {})
     return pd.DataFrame(
         {
@@ -785,8 +969,9 @@ def _dataframe_exibicao(dataframe: pd.DataFrame) -> pd.DataFrame:
             "Descrição": dataframe["descricao"],
             "Família": dataframe["familia"],
             "Status": dataframe["status"].map(
-                lambda valor: status_icon.get(
-                    _normalizar_status_visual(valor), _valor_texto(valor)
+                lambda valor: formatar_status(
+                    _normalizar_status_visual(valor),
+                    incluir_icone=True,
                 )
             ),
             "Responsável": dataframe["responsavel_email"].map(
@@ -840,7 +1025,7 @@ def _tela_cadastro(
     responsaveis: pd.DataFrame,
     referencias: dict[str, Any],
 ) -> None:
-    st.subheader("Cadastrar CN")
+    st.subheader("Criar nova CN")
     if responsaveis.empty:
         st.warning("Cadastre um responsável ativo antes de criar uma CN.")
         return
@@ -945,6 +1130,7 @@ def _tela_importacao(usuario: dict[str, Any], responsaveis: pd.DataFrame) -> Non
     arquivo = st.file_uploader(
         "Selecione a planilha Controle de CN's 2026 (.xlsm ou .xlsx)",
         type=["xlsm", "xlsx"],
+        max_upload_size=MAX_SPREADSHEET_FILE_MB,
         key="importar_planilha_cns",
     )
     if arquivo is None:
@@ -1134,6 +1320,7 @@ def _tela_reimportar_base_cns(
     arquivo = st.file_uploader(
         "Planilha base de CN's (.xlsm ou .xlsx)",
         type=["xlsm", "xlsx"],
+        max_upload_size=MAX_SPREADSHEET_FILE_MB,
         key="reimportar_base_planilha_cns",
     )
     if arquivo is None:
@@ -1584,94 +1771,257 @@ def _tela_auditoria(
         st.error("Seu perfil não tem permissão para acessar a Auditoria CN.")
         return
     st.subheader("📜 Auditoria CN")
+    chave_paginacao = (
+        "pagina_auditoria_cn_admin"
+        if somente_administrador
+        else "pagina_auditoria_cn"
+    )
+    filtro_cols = st.columns(4)
+    busca_cn = filtro_cols[0].text_input(
+        "CN",
+        placeholder="Número ou código",
+        key=f"{chave_paginacao}_busca_cn",
+    ).strip()
+    busca_usuario = filtro_cols[1].text_input(
+        "Usuário",
+        placeholder="E-mail ou nome",
+        key=f"{chave_paginacao}_busca_usuario",
+    ).strip()
+    busca_campo = filtro_cols[2].text_input(
+        "Campo",
+        placeholder="Campo alterado",
+        key=f"{chave_paginacao}_busca_campo",
+    ).strip()
+    busca_tipo = filtro_cols[3].text_input(
+        "Tipo de alteração",
+        placeholder="Ex.: alteração de datas",
+        key=f"{chave_paginacao}_busca_tipo",
+    ).strip()
+    periodo = st.date_input(
+        "Período",
+        value=(date.today().replace(day=1), date.today()),
+        key=f"{chave_paginacao}_periodo",
+    )
+    data_inicio = data_fim = None
+    if isinstance(periodo, (tuple, list)) and len(periodo) == 2:
+        data_inicio, data_fim = periodo
+    estado_filtros = (
+        busca_cn,
+        busca_usuario,
+        busca_campo,
+        busca_tipo,
+        data_inicio,
+        data_fim,
+    )
+    chave_filtros = f"{chave_paginacao}_filtros_aplicados"
+    if st.session_state.get(chave_filtros) != estado_filtros:
+        st.session_state[chave_paginacao] = 1
+        st.session_state[chave_filtros] = estado_filtros
+    limite, deslocamento = parametros_paginacao(chave_paginacao)
     try:
         auditoria = (
-            carregar_auditoria_administracao(usuario["email"])
-            if somente_administrador
-            else carregar_auditoria()
-        )
-    except SQLAlchemyError as erro:
-        logger.exception("Falha ao consultar auditoria das CNs.")
-        st.error(f"Não foi possível carregar a auditoria: {erro}")
-        return
-    if not auditoria.empty:
-        filtros = st.columns(4)
-        for controle, campo in zip(filtros, ("CN", "Usuário", "Campo", "Tipo Alteração")):
-            valores = sorted(auditoria[campo].dropna().astype(str).unique())
-            selecionado = controle.selectbox(
-                campo,
-                ["Todos", *valores],
-                key=f"filtro_auditoria_cn_{campo}",
+            carregar_auditoria_administracao(
+                usuario["email"],
+                limite=limite,
+                deslocamento=deslocamento,
+                busca_cn=busca_cn,
+                busca_usuario=busca_usuario,
+                busca_campo=busca_campo,
+                busca_tipo=busca_tipo,
+                data_inicio=data_inicio,
+                data_fim=data_fim,
             )
-            if selecionado != "Todos":
-                auditoria = auditoria[auditoria[campo].astype(str) == selecionado]
-        periodo = st.date_input(
-            "Período",
-            value=(date.today().replace(day=1), date.today()),
-            key="periodo_auditoria_cns",
+            if somente_administrador
+            else carregar_auditoria(
+                limite=limite,
+                deslocamento=deslocamento,
+                usuario=usuario["email"],
+                busca_cn=busca_cn,
+                busca_usuario=busca_usuario,
+                busca_campo=busca_campo,
+                busca_tipo=busca_tipo,
+                data_inicio=data_inicio,
+                data_fim=data_fim,
+            )
         )
-        if isinstance(periodo, tuple) and len(periodo) == 2:
-            datas = pd.to_datetime(auditoria["Data/Hora"], errors="coerce")
-            auditoria = auditoria[
-                datas.dt.date.between(periodo[0], periodo[1])
-            ]
-    st.dataframe(auditoria, hide_index=True, use_container_width=True)
-    e1, e2 = st.columns(2)
-    e1.download_button(
-        "Exportar Excel",
-        exportar_dataframe_excel(auditoria, "Auditoria CN"),
-        "auditoria_cns.xlsx",
-        "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-        key="exportar_auditoria_cns_excel",
+    except (SQLAlchemyError, PermissionError) as erro:
+        exibir_erro_operacao(
+            logger,
+            "Falha ao consultar auditoria das CNs.",
+            "Não foi possível carregar a auditoria",
+            erro,
+        )
+        return
+    auditoria, tem_proxima = separar_pagina(auditoria)
+    auditoria["Data/Hora"] = auditoria["Data/Hora"].map(
+        _formatar_data_hora_local
     )
-    e2.download_button(
-        "Exportar CSV",
-        exportar_dataframe_csv(auditoria),
-        "auditoria_cns.csv",
-        "text/csv",
-        key="exportar_auditoria_cns_csv",
+    auditoria["Alteração"] = auditoria.apply(
+        lambda linha: (
+            f"{_valor_texto(linha['Valor Antigo']) or '—'}"
+            f" → {_valor_texto(linha['Valor Novo']) or '—'}"
+        ),
+        axis=1,
     )
+    contexto_exportacao: dict[str, Any] = {
+        "Origem": "Auditoria CN",
+        "Página": st.session_state[chave_paginacao],
+        "Período": (
+            f"{data_inicio.isoformat()} a {data_fim.isoformat()}"
+            if data_inicio and data_fim
+            else "Não aplicado"
+        ),
+        "CN": busca_cn or "Todas",
+        "Usuário": busca_usuario or "Todos",
+        "Campo": busca_campo or "Todos",
+        "Tipo de alteração": busca_tipo or "Todos",
+    }
+    st.caption(
+        "A auditoria registra quem alterou cada CN, quando, qual campo mudou "
+        "e os valores anterior e atualizado. Os filtros são aplicados no banco."
+    )
+    if auditoria.empty:
+        st.info("Não há alterações no período com os filtros selecionados.")
+    else:
+        st.dataframe(
+            auditoria[
+                [
+                    "Data/Hora",
+                    "Usuário",
+                    "CN",
+                    "Campo",
+                    "Alteração",
+                    "Tipo Alteração",
+                    "Detalhe",
+                ]
+            ],
+            hide_index=True,
+            use_container_width=True,
+            column_config={
+                "Alteração": st.column_config.TextColumn(
+                    "Valor anterior → valor atualizado",
+                    width="large",
+                )
+            },
+        )
+    exibir_controles_paginacao(chave_paginacao, tem_proxima)
+    try:
+        arquivo_excel = exportar_dataframe_excel(
+            auditoria,
+            "Auditoria CN",
+            contexto_exportacao,
+        )
+        arquivo_csv = exportar_dataframe_csv(auditoria, contexto_exportacao)
+    except (OSError, TypeError, ValueError) as erro:
+        exibir_erro_operacao(
+            logger,
+            "Falha ao exportar auditoria das CNs.",
+            "Não foi possível gerar os arquivos de exportação",
+            erro,
+        )
+    else:
+        e1, e2 = st.columns(2)
+        e1.download_button(
+            "Exportar Excel",
+            arquivo_excel,
+            "auditoria_cns.xlsx",
+            "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+            key="exportar_auditoria_cns_excel",
+        )
+        e2.download_button(
+            "Exportar CSV",
+            arquivo_csv,
+            "auditoria_cns.csv",
+            "text/csv",
+            key="exportar_auditoria_cns_csv",
+        )
 
 
 def _tela_notificacoes(usuario: dict[str, Any]) -> None:
     st.subheader("Central de notificações")
-    try:
-        notificacoes = carregar_notificacoes(usuario["email"])
-    except SQLAlchemyError as erro:
-        logger.exception("Falha ao carregar notificações das CNs.")
-        st.error(f"Não foi possível carregar as notificações: {erro}")
-        return
-    if notificacoes.empty:
-        st.info("Não há notificações para este usuário.")
-        return
-    st.dataframe(
-        notificacoes[["Tipo", "CN", "Notificação", "Data/Hora", "Lida"]],
-        hide_index=True,
-        use_container_width=True,
+    chave_paginacao = "pagina_notificacoes_cn"
+    filtro_colunas = st.columns([1, 2])
+    filtro_leitura = filtro_colunas[0].selectbox(
+        "Situação",
+        ["Todas", "Não lidas", "Lidas"],
+        key="filtro_leitura_notificacoes_cn",
     )
+    busca = filtro_colunas[1].text_input(
+        "Buscar",
+        placeholder="Tipo, número da CN ou texto da notificação",
+        key="busca_notificacoes_cn",
+    ).strip()
+    lida = {
+        "Todas": None,
+        "Não lidas": False,
+        "Lidas": True,
+    }[filtro_leitura]
+    estado_filtros = (lida, busca)
+    chave_filtros = f"{chave_paginacao}_filtros_aplicados"
+    if st.session_state.get(chave_filtros) != estado_filtros:
+        st.session_state[chave_paginacao] = 1
+        st.session_state[chave_filtros] = estado_filtros
+    limite, deslocamento = parametros_paginacao(chave_paginacao)
+    try:
+        notificacoes = carregar_notificacoes(
+            usuario["email"],
+            limite=limite,
+            deslocamento=deslocamento,
+            usuario=usuario["email"],
+            lida=lida,
+            busca=busca,
+        )
+    except (SQLAlchemyError, PermissionError) as erro:
+        exibir_erro_operacao(
+            logger,
+            "Falha ao carregar notificações das CNs.",
+            "Não foi possível carregar as notificações",
+            erro,
+        )
+        return
+    notificacoes, tem_proxima = separar_pagina(notificacoes)
+    if notificacoes.empty:
+        st.info("Não há notificações que correspondam aos filtros selecionados.")
+        exibir_controles_paginacao(chave_paginacao, False)
+        return
     nao_lidas = notificacoes[notificacoes["Lida"] == 0]
-    if not nao_lidas.empty:
-        opcoes = {
-            f"{linha.Tipo} · CN {linha.CN} · {linha.Notificação}": int(linha.id)
-            for linha in nao_lidas.itertuples(index=False)
-        }
-        escolhido = st.selectbox("Marcar como lida", list(opcoes), key="notificacao_cns_lida")
-        if st.button("Marcar notificação como lida", key="marcar_notificacao_cns_lida"):
-            try:
-                marcar_notificacao_lida(opcoes[escolhido], usuario["email"])
-            except SQLAlchemyError as erro:
-                logger.exception("Falha ao marcar notificação como lida.")
-                st.error(f"Não foi possível atualizar a notificação: {erro}")
-            else:
-                st.rerun()
+    metricas = st.columns(3)
+    metricas[0].metric("Notificações nesta página", len(notificacoes))
+    metricas[1].metric("Não lidas nesta página", len(nao_lidas))
+    metricas[2].metric("Lidas nesta página", len(notificacoes) - len(nao_lidas))
+    for linha in notificacoes.to_dict("records"):
+        with st.container(border=True):
+            estado, conteudo, horario, acao = st.columns([1.2, 4, 1.6, 1.2])
+            estado.markdown(
+                "**🔵 Não lida**" if not linha["Lida"] else "**✓ Lida**"
+            )
+            conteudo.markdown(f"**{linha['Tipo']} · CN {linha['CN']}**")
+            conteudo.write(linha["Notificação"])
+            horario.caption(_formatar_data_hora_local(linha["Data/Hora"]))
+            if not linha["Lida"] and acao.button(
+                "Marcar lida",
+                key=f"marcar_notificacao_cn_{linha['id']}",
+                use_container_width=True,
+            ):
+                try:
+                    marcar_notificacao_lida(
+                        int(linha["id"]),
+                        usuario["email"],
+                    )
+                except (SQLAlchemyError, PermissionError) as erro:
+                    logger.exception("Falha ao marcar notificação como lida.")
+                    st.error(f"Não foi possível atualizar a notificação: {erro}")
+                else:
+                    st.rerun()
+    exibir_controles_paginacao(chave_paginacao, tem_proxima)
 
 
 def _tela_responsaveis_administracao(usuario: dict[str, Any]) -> None:
     st.subheader("Gestão de responsáveis")
     try:
         responsaveis = listar_responsaveis_administracao(usuario["email"])
-        usuarios = listar_usuarios("ATIVO")
-    except SQLAlchemyError as erro:
+        usuarios = listar_usuarios(usuario["email"], "ATIVO")
+    except (SQLAlchemyError, PermissionError) as erro:
         logger.exception("Falha ao carregar administração de responsáveis CN.")
         st.error(f"Não foi possível carregar os responsáveis: {erro}")
         return
@@ -1865,16 +2215,28 @@ def render_administracao_cadastros_mestres(
 
 def _tela_notificacoes_administracao(usuario: dict[str, Any]) -> None:
     st.subheader("Central de notificações CN")
+    chave_paginacao = "pagina_notificacoes_cn_administracao"
+    limite, deslocamento = parametros_paginacao(chave_paginacao)
     try:
-        notificacoes = carregar_todas_notificacoes_administracao(usuario["email"])
+        notificacoes = carregar_todas_notificacoes_administracao(
+            usuario["email"],
+            limite=limite,
+            deslocamento=deslocamento,
+        )
     except (PermissionError, SQLAlchemyError) as erro:
         logger.exception("Falha ao carregar notificações na Administração CN's.")
         st.error(f"Não foi possível carregar as notificações: {erro}")
         return
+    notificacoes, tem_proxima = separar_pagina(notificacoes)
     if notificacoes.empty:
         st.info("Não há notificações registradas.")
+        exibir_controles_paginacao(chave_paginacao, False)
         return
+    notificacoes["Data/Hora"] = notificacoes["Data/Hora"].map(
+        _formatar_data_hora_local
+    )
     st.dataframe(notificacoes, hide_index=True, use_container_width=True)
+    exibir_controles_paginacao(chave_paginacao, tem_proxima)
 
 
 def _tela_limpeza_importacoes(
@@ -1938,7 +2300,7 @@ def _tela_registros_administracao(
     responsaveis: pd.DataFrame,
     dataframe: pd.DataFrame,
 ) -> None:
-    st.subheader("Gerenciar registros CN")
+    st.subheader("Gerenciar CNs existentes")
     if dataframe.empty:
         st.info("Não há CNs cadastradas.")
         return
@@ -2009,11 +2371,7 @@ def _tela_registros_administracao(
     _render_detalhe_cn(usuario, responsaveis, registro)
 
 
-def _tela_administracao_cns(
-    usuario: dict[str, Any],
-    responsaveis: pd.DataFrame,
-    dataframe: pd.DataFrame,
-) -> None:
+def _tela_administracao_cns(usuario: dict[str, Any]) -> None:
     if usuario["perfil"] != "ADMIN":
         st.error("Somente o perfil ADMIN pode acessar a Administração CN's.")
         return
@@ -2022,7 +2380,7 @@ def _tela_administracao_cns(
     menu = st.radio(
         "Seção administrativa",
         [
-            "Registros CN",
+            "Gerenciar CNs",
             "Limpar importações",
             "📦 Backup CN",
             "🔄 Reimportar Base",
@@ -2034,7 +2392,22 @@ def _tela_administracao_cns(
         key="menu_administracao_cns",
         label_visibility="collapsed",
     )
-    if menu == "Registros CN":
+    st.caption(f"Q-MAX › Gestão de CNs › Administração › {menu}")
+    precisa_dataframe = menu in {"Gerenciar CNs", "Limpar importações"}
+    precisa_responsaveis = menu in {"Gerenciar CNs", "🔄 Reimportar Base"}
+    try:
+        dataframe = carregar_cns() if precisa_dataframe else pd.DataFrame()
+        responsaveis = (
+            _garantir_responsavel_usuario(usuario)
+            if precisa_responsaveis
+            else pd.DataFrame()
+        )
+    except SQLAlchemyError as erro:
+        logger.exception("Falha ao carregar dados da Administração CN's.")
+        st.error(f"Não foi possível carregar os dados necessários: {erro}")
+        return
+
+    if menu == "Gerenciar CNs":
         _tela_registros_administracao(usuario, responsaveis, dataframe)
     elif menu == "Limpar importações":
         _tela_limpeza_importacoes(usuario, dataframe)
@@ -2052,6 +2425,14 @@ def _tela_administracao_cns(
 
 @st.fragment(run_every="60s")
 def _processar_escalonamentos_periodicamente() -> None:
+    agora = monotonic()
+    ultima_execucao = st.session_state.get("_ultima_execucao_escalonamento_cns")
+    if ultima_execucao is None:
+        st.session_state["_ultima_execucao_escalonamento_cns"] = agora
+        return
+    if agora - ultima_execucao < 60:
+        return
+    st.session_state["_ultima_execucao_escalonamento_cns"] = agora
     try:
         notificacoes_criadas = processar_notificacoes_cns()
     except SQLAlchemyError as erro:
@@ -2062,6 +2443,35 @@ def _processar_escalonamentos_periodicamente() -> None:
             st.toast(
                 f"{notificacoes_criadas} nova(s) notificação(ões) de CN disponível(is)."
             )
+
+
+def _garantir_responsavel_usuario(
+    usuario: dict[str, Any],
+    database_url: str | None = None,
+) -> pd.DataFrame:
+    responsaveis = carregar_responsaveis(database_url)
+    if usuario["perfil"] not in PAPEIS_AUDITORIA:
+        return responsaveis
+
+    emails_existentes = {
+        str(email).strip().casefold() for email in responsaveis["email"]
+    }
+    usuarios_ativos = listar_usuarios_para_responsaveis(usuario["email"])
+    novos_responsaveis = usuarios_ativos[
+        usuarios_ativos["perfil"].isin(PAPEIS_AUDITORIA)
+        & ~usuarios_ativos["email"].str.casefold().isin(emails_existentes)
+    ]
+    for candidato in novos_responsaveis.itertuples(index=False):
+        salvar_responsavel(
+            str(candidato.nome),
+            str(candidato.email),
+            "Não informado",
+            usuario["email"],
+            database_url,
+        )
+    if not novos_responsaveis.empty:
+        responsaveis = carregar_responsaveis(database_url)
+    return responsaveis
 
 
 def render_gestao_cns() -> None:
@@ -2080,19 +2490,6 @@ def render_gestao_cns() -> None:
     if sair.button("Sair", key="sair_gestao_cns", use_container_width=True):
         st.session_state.pop("_usuario_gestao_cns", None)
         st.rerun()
-    try:
-        dataframe = carregar_cns()
-        responsaveis = carregar_responsaveis()
-        referencias = carregar_referencias_cns()
-    except SQLAlchemyError as erro:
-        logger.exception("Falha ao inicializar a Gestão de CN's.")
-        st.error(f"Não foi possível carregar os dados das CNs: {erro}")
-        return
-    st.session_state["_responsaveis_cns_nomes"] = {
-        str(linha.email): str(linha.usuario)
-        for linha in responsaveis.itertuples(index=False)
-    }
-    _processar_escalonamentos_periodicamente()
     opcoes = [
         "Dashboard",
         "Acompanhamento",
@@ -2100,7 +2497,7 @@ def render_gestao_cns() -> None:
         "Notificações",
     ]
     if usuario["perfil"] in PAPEIS_AUDITORIA:
-        opcoes.extend(["Cadastrar CN", "Importar planilha", "📜 Auditoria CN"])
+        opcoes.extend(["Nova CN", "Importar planilha", "📜 Auditoria CN"])
     if usuario["perfil"] == "ADMIN":
         opcoes.append("⚙ Administração CN's")
     menu = st.radio(
@@ -2110,13 +2507,58 @@ def render_gestao_cns() -> None:
         key="menu_gestao_cns",
         label_visibility="collapsed",
     )
+    st.caption(f"Q-MAX › Gestão de CNs › {menu}")
+    _processar_escalonamentos_periodicamente()
+
+    precisa_dataframe = menu in {
+        "Dashboard",
+        "Acompanhamento",
+        "Gantt anual",
+    }
+    precisa_responsaveis = menu in {
+        "Acompanhamento",
+        "Nova CN",
+        "Importar planilha",
+    }
+    try:
+        dataframe = carregar_cns() if precisa_dataframe else pd.DataFrame()
+        responsaveis = (
+            _garantir_responsavel_usuario(usuario)
+            if precisa_responsaveis
+            else pd.DataFrame()
+        )
+        referencias = (
+            carregar_referencias_cns()
+            if menu == "Nova CN"
+            else {"linhas": []}
+        )
+    except SQLAlchemyError as erro:
+        logger.exception("Falha ao carregar os dados da Gestão de CN's.")
+        st.error(f"Não foi possível carregar os dados necessários: {erro}")
+        return
+
+    if precisa_responsaveis:
+        st.session_state["_responsaveis_cns_nomes"] = {
+            str(linha.email): str(linha.usuario)
+            for linha in responsaveis.itertuples(index=False)
+        }
+    if (precisa_dataframe or menu == "⚙ Administração CN's") and (
+        _engine().dialect.name == "sqlite"
+    ):
+        st.warning(
+            "O banco configurado é SQLite local. No Streamlit Cloud, os dados "
+            "podem desaparecer após reinicializações ou novos deploys. Configure "
+            "um banco PostgreSQL persistente em Manage app → Settings → Secrets, "
+            "usando a chave QMAX_CALIBRACAO_DATABASE_URL."
+        )
+
     if menu == "Dashboard":
         _gerar_dashboard(dataframe)
     elif menu == "Acompanhamento":
         _tela_acompanhamento(usuario, responsaveis, dataframe)
     elif menu == "Gantt anual":
         _render_gantt_anual(dataframe)
-    elif menu == "Cadastrar CN":
+    elif menu == "Nova CN":
         _tela_cadastro(usuario, responsaveis, referencias)
     elif menu == "Importar planilha":
         _tela_importacao(usuario, responsaveis)
@@ -2125,7 +2567,7 @@ def render_gestao_cns() -> None:
     elif menu == "📜 Auditoria CN":
         _tela_auditoria(usuario)
     elif menu == "⚙ Administração CN's":
-        _tela_administracao_cns(usuario, responsaveis, dataframe)
+        _tela_administracao_cns(usuario)
 
 
 __all__ = [

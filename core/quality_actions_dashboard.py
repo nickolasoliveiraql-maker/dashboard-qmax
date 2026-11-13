@@ -11,6 +11,7 @@ import plotly.graph_objects as go
 import streamlit as st
 
 from config.settings import MONTH_ORDER
+from core.dashboard_imports import validar_planilha_upload
 
 
 def normalizar_texto_dashboard(valor):
@@ -176,6 +177,7 @@ def ler_target_gerencia_excel(arquivo, hoje=None):
     if arquivo is None:
         raise ValueError("Selecione o arquivo Excel com a aba Target Gerência.")
 
+    validar_planilha_upload(arquivo)
     workbook = openpyxl.load_workbook(
         io.BytesIO(arquivo.getvalue()),
         read_only=True,

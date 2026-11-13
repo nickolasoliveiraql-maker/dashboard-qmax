@@ -1,5 +1,14 @@
 import unittest
 
+import pandas as pd
+
+from core.import_validation import (
+    relatorio_importacao,
+    validar_colunas_obrigatorias,
+    validar_duplicidade_colunas,
+    validar_valores_obrigatorios,
+)
+
 from core.home_navigation import (
     DESTINOS_VALIDOS,
     GRUPOS_FERRAMENTAS,
@@ -28,6 +37,16 @@ class AppUtilityTests(unittest.TestCase):
         self.assertTrue(
             {"grupo_confiabilidade", "grupo_calibracao"}.issubset(DESTINOS_VALIDOS)
         )
+
+    def test_import_validation_reports_missing_duplicate_and_empty_columns(self):
+        dataframe = pd.DataFrame([["A-1", None], [None, "x"]], columns=["Status", "Status"])
+        problemas = validar_duplicidade_colunas(dataframe)
+        problemas += validar_colunas_obrigatorias(dataframe, ["Prazo"])
+        problemas += validar_valores_obrigatorios(dataframe, ["Status"])
+        relatorio = relatorio_importacao(problemas)
+        self.assertEqual(len(relatorio), 3)
+        self.assertIn("Cabeçalho duplicado", relatorio["Problema"].tolist())
+        self.assertIn("Coluna obrigatória ausente", relatorio["Problema"].tolist())
 
 
 if __name__ == "__main__":

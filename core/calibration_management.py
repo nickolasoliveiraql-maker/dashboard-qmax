@@ -23,7 +23,20 @@ from pypdf.generic import (
 )
 from sqlalchemy.exc import SQLAlchemyError
 
+from config.settings import MAX_SPREADSHEET_FILE_MB
 from core.authentication import render_autenticacao
+from core.dashboard_imports import validar_planilha_conteudo
+from core.ui_feedback import (
+    STATUS_CORES,
+    confirmar_acao_sensivel,
+    exibir_erro_operacao,
+    formatar_status,
+)
+from core.pagination import (
+    exibir_controles_paginacao,
+    parametros_paginacao,
+    separar_pagina,
+)
 from database.calibration_store import (
     PAPEIS_AUDITORIA,
     PERFIS_USUARIO,
@@ -115,10 +128,7 @@ ROTULOS_COLUNAS = {
 STATUS_CALIBRACAO = ("VENCIDO", "A VENCER", "NO PRAZO", "SEM PRÓXIMA CALIBRAÇÃO")
 STATUS_INATIVOS = {"RETIRADO DE USO", "EXTRAVIADO"}
 CORES_STATUS_CALIBRACAO = {
-    "VENCIDO": "#e74c3c",
-    "A VENCER": "#f39c12",
-    "NO PRAZO": "#2ecc71",
-    "SEM PRÓXIMA CALIBRAÇÃO": "#95a5a6",
+    status: STATUS_CORES[status] for status in STATUS_CALIBRACAO
 }
 PALETA_GRAFICOS_CALIBRACAO = (
     "#e99a2b",
@@ -223,7 +233,12 @@ def _data_calibracao(valor: Any, epoch: datetime) -> date | None:
         texto = valor.strip()
         if not texto:
             return None
-        convertido = pd.to_datetime(texto, dayfirst=True, errors="coerce")
+        formato_iso = re.match(r"^\d{4}-\d{2}-\d{2}(?:$|[T ])", texto)
+        convertido = pd.to_datetime(
+            texto,
+            dayfirst=formato_iso is None,
+            errors="coerce",
+        )
         if pd.isna(convertido):
             return None
         return convertido.date()
@@ -387,6 +402,7 @@ def _ler_aba_cal(workbook: Any) -> pd.DataFrame:
 
 @st.cache_data(show_spinner=False)
 def _carregar_calibracao_cache(conteudo: bytes) -> pd.DataFrame:
+    validar_planilha_conteudo(conteudo, "calibracao.xlsx")
     with warnings.catch_warnings(record=True) as avisos:
         warnings.simplefilter("always", UserWarning)
         workbook = openpyxl.load_workbook(
@@ -612,6 +628,9 @@ def _filtrar_equipamentos(dataframe: pd.DataFrame, prefixo: str) -> pd.DataFrame
     filtro_status_cal = segunda_linha[0].selectbox(
         "Status Calibração",
         ["Todos", *STATUS_CALIBRACAO],
+        format_func=lambda status: (
+            "Todos" if status == "Todos" else formatar_status(status)
+        ),
         key=f"{prefixo}_status_cal",
     )
     status_equipamentos = sorted(
@@ -658,32 +677,27 @@ def _filtrar_equipamentos(dataframe: pd.DataFrame, prefixo: str) -> pd.DataFrame
     return filtrado
 
 
-def exportar_excel_calibracao(dataframe: pd.DataFrame, nome_aba: str = "Calibracao") -> bytes:
-    buffer = BytesIO()
-    with pd.ExcelWriter(buffer, engine="openpyxl") as escritor:
-        dataframe.drop(columns=["Código Normalizado"], errors="ignore").to_excel(
-            escritor,
-            index=False,
-            sheet_name=nome_aba[:31],
-        )
-        worksheet = escritor.sheets[nome_aba[:31]]
-        worksheet.freeze_panes = "A2"
-        worksheet.auto_filter.ref = worksheet.dimensions
-        for coluna in worksheet.columns:
-            letra = coluna[0].column_letter
-            largura = max(
-                (len(str(celula.value or "")) for celula in coluna),
-                default=10,
-            )
-            worksheet.column_dimensions[letra].width = min(max(largura + 2, 12), 48)
-    return buffer.getvalue()
+def exportar_excel_calibracao(
+    dataframe: pd.DataFrame,
+    nome_aba: str = "Calibracao",
+    contexto: dict[str, Any] | None = None,
+) -> bytes:
+    return exportar_dataframe_excel(
+        dataframe.drop(columns=["Código Normalizado"], errors="ignore"),
+        nome_aba,
+        contexto=contexto,
+        ajustar_largura=True,
+    )
 
 
-def _exportar_csv_calibracao(dataframe: pd.DataFrame) -> bytes:
-    return dataframe.drop(
-        columns=["Código Normalizado"],
-        errors="ignore",
-    ).to_csv(index=False).encode("utf-8-sig")
+def _exportar_csv_calibracao(
+    dataframe: pd.DataFrame,
+    contexto: dict[str, Any] | None = None,
+) -> bytes:
+    return exportar_dataframe_csv(
+        dataframe.drop(columns=["Código Normalizado"], errors="ignore"),
+        contexto=contexto,
+    )
 
 
 def _texto_pdf(texto: Any) -> str:
@@ -781,7 +795,11 @@ def gerar_alertas_calibracao(dataframe: pd.DataFrame) -> None:
         )
         st.download_button(
             f"Exportar {titulo}",
-            exportar_excel_calibracao(grupo, "Alertas"),
+            exportar_excel_calibracao(
+                grupo,
+                "Alertas",
+                {"Categoria": titulo},
+            ),
             file_name=f"alertas_{titulo.split()[-1].lower()}.xlsx",
             mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
             key=f"exportar_alerta_{titulo}",
@@ -796,6 +814,7 @@ def gerar_relatorio_calibracao(dataframe: pd.DataFrame) -> None:
         key="filtro_relatorio_cal",
     )
     filtrado = dataframe.copy()
+    contexto_relatorio: dict[str, Any] = {"Filtro": criterio}
     if criterio in {"Vencidos", "A Vencer", "No Prazo"}:
         filtrado = _filtrar_status_relatorio(filtrado, criterio)
     elif criterio == "Por Setor":
@@ -807,6 +826,7 @@ def gerar_relatorio_calibracao(dataframe: pd.DataFrame) -> None:
         filtrado = filtrado[
             filtrado["Setor"].astype(str).replace("", "Não Definido") == setor
         ]
+        contexto_relatorio["Setor"] = setor
     elif criterio == "Por Fabricante":
         fabricante = st.selectbox(
             "Fabricante",
@@ -817,29 +837,39 @@ def gerar_relatorio_calibracao(dataframe: pd.DataFrame) -> None:
             filtrado["Fabricante"].astype(str).replace("", "Não Definido")
             == fabricante
         ]
+        contexto_relatorio["Fabricante"] = fabricante
 
     relatorio = filtrado.reindex(columns=CAMPOS_RELATORIO_CAL)
     if st.button("GERAR REPORT CAL", type="primary", key="gerar_report_cal"):
         st.session_state["_relatorio_cal_gerado"] = relatorio.copy()
+        st.session_state["_relatorio_cal_contexto"] = contexto_relatorio.copy()
 
     if "_relatorio_cal_gerado" not in st.session_state:
         st.caption("Selecione um filtro e gere o relatório para habilitar as exportações.")
         return
 
     resultado = st.session_state["_relatorio_cal_gerado"]
+    contexto_exportacao = st.session_state.get(
+        "_relatorio_cal_contexto",
+        contexto_relatorio,
+    )
     st.caption(f"Relatório pronto: {len(resultado)} registro(s).")
     st.dataframe(resultado, hide_index=True, use_container_width=True)
     downloads = st.columns(3)
     downloads[0].download_button(
         "Excel",
-        exportar_excel_calibracao(resultado, "Report CAL"),
+        exportar_excel_calibracao(
+            resultado,
+            "Report CAL",
+            contexto_exportacao,
+        ),
         "report_cal.xlsx",
         "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
         key="download_report_cal_excel",
     )
     downloads[1].download_button(
         "CSV",
-        _exportar_csv_calibracao(resultado),
+        _exportar_csv_calibracao(resultado, contexto_exportacao),
         "report_cal.csv",
         "text/csv",
         key="download_report_cal_csv",
@@ -869,6 +899,24 @@ def _filtrar_status_relatorio(
 
 def _gerar_tela_equipamentos(dataframe: pd.DataFrame) -> None:
     filtrado = _filtrar_equipamentos(dataframe, "equipamentos_cal")
+    if filtrado.empty:
+        st.info("Nenhum equipamento corresponde aos filtros atuais.")
+        return
+    contexto_filtros = {
+        "Número Equipamento": st.session_state.get("equipamentos_cal_numero", ""),
+        "Descrição": st.session_state.get("equipamentos_cal_descricao", ""),
+        "Setor": st.session_state.get("equipamentos_cal_setor", "Todos"),
+        "Fabricante": st.session_state.get("equipamentos_cal_fabricante", "Todos"),
+        "Status Calibração": st.session_state.get(
+            "equipamentos_cal_status_cal",
+            "Todos",
+        ),
+        "Status Equipamento": st.session_state.get(
+            "equipamentos_cal_status_equip",
+            "Todos",
+        ),
+        "Local de Uso": st.session_state.get("equipamentos_cal_local", "Todos"),
+    }
     st.caption(f"{len(filtrado)} equipamento(s) encontrado(s).")
     st.dataframe(
         filtrado.drop(columns=["Código Normalizado"], errors="ignore"),
@@ -877,7 +925,11 @@ def _gerar_tela_equipamentos(dataframe: pd.DataFrame) -> None:
     )
     st.download_button(
         "Exportar equipamentos para Excel",
-        exportar_excel_calibracao(filtrado, "Equipamentos"),
+        exportar_excel_calibracao(
+            filtrado,
+            "Equipamentos",
+            contexto_filtros,
+        ),
         "equipamentos_calibracao.xlsx",
         "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
         key="exportar_equipamentos_cal",
@@ -913,7 +965,10 @@ def _gerar_tela_equipamentos(dataframe: pd.DataFrame) -> None:
             use_container_width=True,
         )
     with aba_historico:
-        historico = carregar_historico_equipamento(opcoes[escolha])
+        historico = carregar_historico_equipamento(
+            opcoes[escolha],
+            usuario["email"],
+        )
         if historico.empty:
             st.info("Ainda não há alterações registradas para este equipamento.")
         else:
@@ -965,13 +1020,40 @@ def _gerar_tela_auditoria(usuario: dict[str, Any]) -> None:
         st.error("Seu perfil não tem permissão para acessar a auditoria.")
         return
     st.subheader("📜 Auditoria de alterações")
+    tipo_auditoria = st.radio(
+        "Histórico",
+        ["Alterações por campo", "Eventos do sistema"],
+        horizontal=True,
+        key="tipo_auditoria_cal",
+    )
+    chave_paginacao = (
+        "pagina_auditoria_cal_alteracoes"
+        if tipo_auditoria == "Alterações por campo"
+        else "pagina_auditoria_cal_eventos"
+    )
+    limite, deslocamento = parametros_paginacao(chave_paginacao)
     try:
-        alteracoes = carregar_auditoria_alteracoes()
-        eventos = carregar_auditoria_eventos()
-    except SQLAlchemyError as erro:
-        logger.exception("Falha ao consultar auditoria de calibração.")
-        st.error(f"Não foi possível carregar a auditoria: {erro}")
+        if tipo_auditoria == "Alterações por campo":
+            dados = carregar_auditoria_alteracoes(
+                usuario["email"],
+                limite,
+                deslocamento,
+            )
+        else:
+            dados = carregar_auditoria_eventos(
+                usuario["email"],
+                limite,
+                deslocamento,
+            )
+    except (SQLAlchemyError, PermissionError) as erro:
+        exibir_erro_operacao(
+            logger,
+            "Falha ao consultar auditoria de calibração.",
+            "Não foi possível carregar a auditoria",
+            erro,
+        )
         return
+    dados, tem_proxima = separar_pagina(dados)
 
     data_fim = date.today()
     data_inicio = data_fim - timedelta(days=365)
@@ -988,11 +1070,13 @@ def _gerar_tela_auditoria(usuario: dict[str, Any]) -> None:
         st.warning("A data inicial deve ser anterior à data final.")
         return
 
-    aba_alteracoes, aba_eventos = st.tabs(
-        ["Alterações por campo", "Eventos do sistema"]
-    )
-    with aba_alteracoes:
-        filtrado = _filtrar_por_periodo(alteracoes, inicio, fim)
+    if tipo_auditoria == "Alterações por campo":
+        filtrado = _filtrar_por_periodo(dados, inicio, fim)
+        contexto_exportacao: dict[str, Any] = {
+            "Origem": tipo_auditoria,
+            "Período": f"{inicio.isoformat()} a {fim.isoformat()}",
+            "Página": st.session_state[chave_paginacao],
+        }
         filtros = st.columns(3)
         for coluna, rotulo in (
             ("Usuário", "Usuário"),
@@ -1014,37 +1098,48 @@ def _gerar_tela_auditoria(usuario: dict[str, Any]) -> None:
                 valores,
                 key=f"filtro_auditoria_cal_{coluna}",
             )
+            contexto_exportacao[rotulo] = escolha
             filtrado = _filtrar_valor(filtrado, coluna, escolha)
         alteracoes_exibicao = _formatar_data_hora_local(filtrado, "Data/Hora")
-        st.caption(f"{len(filtrado)} alteração(ões) encontrada(s).")
-        st.dataframe(alteracoes_exibicao, hide_index=True, use_container_width=True)
+        st.caption(
+            f"{len(filtrado)} alteração(ões) nesta página; "
+            "os filtros são aplicados ao bloco carregado."
+        )
+        if alteracoes_exibicao.empty:
+            st.info("Não há alterações com o período e filtros selecionados.")
+        else:
+            st.dataframe(
+                alteracoes_exibicao,
+                hide_index=True,
+                use_container_width=True,
+            )
+        exibir_controles_paginacao(chave_paginacao, tem_proxima)
         exportacoes = st.columns(2)
         exportacoes[0].download_button(
             "Exportar alterações para Excel",
-            exportar_dataframe_excel(alteracoes_exibicao, "Auditoria"),
+            exportar_dataframe_excel(
+                alteracoes_exibicao,
+                "Auditoria",
+                contexto_exportacao,
+            ),
             "auditoria_calibracao.xlsx",
             "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
             key="exportar_auditoria_cal_excel",
         )
         exportacoes[1].download_button(
             "Exportar alterações para CSV",
-            exportar_dataframe_csv(alteracoes_exibicao),
+            exportar_dataframe_csv(alteracoes_exibicao, contexto_exportacao),
             "auditoria_calibracao.csv",
             "text/csv",
             key="exportar_auditoria_cal_csv",
         )
-
-    with aba_eventos:
-        filtrado_eventos = eventos.copy()
-        if not filtrado_eventos.empty:
-            datas_eventos = pd.to_datetime(
-                filtrado_eventos["Data/Hora"],
-                errors="coerce",
-                utc=True,
-            ).dt.tz_convert("America/Sao_Paulo").dt.date
-            filtrado_eventos = filtrado_eventos.loc[
-                (datas_eventos >= inicio) & (datas_eventos <= fim)
-            ]
+    else:
+        filtrado_eventos = _filtrar_por_periodo(dados, inicio, fim)
+        contexto_exportacao = {
+            "Origem": tipo_auditoria,
+            "Período": f"{inicio.isoformat()} a {fim.isoformat()}",
+            "Página": st.session_state[chave_paginacao],
+        }
         filtros_eventos = st.columns(3)
         for coluna, rotulo in (
             ("Usuário", "Usuário"),
@@ -1063,6 +1158,7 @@ def _gerar_tela_auditoria(usuario: dict[str, Any]) -> None:
                 valores,
                 key=f"filtro_eventos_cal_{coluna}",
             )
+            contexto_exportacao[rotulo] = escolha
             filtrado_eventos = _filtrar_valor(
                 filtrado_eventos,
                 coluna,
@@ -1072,19 +1168,34 @@ def _gerar_tela_auditoria(usuario: dict[str, Any]) -> None:
             filtrado_eventos,
             "Data/Hora",
         )
-        st.caption(f"{len(filtrado_eventos)} evento(s) encontrado(s).")
-        st.dataframe(eventos_exibicao, hide_index=True, use_container_width=True)
+        st.caption(
+            f"{len(filtrado_eventos)} evento(s) nesta página; "
+            "os filtros são aplicados ao bloco carregado."
+        )
+        if eventos_exibicao.empty:
+            st.info("Não há eventos com o período e filtros selecionados.")
+        else:
+            st.dataframe(
+                eventos_exibicao,
+                hide_index=True,
+                use_container_width=True,
+            )
+        exibir_controles_paginacao(chave_paginacao, tem_proxima)
         exportacoes = st.columns(2)
         exportacoes[0].download_button(
             "Exportar eventos para Excel",
-            exportar_dataframe_excel(eventos_exibicao, "Eventos"),
+            exportar_dataframe_excel(
+                eventos_exibicao,
+                "Eventos",
+                contexto_exportacao,
+            ),
             "eventos_auditoria_calibracao.xlsx",
             "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
             key="exportar_eventos_cal_excel",
         )
         exportacoes[1].download_button(
             "Exportar eventos para CSV",
-            exportar_dataframe_csv(eventos_exibicao),
+            exportar_dataframe_csv(eventos_exibicao, contexto_exportacao),
             "eventos_auditoria_calibracao.csv",
             "text/csv",
             key="exportar_eventos_cal_csv",
@@ -1097,7 +1208,7 @@ def _gerar_tela_solicitacoes_acesso(usuario: dict[str, Any]) -> None:
         return
     st.subheader("Solicitações de acesso")
     try:
-        pendentes = listar_usuarios("PENDENTE")
+        pendentes = listar_usuarios(usuario["email"], "PENDENTE")
         if pendentes.empty:
             st.info("Não há solicitações pendentes.")
         else:
@@ -1120,12 +1231,17 @@ def _gerar_tela_solicitacoes_acesso(usuario: dict[str, Any]) -> None:
                 ["QUALIDADE", "LEITOR", "ADMIN"],
                 key="perfil_solicitacao_cal",
             )
+            confirmar_decisao = confirmar_acao_sensivel(
+                f"confirmar_decisao_acesso_cal_{rotulos[escolha]}",
+                f"a decisão de acesso para {escolha}",
+            )
             aprovar, rejeitar = st.columns(2)
             if aprovar.button(
                 "Aprovar solicitação",
                 type="primary",
                 key="aprovar_usuario_cal",
                 use_container_width=True,
+                disabled=not confirmar_decisao,
             ):
                 aprovar_solicitacao(
                     rotulos[escolha],
@@ -1138,6 +1254,7 @@ def _gerar_tela_solicitacoes_acesso(usuario: dict[str, Any]) -> None:
                 "Rejeitar solicitação",
                 key="rejeitar_usuario_cal",
                 use_container_width=True,
+                disabled=not confirmar_decisao,
             ):
                 rejeitar_solicitacao(rotulos[escolha], usuario["email"])
                 st.success("Solicitação rejeitada.")
@@ -1153,7 +1270,7 @@ def _gerar_tela_usuarios(usuario: dict[str, Any]) -> None:
         return
     st.subheader("Usuários")
     try:
-        ativos = listar_usuarios("ATIVO")
+        ativos = listar_usuarios(usuario["email"], "ATIVO")
         if ativos.empty:
             st.info("Não há usuários ativos.")
             return
@@ -1173,7 +1290,7 @@ def _gerar_tela_perfis_permissoes(usuario: dict[str, Any]) -> None:
         return
     st.subheader("Perfis e permissões")
     try:
-        ativos = listar_usuarios("ATIVO")
+        ativos = listar_usuarios(usuario["email"], "ATIVO")
         if ativos.empty:
             st.info("Não há usuários ativos.")
             return
@@ -1196,7 +1313,15 @@ def _gerar_tela_perfis_permissoes(usuario: dict[str, Any]) -> None:
             index=list(PERFIS_USUARIO).index(opcoes[selecionado].perfil),
             key="novo_perfil_cal",
         )
-        if st.button("Salvar perfil", key="salvar_perfil_cal"):
+        confirmar_perfil = confirmar_acao_sensivel(
+            f"confirmar_perfil_cal_{opcoes[selecionado].id}_{novo_perfil}",
+            f"a alteração do perfil de {selecionado} para {novo_perfil}",
+        )
+        if st.button(
+            "Salvar perfil",
+            key="salvar_perfil_cal",
+            disabled=not confirmar_perfil,
+        ):
             alterar_perfil_usuario(
                 int(opcoes[selecionado].id),
                 usuario["email"],
@@ -1235,42 +1360,62 @@ def _gerar_tela_administracao_global(usuario: dict[str, Any]) -> None:
         _gerar_tela_perfis_permissoes(usuario)
     with auditoria:
         st.subheader("Auditoria Geral")
+        origem = st.selectbox(
+            "Origem da auditoria",
+            ["Alterações da calibração", "Eventos do sistema", "CN"],
+            key="origem_auditoria_administracao_cal",
+        )
+        chave_paginacao = {
+            "Alterações da calibração": "pagina_admin_cal_auditoria_cal",
+            "Eventos do sistema": "pagina_admin_cal_auditoria_eventos",
+            "CN": "pagina_admin_cal_auditoria_cn",
+        }[origem]
+        limite, deslocamento = parametros_paginacao(chave_paginacao)
         try:
-            calibracao = carregar_auditoria_alteracoes()
-            eventos = carregar_auditoria_eventos()
-            from database.cn_store import carregar_auditoria_administracao
+            if origem == "Alterações da calibração":
+                auditoria_geral = carregar_auditoria_alteracoes(
+                    usuario["email"],
+                    limite,
+                    deslocamento,
+                )
+            elif origem == "Eventos do sistema":
+                auditoria_geral = carregar_auditoria_eventos(
+                    usuario["email"],
+                    limite,
+                    deslocamento,
+                )
+            else:
+                from database.cn_store import carregar_auditoria_administracao
 
-            cns = carregar_auditoria_administracao(usuario["email"])
+                auditoria_geral = carregar_auditoria_administracao(
+                    usuario["email"],
+                    limite=limite,
+                    deslocamento=deslocamento,
+                )
         except (SQLAlchemyError, PermissionError) as erro:
             logger.exception("Falha ao carregar auditoria geral.")
             st.error(f"Não foi possível carregar a auditoria geral: {erro}")
         else:
-            auditoria_geral = pd.concat(
-                [
-                    calibracao.assign(Módulo="Calibração"),
-                    eventos.assign(Módulo="Eventos"),
-                    cns.assign(Módulo="CN"),
-                ],
-                ignore_index=True,
-                sort=False,
-            )
-            st.dataframe(
-                auditoria_geral,
-                hide_index=True,
-                use_container_width=True,
-            )
+            auditoria_geral, tem_proxima = separar_pagina(auditoria_geral)
+            st.dataframe(auditoria_geral, hide_index=True, use_container_width=True)
+            exibir_controles_paginacao(chave_paginacao, tem_proxima)
     with notificacoes:
         st.subheader("Notificações")
         try:
             from database.cn_store import carregar_todas_notificacoes_administracao
 
+            chave_paginacao = "pagina_notificacoes_admin_cal"
+            limite, deslocamento = parametros_paginacao(chave_paginacao)
             notificacoes_cns = carregar_todas_notificacoes_administracao(
-                usuario["email"]
+                usuario["email"],
+                limite=limite,
+                deslocamento=deslocamento,
             )
         except (SQLAlchemyError, PermissionError) as erro:
             logger.exception("Falha ao carregar notificações globais.")
             st.error(f"Não foi possível carregar as notificações: {erro}")
         else:
+            notificacoes_cns, tem_proxima = separar_pagina(notificacoes_cns)
             if notificacoes_cns.empty:
                 st.info("Não há notificações administrativas registradas.")
             else:
@@ -1279,6 +1424,7 @@ def _gerar_tela_administracao_global(usuario: dict[str, Any]) -> None:
                     hide_index=True,
                     use_container_width=True,
                 )
+            exibir_controles_paginacao(chave_paginacao, tem_proxima)
     with logs:
         st.subheader("Logs")
         st.info("Não há um repositório de logs de aplicação configurado.")
@@ -1331,6 +1477,7 @@ def render_gestao_calibracao() -> None:
         arquivo = st.file_uploader(
             "Importe a planilha Excel com a aba CAL",
             type=["xlsx", "xlsm"],
+            max_upload_size=MAX_SPREADSHEET_FILE_MB,
             key="arquivo_gestao_calibracao",
         )
     if arquivo is not None:
@@ -1346,7 +1493,13 @@ def render_gestao_calibracao() -> None:
                 logger.exception("Estrutura inválida ao importar calibração.")
                 st.error("A estrutura da aba CAL foi alterada.")
                 st.caption(str(erro))
-            except (ValueError, OSError, TypeError, KeyError, SQLAlchemyError, PermissionError) as erro:
+            except SQLAlchemyError:
+                logger.exception("Falha ao importar a planilha de calibração.")
+                st.error(
+                    "Não foi possível salvar a importação de calibração. "
+                    "Tente novamente ou contate o suporte."
+                )
+            except (ValueError, OSError, TypeError, KeyError, PermissionError) as erro:
                 logger.exception("Falha ao importar a planilha de calibração.")
                 st.error(f"Não foi possível importar a planilha de calibração: {erro}")
             else:
@@ -1363,10 +1516,14 @@ def render_gestao_calibracao() -> None:
                 f"{resultado_importacao['inalterados']} sem alteração."
             )
     try:
-        dataframe = carregar_equipamentos()
-    except SQLAlchemyError as erro:
-        logger.exception("Falha ao consultar equipamentos de calibração.")
-        st.error(f"Não foi possível carregar o histórico de calibração: {erro}")
+        dataframe = carregar_equipamentos(usuario["email"])
+    except (SQLAlchemyError, PermissionError) as erro:
+        exibir_erro_operacao(
+            logger,
+            "Falha ao consultar equipamentos de calibração.",
+            "Não foi possível carregar o histórico de calibração",
+            erro,
+        )
         return
     if dataframe.empty:
         st.info("Ainda não há equipamentos cadastrados; importe uma planilha com a aba CAL.")
@@ -1381,6 +1538,7 @@ def render_gestao_calibracao() -> None:
         key="menu_gestao_calibracao",
         label_visibility="collapsed",
     )
+    st.caption(f"Q-MAX › Gestão de Calibração › {menu}")
     if dataframe.empty and menu in {
         "Dashboard",
         "Equipamentos",

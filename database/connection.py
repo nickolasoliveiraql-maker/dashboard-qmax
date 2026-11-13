@@ -8,7 +8,20 @@ from io import StringIO
 from typing import Any
 
 import pandas as pd
-from sqlalchemy import Column, DateTime, Integer, MetaData, String, Table, Text, UniqueConstraint, insert, select
+from sqlalchemy import (
+    Column,
+    DateTime,
+    Index,
+    Integer,
+    MetaData,
+    String,
+    Table,
+    Text,
+    UniqueConstraint,
+    insert,
+    select,
+)
+from sqlalchemy.exc import IntegrityError
 
 from database.calibration_store import _engine
 
@@ -36,6 +49,7 @@ historicos = Table(
     Column("fingerprint", String(64), nullable=False),
     UniqueConstraint("tabela", "fingerprint", name="uq_qmax_historico_fingerprint"),
 )
+Index("ix_qmax_historicos_tabela_id", historicos.c.tabela, historicos.c.id)
 _MIGRACOES_METADATA = MetaData()
 migracoes_historico = Table(
     "qmax_historicos_migracoes",
@@ -152,24 +166,28 @@ def _salvar_no_banco_compartilhado(
     conteudo_json = _json_linhas(linhas)
     fingerprint = _fingerprint(tabela, conteudo_json, sal_fingerprint)
     engine = _engine()
-    with engine.begin() as conexao:
-        existente = conexao.execute(
-            select(historicos.c.id).where(
-                historicos.c.tabela == tabela,
-                historicos.c.fingerprint == fingerprint,
+    try:
+        with engine.begin() as conexao:
+            conexao.execute(
+                insert(historicos).values(
+                    tabela=tabela,
+                    data_upload=datetime.now().astimezone(),
+                    arquivo_origem=str(nome_arquivo),
+                    conteudo_json=conteudo_json,
+                    fingerprint=fingerprint,
+                )
             )
-        ).first()
-        if existente is not None:
-            return 0
-        conexao.execute(
-            insert(historicos).values(
-                tabela=tabela,
-                data_upload=datetime.now().astimezone(),
-                arquivo_origem=str(nome_arquivo),
-                conteudo_json=conteudo_json,
-                fingerprint=fingerprint,
-            )
-        )
+    except IntegrityError:
+        with engine.connect() as conexao:
+            existente = conexao.execute(
+                select(historicos.c.id).where(
+                    historicos.c.tabela == tabela,
+                    historicos.c.fingerprint == fingerprint,
+                )
+            ).first()
+        if existente is None:
+            raise
+        return 0
     return len(dataframe_para_salvar)
 
 
@@ -376,6 +394,3 @@ def carregar_dataframe(
             f"ORDER BY {_identificador_sql('__qmax_id')}",
             conexao,
         )
-
-
-inicializar_banco()

@@ -5,9 +5,9 @@ import streamlit as st
 from sqlalchemy.exc import SQLAlchemyError
 
 from database.calibration_store import (
+    administrador_configurado,
     autenticar_usuario,
     criar_usuario,
-    listar_usuarios,
     usuario_ativo,
 )
 
@@ -77,12 +77,12 @@ def render_autenticacao() -> dict[str, Any] | None:
                         "Solicitação registrada. O acesso ficará disponível após aprovação."
                     )
     try:
-        usuarios_cadastrados = listar_usuarios()
+        admin_configurado = administrador_configurado()
     except SQLAlchemyError as erro:
-        logger.exception("Falha ao consultar a configuração de usuários.")
+        logger.exception("Falha ao consultar a configuração de administrador.")
         st.error(f"Não foi possível consultar o banco de usuários: {erro}")
     else:
-        if usuarios_cadastrados.empty:
+        if not admin_configurado:
             st.info(
                 "Ainda não existe administrador. No ambiente local, crie o primeiro "
                 "administrador com `python -m database.provision_calibration_admin`."

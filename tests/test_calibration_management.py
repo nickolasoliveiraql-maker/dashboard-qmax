@@ -99,6 +99,15 @@ class CalibrationManagementTests(unittest.TestCase):
             "SEM PRÓXIMA CALIBRAÇÃO",
         )
 
+    def test_classifica_datas_iso_persistidas_sem_inverter_mes_e_dia(self):
+        hoje = date(2026, 11, 13)
+
+        self.assertEqual(
+            classificar_vencimento("2026-11-12T00:00:00", hoje),
+            "VENCIDO",
+        )
+        self.assertEqual(classificar_vencimento("12/11/2026", hoje), "VENCIDO")
+
     def test_validates_required_headers_using_names(self):
         self.assertTrue(
             validar_estrutura_cal(
@@ -156,6 +165,33 @@ class CalibrationManagementTests(unittest.TestCase):
         pdf = PdfReader(BytesIO(_pdf_calibracao(dataframe)))
         self.assertEqual(len(pdf.pages), 1)
         self.assertIn("E10060", pdf.pages[0].extract_text())
+
+    def test_calibration_excel_export_includes_query_context(self):
+        dataframe = pd.DataFrame(
+            [{"Nº Equipamento": "E-1", "Código Normalizado": "E1"}]
+        )
+
+        workbook = openpyxl.load_workbook(
+            BytesIO(
+                exportar_excel_calibracao(
+                    dataframe,
+                    "Equipamentos",
+                    {"Setor": "Qualidade"},
+                )
+            ),
+            data_only=True,
+        )
+        self.assertEqual(workbook.sheetnames, ["Equipamentos", "Contexto"])
+        contexto = {
+            linha[0]: linha[1]
+            for linha in workbook["Contexto"].iter_rows(
+                min_row=2,
+                values_only=True,
+            )
+        }
+        self.assertEqual(contexto["Setor"], "Qualidade")
+        self.assertEqual(contexto["Registros exportados"], 1)
+        workbook.close()
 
     def test_categorical_charts_use_distinct_qmax_colors(self):
         dataframe = pd.DataFrame(

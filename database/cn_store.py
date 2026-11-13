@@ -1,12 +1,35 @@
 from __future__ import annotations
 
 from datetime import date, datetime, timezone
+from functools import lru_cache
 import json
 import re
 from typing import Any
 
 import pandas as pd
-from sqlalchemy import Column, DateTime, Integer, MetaData, String, Table, Text, delete, insert, select, update
+from sqlalchemy import (
+    Column,
+    DateTime,
+    Index,
+    Integer,
+    MetaData,
+    String,
+    Table,
+    Text,
+    delete,
+    insert,
+    or_,
+    select,
+    update,
+)
+
+from core.audit import registro_auditoria
+from core.observability import medir_tempo
+from core.business_rules import PERFIS_SISTEMA
+from core.business_rules import status_cn as calcular_status_cn
+from core.business_rules import status_etapa as calcular_status_etapa
+from core.pagination import validar_paginacao
+from core.time_utils import intervalo_data_utc
 from sqlalchemy import inspect
 from sqlalchemy.engine import Engine
 from sqlalchemy.exc import IntegrityError
@@ -14,6 +37,7 @@ from sqlalchemy.exc import IntegrityError
 from database.calibration_store import (
     _engine,
     _exigir_perfil,
+    _url_configurada,
     _validar_email,
     inicializar_banco as inicializar_banco_calibracao,
     usuarios,
@@ -65,6 +89,13 @@ cn_registros = Table(
     Column("data_atualizacao", DateTime(timezone=True), nullable=False),
     Column("usuario_criacao", String(320), nullable=False),
 )
+Index("ix_cn_registros_status", cn_registros.c.status)
+Index("ix_cn_registros_familia", cn_registros.c.familia)
+Index(
+    "ix_cn_registros_responsavel_criado",
+    cn_registros.c.responsavel_email,
+    cn_registros.c.data_criacao,
+)
 
 cn_etapas = Table(
     "cn_etapas",
@@ -77,6 +108,12 @@ cn_etapas = Table(
     Column("responsavel_email", String(320), nullable=False),
     Column("data_recebimento", String(30)),
     Column("recebido_por", String(320)),
+)
+Index("ix_cn_etapas_cn_etapa", cn_etapas.c.cn_id, cn_etapas.c.etapa)
+Index(
+    "ix_cn_etapas_responsavel_prazo",
+    cn_etapas.c.responsavel_email,
+    cn_etapas.c.data_planejada,
 )
 
 cn_responsaveis = Table(
@@ -113,6 +150,12 @@ cn_auditoria = Table(
     Column("tipo_alteracao", String(50), nullable=False),
     Column("detalhe", Text, nullable=False, default=""),
 )
+Index("ix_cn_auditoria_data_id", cn_auditoria.c.data_hora, cn_auditoria.c.id)
+Index(
+    "ix_cn_auditoria_numero_data",
+    cn_auditoria.c.numero_cn,
+    cn_auditoria.c.data_hora,
+)
 
 cn_notificacoes = Table(
     "cn_notificacoes",
@@ -125,6 +168,13 @@ cn_notificacoes = Table(
     Column("data_hora", DateTime(timezone=True), nullable=False),
     Column("lida", Integer, nullable=False, default=0),
 )
+Index(
+    "ix_cn_notificacoes_dest_data_id",
+    cn_notificacoes.c.destinatario,
+    cn_notificacoes.c.data_hora,
+    cn_notificacoes.c.id,
+)
+Index("ix_cn_notificacoes_cn_id", cn_notificacoes.c.cn_id)
 
 cn_backups = Table(
     "cn_backups",
@@ -135,6 +185,7 @@ cn_backups = Table(
     Column("quantidade_cns", Integer, nullable=False),
     Column("conteudo_json", Text, nullable=False),
 )
+Index("ix_cn_backups_criado_em", cn_backups.c.criado_em)
 
 cn_migracoes = Table(
     "cn_migracoes",
@@ -217,9 +268,13 @@ def _texto_referencia(valor: Any) -> str:
 
 
 def inicializar_banco(database_url: str | None = None) -> None:
-    inicializar_banco_calibracao(database_url)
+    url = database_url or _url_configurada()
+    _inicializar_banco_para_url(url)
+    _garantir_colunas_cns(url)
+
+
+def _garantir_colunas_cns(database_url: str) -> None:
     engine = _engine(database_url)
-    metadata.create_all(engine)
     colunas_etapas = {
         coluna["name"] for coluna in inspect(engine).get_columns("cn_etapas")
     }
@@ -241,6 +296,13 @@ def inicializar_banco(database_url: str | None = None) -> None:
             conexao.exec_driver_sql(
                 "ALTER TABLE cn_confirmacoes ADD COLUMN solicitada_em DATETIME"
             )
+
+
+@lru_cache(maxsize=4)
+def _inicializar_banco_para_url(database_url: str) -> None:
+    inicializar_banco_calibracao(database_url)
+    engine = _engine(database_url)
+    metadata.create_all(engine)
     with engine.begin() as conexao:
         for versao, referencias in (
             (_VERSAO_REFERENCIAS_INICIAIS, _REFERENCIAS_CNS_INICIAIS),
@@ -400,16 +462,25 @@ def _auditar(
     tipo: str = "EDIÇÃO",
     detalhe: str = "",
 ) -> None:
+    registro = registro_auditoria(
+        usuario=usuario,
+        entidade=numero_cn,
+        campo=campo,
+        valor_antigo=antigo,
+        valor_novo=novo,
+        tipo=tipo,
+        detalhe=detalhe,
+    )
     conexao.execute(
         insert(cn_auditoria).values(
-            data_hora=_agora(),
-            usuario=usuario,
-            numero_cn=numero_cn,
-            campo=campo,
-            valor_antigo="" if antigo is None else str(antigo),
-            valor_novo="" if novo is None else str(novo),
-            tipo_alteracao=tipo,
-            detalhe=detalhe,
+            data_hora=registro["data_hora"],
+            usuario=registro["usuario"],
+            numero_cn=registro["entidade"],
+            campo=registro["campo"],
+            valor_antigo=registro["valor_antigo"],
+            valor_novo=registro["valor_novo"],
+            tipo_alteracao=registro["tipo_alteracao"],
+            detalhe=registro["detalhe"],
         )
     )
 
@@ -1265,35 +1336,18 @@ def _status_etapa(
     hoje: date,
     data_recebimento: Any = None,
 ) -> str:
-    if _tem_valor(data_conclusao) or _tem_valor(data_recebimento):
-        return "CONCLUÍDO"
-    if not data_planejada or str(data_planejada).upper() == "NA":
-        return "PENDENTE"
-    try:
-        prazo = date.fromisoformat(str(data_planejada))
-    except ValueError:
-        return "PENDENTE"
-    return "ATRASADO" if prazo < hoje else "EM ANDAMENTO"
+    return calcular_status_etapa(
+        data_planejada, data_conclusao, hoje, data_recebimento
+    )
 
 
 def _status_cn(etapas: list[dict[str, Any]], hoje: date) -> str:
-    status = [
-        _status_etapa(
-            etapa.get("data_planejada"),
-            etapa.get("data_conclusao"),
-            hoje,
-            etapa.get("data_recebimento"),
-        )
-        for etapa in etapas
-    ]
-    if "ATRASADO" in status:
-        return "ATRASADO"
-    if etapas and all(etapa_status == "CONCLUÍDO" for etapa_status in status):
-        return "IMPLEMENTADO"
-    return "PROGRAMADO"
+    return calcular_status_cn(etapas, hoje)
 
 
+@medir_tempo("resumir_cns")
 def resumir_cns(database_url: str | None = None) -> tuple[int, int]:
+    inicializar_banco(database_url)
     engine = _engine(database_url)
     with engine.connect() as conexao:
         registros = pd.read_sql(select(cn_registros.c.id), conexao)
@@ -1374,6 +1428,7 @@ def _carregar_cns_com_status_persistido(
 
 
 def carregar_cns(database_url: str | None = None) -> pd.DataFrame:
+    inicializar_banco(database_url)
     registros, _ = _carregar_cns_com_status_persistido(database_url)
     return registros
 
@@ -1542,32 +1597,101 @@ def salvar_responsavel(
             )
 
 
-def carregar_auditoria(database_url: str | None = None) -> pd.DataFrame:
-    inicializar_banco(database_url)
-    with _engine(database_url).connect() as conexao:
-        return pd.read_sql(
-            select(
-                cn_auditoria.c.data_hora.label("Data/Hora"),
-                cn_auditoria.c.usuario.label("Usuário"),
-                cn_auditoria.c.numero_cn.label("CN"),
-                cn_auditoria.c.campo.label("Campo"),
-                cn_auditoria.c.valor_antigo.label("Valor Antigo"),
-                cn_auditoria.c.valor_novo.label("Valor Novo"),
-                cn_auditoria.c.tipo_alteracao.label("Tipo Alteração"),
-                cn_auditoria.c.detalhe.label("Detalhe"),
-            ).order_by(cn_auditoria.c.data_hora.desc()),
-            conexao,
-        )
+def carregar_auditoria(
+    database_url: str | None = None,
+    limite: int = 51,
+    deslocamento: int = 0,
+    *,
+    usuario: str | None = None,
+    busca_cn: str = "",
+    busca_usuario: str = "",
+    busca_campo: str = "",
+    busca_tipo: str = "",
+    data_inicio: date | None = None,
+    data_fim: date | None = None,
+) -> pd.DataFrame:
+    if not usuario:
+        raise PermissionError("É necessário autenticar para consultar a auditoria.")
+    return _carregar_auditoria(
+        usuario,
+        {"ADMIN", "QUALIDADE"},
+        database_url,
+        limite,
+        deslocamento,
+        busca_cn,
+        busca_usuario,
+        busca_campo,
+        busca_tipo,
+        data_inicio,
+        data_fim,
+    )
 
 
 def carregar_auditoria_administracao(
     usuario: str,
     database_url: str | None = None,
+    limite: int = 51,
+    deslocamento: int = 0,
+    *,
+    busca_cn: str = "",
+    busca_usuario: str = "",
+    busca_campo: str = "",
+    busca_tipo: str = "",
+    data_inicio: date | None = None,
+    data_fim: date | None = None,
 ) -> pd.DataFrame:
+    return _carregar_auditoria(
+        usuario,
+        {"ADMIN"},
+        database_url,
+        limite,
+        deslocamento,
+        busca_cn,
+        busca_usuario,
+        busca_campo,
+        busca_tipo,
+        data_inicio,
+        data_fim,
+    )
+
+
+def _carregar_auditoria(
+    usuario: str,
+    perfis_permitidos: set[str],
+    database_url: str | None,
+    limite: int,
+    deslocamento: int,
+    busca_cn: str,
+    busca_usuario: str,
+    busca_campo: str,
+    busca_tipo: str,
+    data_inicio: date | None,
+    data_fim: date | None,
+) -> pd.DataFrame:
+    validar_paginacao(limite, deslocamento)
     inicializar_banco(database_url)
     with _engine(database_url).connect() as conexao:
-        _exigir_perfil(conexao, usuario, {"ADMIN"})
-        return pd.read_sql(
+        _exigir_perfil(conexao, usuario, perfis_permitidos)
+        filtros = []
+        for coluna, termo in (
+            (cn_auditoria.c.numero_cn, busca_cn),
+            (cn_auditoria.c.usuario, busca_usuario),
+            (cn_auditoria.c.campo, busca_campo),
+            (cn_auditoria.c.tipo_alteracao, busca_tipo),
+        ):
+            termo = termo.strip()
+            if termo:
+                filtros.append(coluna.contains(termo, autoescape=True))
+        inicio_utc, fim_utc = intervalo_data_utc(data_inicio, data_fim)
+        if inicio_utc is not None:
+            filtros.append(
+                cn_auditoria.c.data_hora >= inicio_utc
+            )
+        if fim_utc is not None:
+            filtros.append(
+                cn_auditoria.c.data_hora < fim_utc
+            )
+        consulta = (
             select(
                 cn_auditoria.c.data_hora.label("Data/Hora"),
                 cn_auditoria.c.usuario.label("Usuário"),
@@ -1577,17 +1701,47 @@ def carregar_auditoria_administracao(
                 cn_auditoria.c.valor_novo.label("Valor Novo"),
                 cn_auditoria.c.tipo_alteracao.label("Tipo Alteração"),
                 cn_auditoria.c.detalhe.label("Detalhe"),
-            ).order_by(cn_auditoria.c.data_hora.desc()),
-            conexao,
+            )
+            .order_by(cn_auditoria.c.data_hora.desc(), cn_auditoria.c.id.desc())
+            .limit(limite)
+            .offset(deslocamento)
         )
+        if filtros:
+            consulta = consulta.where(*filtros)
+        return pd.read_sql(consulta, conexao)
 
 
 def carregar_notificacoes(
-    usuario: str,
+    destinatario: str,
     database_url: str | None = None,
+    limite: int = 51,
+    deslocamento: int = 0,
+    *,
+    usuario: str | None = None,
+    lida: bool | None = None,
+    busca: str = "",
 ) -> pd.DataFrame:
+    validar_paginacao(limite, deslocamento)
+    if not usuario:
+        raise PermissionError("É necessário autenticar para consultar notificações.")
     inicializar_banco(database_url)
     with _engine(database_url).connect() as conexao:
+        actor = _exigir_perfil(conexao, usuario, set(PERFIS_SISTEMA))
+        if actor["email"] != destinatario.casefold():
+            raise PermissionError("Só é permitido consultar as próprias notificações.")
+        _exigir_perfil(conexao, usuario, set(PERFIS_SISTEMA))
+        filtros = [cn_notificacoes.c.destinatario == actor["email"]]
+        if lida is not None:
+            filtros.append(cn_notificacoes.c.lida == int(lida))
+        busca = busca.strip()
+        if busca:
+            filtros.append(
+                or_(
+                    cn_notificacoes.c.tipo.contains(busca, autoescape=True),
+                    cn_notificacoes.c.mensagem.contains(busca, autoescape=True),
+                    cn_registros.c.numero_cn.contains(busca, autoescape=True),
+                )
+            )
         return pd.read_sql(
             select(
                 cn_notificacoes.c.id,
@@ -1602,8 +1756,10 @@ def carregar_notificacoes(
                     cn_registros, cn_notificacoes.c.cn_id == cn_registros.c.id
                 )
             )
-            .where(cn_notificacoes.c.destinatario == usuario.casefold())
-            .order_by(cn_notificacoes.c.data_hora.desc()),
+            .where(*filtros)
+            .order_by(cn_notificacoes.c.data_hora.desc(), cn_notificacoes.c.id.desc())
+            .limit(limite)
+            .offset(deslocamento),
             conexao,
         )
 
@@ -1611,7 +1767,10 @@ def carregar_notificacoes(
 def carregar_todas_notificacoes_administracao(
     usuario: str,
     database_url: str | None = None,
+    limite: int = 51,
+    deslocamento: int = 0,
 ) -> pd.DataFrame:
+    validar_paginacao(limite, deslocamento)
     inicializar_banco(database_url)
     with _engine(database_url).connect() as conexao:
         _exigir_perfil(conexao, usuario, {"ADMIN"})
@@ -1630,7 +1789,9 @@ def carregar_todas_notificacoes_administracao(
                     cn_registros, cn_notificacoes.c.cn_id == cn_registros.c.id
                 )
             )
-            .order_by(cn_notificacoes.c.data_hora.desc()),
+            .order_by(cn_notificacoes.c.data_hora.desc(), cn_notificacoes.c.id.desc())
+            .limit(limite)
+            .offset(deslocamento),
             conexao,
         )
 
@@ -1642,6 +1803,7 @@ def marcar_notificacao_lida(
 ) -> None:
     inicializar_banco(database_url)
     with _engine(database_url).begin() as conexao:
+        _exigir_perfil(conexao, usuario, set(PERFIS_SISTEMA))
         conexao.execute(
             update(cn_notificacoes)
             .where(

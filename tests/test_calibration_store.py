@@ -1,20 +1,25 @@
 from __future__ import annotations
 
-from datetime import date, timedelta
+from datetime import date, datetime, timedelta
 from io import BytesIO
 import os
 from pathlib import Path
 import sqlite3
 import tempfile
 import unittest
+from concurrent.futures import ThreadPoolExecutor
 from unittest.mock import patch
 
 import openpyxl
 import pandas as pd
+from sqlalchemy import inspect as inspect_database
+from sqlalchemy import delete
 
 from database.calibration_store import (
     DATABASE_URL_SECRET,
+    REQUIRE_SHARED_DATABASE_SECRET,
     _engine_para_url,
+    _url_configurada,
     aprovar_solicitacao,
     autenticar_usuario,
     carregar_auditoria_alteracoes,
@@ -28,12 +33,20 @@ from database.calibration_store import (
     listar_usuarios,
     listar_analises_certificados,
     _migrar_banco_local,
+    auditoria_eventos,
+    metadata,
+    migrar_administrador_sqlite,
     provisionar_administrador,
+    recuperar_primeiro_administrador,
     redefinir_senha_administrador,
     registrar_evento,
-    salvar_analise_certificado,
     resumir_equipamentos,
+    salvar_analise_certificado,
+    exportar_dataframe_csv,
+    exportar_dataframe_excel,
+    usuarios,
 )
+from core.time_utils import APPLICATION_TIMEZONE
 from core.calibration_management import importar_planilha_cal
 
 
@@ -69,7 +82,10 @@ class CalibrationStoreTests(unittest.TestCase):
         self.database_url = database_url
         self.env_patch = patch.dict(
             os.environ,
-            {DATABASE_URL_SECRET: database_url},
+            {
+                DATABASE_URL_SECRET: database_url,
+                REQUIRE_SHARED_DATABASE_SECRET: "false",
+            },
         )
         self.env_patch.start()
         inicializar_banco()
@@ -85,6 +101,157 @@ class CalibrationStoreTests(unittest.TestCase):
         _engine_para_url.cache_clear()
         self.temp_dir.cleanup()
 
+    def test_required_shared_database_fails_without_connection_url(self):
+        with patch("database.calibration_store.st.secrets", {}):
+            with patch.dict(
+                os.environ,
+                {
+                    DATABASE_URL_SECRET: "",
+                    REQUIRE_SHARED_DATABASE_SECRET: "true",
+                },
+            ):
+                with self.assertRaisesRegex(RuntimeError, DATABASE_URL_SECRET):
+                    _url_configurada()
+
+    def test_calibration_schema_creates_query_indexes_idempotently(self):
+        inicializar_banco()
+        inspector = inspect_database(_engine_para_url(self.database_url))
+        indices = {
+            tabela: {indice["name"] for indice in inspector.get_indexes(tabela)}
+            for tabela in (
+                "cal_equipamentos",
+                "cal_certificados",
+                "auditoria_alteracoes",
+                "auditoria_eventos",
+            )
+        }
+
+        self.assertIn(
+            "ix_cal_equipamentos_proxima_calibracao",
+            indices["cal_equipamentos"],
+        )
+        self.assertIn(
+            "ix_cal_certificados_criado_id",
+            indices["cal_certificados"],
+        )
+        self.assertIn(
+            "ix_cal_auditoria_alteracoes_data_id",
+            indices["auditoria_alteracoes"],
+        )
+        self.assertIn(
+            "ix_cal_auditoria_eventos_data_id",
+            indices["auditoria_eventos"],
+        )
+
+    def test_exports_include_query_context_in_excel_and_csv(self):
+        dataframe = pd.DataFrame([{"Equipamento": "E-1", "Status": "VENCIDO"}])
+        contexto = {"Status": "VENCIDO", "Página": 2}
+
+        arquivo_excel = openpyxl.load_workbook(
+            BytesIO(exportar_dataframe_excel(dataframe, "Auditoria", contexto)),
+            data_only=True,
+        )
+        self.assertEqual(arquivo_excel.sheetnames, ["Auditoria", "Contexto"])
+        metadados = {
+            linha[0]: linha[1]
+            for linha in arquivo_excel["Contexto"].iter_rows(
+                min_row=2,
+                values_only=True,
+            )
+        }
+        self.assertEqual(metadados["Registros exportados"], 1)
+        self.assertEqual(metadados["Status"], "VENCIDO")
+        self.assertEqual(metadados["Página"], "2")
+        arquivo_excel.close()
+
+        arquivo_csv = exportar_dataframe_csv(dataframe, contexto).decode("utf-8-sig")
+        self.assertIn("# Status: VENCIDO", arquivo_csv)
+        self.assertIn("# Página: 2", arquivo_csv)
+        importado = pd.read_csv(
+            BytesIO(exportar_dataframe_csv(dataframe, contexto)),
+            comment="#",
+        )
+        self.assertEqual(importado.to_dict(orient="records"), dataframe.to_dict(orient="records"))
+
+    def test_excel_export_normalizes_timezone_and_invalid_xml_characters(self):
+        data_hora = pd.Timestamp("2026-10-30T14:55:25+00:00")
+        dataframe = pd.DataFrame(
+            {
+                "Data/Hora": [data_hora],
+                "Detalhe": ["texto\x01 válido"],
+            }
+        )
+
+        arquivo = openpyxl.load_workbook(
+            BytesIO(exportar_dataframe_excel(dataframe, "Auditoria CN")),
+            data_only=True,
+        )
+
+        data_local = data_hora.tz_convert(
+            APPLICATION_TIMEZONE
+        ).tz_localize(None)
+        self.assertEqual(arquivo["Auditoria CN"]["A2"].value, data_local)
+        self.assertEqual(arquivo["Auditoria CN"]["B2"].value, "texto válido")
+        arquivo.close()
+
+    def test_required_shared_database_normalizes_postgres_url(self):
+        url = "postgres://user:password@db.example.com:5432/qmax?sslmode=require"
+        with patch.dict(
+            os.environ,
+            {
+                DATABASE_URL_SECRET: url,
+                REQUIRE_SHARED_DATABASE_SECRET: "true",
+            },
+        ):
+            self.assertEqual(
+                _url_configurada(),
+                "postgresql+psycopg://user:password@db.example.com:5432/qmax?sslmode=require",
+            )
+
+    def test_required_shared_database_rejects_sqlite_url(self):
+        with patch.dict(
+            os.environ,
+            {
+                DATABASE_URL_SECRET: "sqlite:///local.db",
+                REQUIRE_SHARED_DATABASE_SECRET: "true",
+            },
+        ):
+            with self.assertRaisesRegex(ValueError, "não aponta para PostgreSQL"):
+                _url_configurada()
+
+    def test_invalid_shared_database_setting_is_rejected(self):
+        with patch.dict(
+            os.environ,
+            {REQUIRE_SHARED_DATABASE_SECRET: "treu"},
+        ):
+            with self.assertRaisesRegex(ValueError, "deve ser true ou false"):
+                _url_configurada()
+
+    def test_equipment_summary_initializes_empty_database(self):
+        with tempfile.TemporaryDirectory() as diretorio:
+            database_url = "sqlite:///" + (
+                Path(diretorio) / "resumo-vazio.db"
+            ).as_posix()
+            with patch.dict(os.environ, {DATABASE_URL_SECRET: database_url}):
+                try:
+                    self.assertEqual(resumir_equipamentos(), (0, 0))
+                finally:
+                    _engine_para_url(database_url).dispose()
+
+    def test_database_schema_initialization_runs_once_per_database_url(self):
+        database_url = "sqlite:///" + (
+            Path(self.temp_dir.name) / "schema-cache.db"
+        ).as_posix()
+        with patch(
+            "database.calibration_store.metadata.create_all",
+            wraps=metadata.create_all,
+        ) as criar_tabelas:
+            inicializar_banco(database_url)
+            inicializar_banco(database_url)
+
+        self.assertEqual(criar_tabelas.call_count, 1)
+        _engine_para_url(database_url).dispose()
+
     def test_registration_requires_admin_approval_and_hashes_password(self):
         solicitacao_id = criar_usuario(
             "Pessoa Qualidade",
@@ -92,7 +259,7 @@ class CalibrationStoreTests(unittest.TestCase):
             "SenhaSegura!456",
         )
         self.assertIsNone(autenticar_usuario("pessoa@example.com", "SenhaSegura!456"))
-        pendentes = listar_usuarios("PENDENTE")
+        pendentes = listar_usuarios("admin@example.com", "PENDENTE")
         self.assertEqual(len(pendentes), 1)
         self.assertNotIn("senha_hash", pendentes.columns)
 
@@ -104,9 +271,135 @@ class CalibrationStoreTests(unittest.TestCase):
         self.assertEqual(pessoa["perfil"], "QUALIDADE")
         self.assertIsNone(autenticar_usuario("pessoa@example.com", "senha errada"))
 
-        eventos = carregar_auditoria_eventos()
+        eventos = carregar_auditoria_eventos("admin@example.com")
         self.assertIn("Usuário aprovado", eventos["Tipo de Evento"].tolist())
         self.assertIn("Tentativa de login inválida", eventos["Tipo de Evento"].tolist())
+
+    def test_database_reads_and_event_writes_enforce_user_profiles(self):
+        solicitacao_id = criar_usuario(
+            "Leitor",
+            "leitor@example.com",
+            "SenhaSegura!456",
+        )
+        aprovar_solicitacao(solicitacao_id, "admin@example.com", "LEITOR")
+
+        with self.assertRaises(PermissionError):
+            listar_usuarios("leitor@example.com")
+        with self.assertRaises(PermissionError):
+            carregar_auditoria_eventos("leitor@example.com")
+        with self.assertRaises(PermissionError):
+            registrar_evento(
+                "leitor@example.com",
+                "Evento não autorizado",
+                "Não deve ser persistido.",
+            )
+        with self.assertRaises(PermissionError):
+            redefinir_senha_administrador(
+                "admin@example.com",
+                "OutraSenhaSegura!789",
+                "leitor@example.com",
+            )
+
+        self.assertIsInstance(carregar_equipamentos("leitor@example.com"), pd.DataFrame)
+
+    def test_recovers_pending_user_as_first_admin_when_no_active_admin_exists(self):
+        with _engine_para_url(self.database_url).begin() as conexao:
+            conexao.execute(
+                delete(usuarios).where(usuarios.c.email == "admin@example.com")
+            )
+        criar_usuario(
+            "Nickolas",
+            "nickolas@example.com",
+            "SenhaAntiga!123",
+        )
+
+        recuperar_primeiro_administrador(
+            "Nickolas Oliveira",
+            "nickolas@example.com",
+            "NovaSenhaSegura!456",
+        )
+
+        admin = autenticar_usuario(
+            "nickolas@example.com",
+            "NovaSenhaSegura!456",
+        )
+        self.assertEqual(admin["perfil"], "ADMIN")
+        self.assertEqual(admin["nome"], "Nickolas Oliveira")
+        self.assertIsNone(
+            autenticar_usuario("nickolas@example.com", "SenhaAntiga!123")
+        )
+
+    def test_first_admin_recovery_refuses_when_active_admin_exists(self):
+        criar_usuario(
+            "Conta Pendente",
+            "pendente@example.com",
+            "SenhaSegura!456",
+        )
+
+        with self.assertRaisesRegex(ValueError, "Já existe um administrador ativo"):
+            recuperar_primeiro_administrador(
+                "Conta Pendente",
+                "pendente@example.com",
+                "NovaSenhaSegura!456",
+            )
+
+        self.assertIsNone(
+            autenticar_usuario("pendente@example.com", "NovaSenhaSegura!456")
+        )
+
+    def test_migrates_active_admin_from_sqlite_and_preserves_password(self):
+        origem = Path(self.temp_dir.name) / "legado.db"
+        origem_url = "sqlite:///" + origem.as_posix()
+        destino = Path(self.temp_dir.name) / "destino.db"
+        destino_url = "sqlite:///" + destino.as_posix()
+        provisionar_administrador(
+            "Admin Legado",
+            "legado@example.com",
+            "SenhaLegada!123",
+            database_url=origem_url,
+        )
+
+        try:
+            migrar_administrador_sqlite(
+                origem,
+                "LEGADO@example.com",
+                database_url=destino_url,
+            )
+            with patch.dict(os.environ, {DATABASE_URL_SECRET: destino_url}):
+                admin = autenticar_usuario(
+                    "legado@example.com",
+                    "SenhaLegada!123",
+                )
+            if admin is None:
+                self.fail("A senha do administrador migrado não autenticou.")
+            self.assertEqual(admin["perfil"], "ADMIN")
+            self.assertEqual(admin["nome"], "Admin Legado")
+        finally:
+            _engine_para_url(origem_url).dispose()
+            _engine_para_url(destino_url).dispose()
+
+    def test_sqlite_admin_migration_refuses_to_replace_active_destination_admin(self):
+        origem = Path(self.temp_dir.name) / "legado-com-admin.db"
+        origem_url = "sqlite:///" + origem.as_posix()
+        provisionar_administrador(
+            "Outro Admin",
+            "outro-admin@example.com",
+            "SenhaLegada!123",
+            database_url=origem_url,
+        )
+
+        try:
+            with self.assertRaisesRegex(ValueError, "Já existe um administrador ativo"):
+                migrar_administrador_sqlite(
+                    origem,
+                    "outro-admin@example.com",
+                    database_url=self.database_url,
+                )
+            self.assertIsNotNone(
+                autenticar_usuario("admin@example.com", "SenhaSegura!123")
+            )
+        finally:
+            _engine_para_url(origem_url).dispose()
 
     def test_approval_and_account_creation_validate_permissions(self):
         request_id = criar_usuario("Visitante", "visitante@example.com", "SenhaSegura!456")
@@ -179,12 +472,13 @@ class CalibrationStoreTests(unittest.TestCase):
         redefinir_senha_administrador(
             "admin@example.com",
             "NovaSenhaSegura!789",
+            "admin@example.com",
         )
 
         self.assertIsNone(autenticar_usuario("admin@example.com", "SenhaSegura!123"))
         admin = autenticar_usuario("admin@example.com", "NovaSenhaSegura!789")
         self.assertEqual(admin["perfil"], "ADMIN")
-        eventos = carregar_auditoria_eventos()
+        eventos = carregar_auditoria_eventos("admin@example.com")
         self.assertIn(
             "Senha de administrador redefinida",
             eventos["Tipo de Evento"].tolist(),
@@ -209,32 +503,61 @@ class CalibrationStoreTests(unittest.TestCase):
         self.assertEqual(first, {"novos": 1, "atualizados": 0, "inalterados": 0})
         self.assertEqual(second, {"novos": 0, "atualizados": 1, "inalterados": 0})
 
-        equipamentos = carregar_equipamentos()
+        equipamentos = carregar_equipamentos("admin@example.com")
         self.assertEqual(len(equipamentos), 1)
         self.assertEqual(equipamentos.iloc[0]["Fabricante"], "Fabricante Novo")
         self.assertEqual(equipamentos.iloc[0]["Código Normalizado"], "E10060")
 
-        alteracoes = carregar_auditoria_alteracoes()
+        alteracoes = carregar_auditoria_alteracoes("admin@example.com")
         self.assertIn("Cadastro", alteracoes["Campo Alterado"].tolist())
         self.assertIn("Fabricante", alteracoes["Campo Alterado"].tolist())
-        self.assertEqual(len(carregar_historico_equipamento("E 10060")), 2)
+        self.assertEqual(
+            len(carregar_historico_equipamento("E 10060", "admin@example.com")),
+            2,
+        )
         registrar_evento(
             "qualidade@example.com",
             "Equipamento excluído",
             "Registro excluído por solicitação administrativa.",
             "E 10060",
         )
-        historico = carregar_historico_equipamento("E 10060")
+        historico = carregar_historico_equipamento("E 10060", "admin@example.com")
         self.assertEqual(len(historico), 3)
         self.assertIn("Equipamento excluído", historico["Campo"].tolist())
-        eventos = carregar_auditoria_eventos()
+        eventos = carregar_auditoria_eventos("admin@example.com")
         self.assertIn("Equipamento cadastrado", eventos["Tipo de Evento"].tolist())
         self.assertEqual(
             eventos["Tipo de Evento"].tolist().count("Importação realizada"),
             2,
         )
 
-    def test_equipment_summary_reads_existing_data_without_initializing_database(self):
+    def test_equipment_audit_events_are_loaded_in_pages(self):
+        with _engine_para_url(self.database_url).begin() as conexao:
+            conexao.execute(delete(auditoria_eventos))
+        for indice in range(55):
+            registrar_evento(
+                "admin@example.com",
+                "Evento de paginação",
+                f"Registro {indice}",
+            )
+
+        primeira_pagina = carregar_auditoria_eventos("admin@example.com")
+        segunda_pagina = carregar_auditoria_eventos("admin@example.com", 51, 50)
+
+        self.assertEqual(len(primeira_pagina), 51)
+        self.assertEqual(len(segunda_pagina), 5)
+        self.assertNotEqual(
+            primeira_pagina.iloc[49]["Descrição"],
+            segunda_pagina.iloc[0]["Descrição"],
+        )
+
+    def test_equipment_audit_rejects_invalid_pagination(self):
+        with self.assertRaisesRegex(ValueError, "limite da página"):
+            carregar_auditoria_eventos("admin@example.com", 0)
+        with self.assertRaisesRegex(ValueError, "deslocamento da página"):
+            carregar_auditoria_eventos("admin@example.com", 10, -1)
+
+    def test_equipment_summary_initializes_before_reading_existing_data(self):
         quality = criar_usuario(
             "Pessoa Qualidade",
             "qualidade@example.com",
@@ -247,11 +570,7 @@ class CalibrationStoreTests(unittest.TestCase):
         )
         importar_equipamentos(equipment, "qualidade@example.com")
 
-        with patch(
-            "database.calibration_store.inicializar_banco",
-            side_effect=AssertionError("The summary must not initialize or migrate the database."),
-        ):
-            self.assertEqual(resumir_equipamentos(), (1, 1))
+        self.assertEqual(resumir_equipamentos(), (1, 1))
 
     def test_import_rejects_duplicate_normalized_codes_and_readers(self):
         quality = criar_usuario(
@@ -307,6 +626,20 @@ class CalibrationStoreTests(unittest.TestCase):
         )
 
         self.assertEqual(primeira_gravacao, segunda_gravacao)
+        with ThreadPoolExecutor(max_workers=8) as executor:
+            gravacoes_concorrentes = list(
+                executor.map(
+                    lambda _: salvar_analise_certificado(
+                        "certificado.pdf",
+                        pdf,
+                        resultado,
+                        medicoes,
+                        "admin@example.com",
+                    ),
+                    range(8),
+                )
+            )
+        self.assertEqual(set(gravacoes_concorrentes), {primeira_gravacao})
         historico = listar_analises_certificados()
         self.assertEqual(len(historico), 1)
         analise = carregar_analise_certificado(primeira_gravacao)
@@ -351,7 +684,7 @@ class CalibrationStoreTests(unittest.TestCase):
             "qualidade@example.com",
         )
         self.assertEqual(result, {"novos": 1, "atualizados": 0, "inalterados": 0})
-        persisted = carregar_equipamentos()
+        persisted = carregar_equipamentos("admin@example.com")
         self.assertEqual(persisted.loc[0, "Nº Equipamento"], "E-20001")
         self.assertEqual(persisted.loc[0, "Status Calibração"], "A VENCER")
         self.assertEqual(persisted.loc[0, "Fabricante"], "Não Definido")

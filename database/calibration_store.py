@@ -10,13 +10,14 @@ from pathlib import Path
 import re
 import sqlite3
 import tempfile
-from typing import Any
+from typing import Any, Mapping
 
 import bcrypt
 import pandas as pd
 from sqlalchemy import (
     Column,
     DateTime,
+    Index,
     Integer,
     LargeBinary,
     MetaData,
@@ -32,7 +33,12 @@ from sqlalchemy import (
 from sqlalchemy.engine import Engine
 from sqlalchemy.exc import IntegrityError
 from streamlit.errors import StreamlitSecretNotFoundError
+
+from core.time_utils import APPLICATION_TIMEZONE
 import streamlit as st
+
+from core.business_rules import PERFIS_SISTEMA, perfil_permitido
+from core.pagination import validar_paginacao
 
 
 LEGACY_DATABASE_PATH = Path(__file__).resolve().parent / "calibracao.db"
@@ -42,7 +48,8 @@ DATABASE_PATH = (
     / "calibracao.db"
 )
 DATABASE_URL_SECRET = "QMAX_CALIBRACAO_DATABASE_URL"
-PERFIS_USUARIO = ("ADMIN", "QUALIDADE", "LEITOR")
+REQUIRE_SHARED_DATABASE_SECRET = "QMAX_REQUIRE_SHARED_DATABASE"
+PERFIS_USUARIO = PERFIS_SISTEMA
 STATUS_USUARIO = ("PENDENTE", "ATIVO", "REJEITADO")
 PAPEIS_AUDITORIA = {"ADMIN", "QUALIDADE"}
 logger = logging.getLogger(__name__)
@@ -105,6 +112,24 @@ certificados = Table(
     Column("usuario", String(320), nullable=False),
     Column("criado_em", DateTime(timezone=True), nullable=False),
 )
+Index(
+    "ix_cal_certificados_criado_id",
+    certificados.c.criado_em,
+    certificados.c.id,
+)
+Index(
+    "ix_cal_usuarios_status_criado",
+    usuarios.c.status,
+    usuarios.c.criado_em,
+)
+Index(
+    "ix_cal_equipamentos_proxima_calibracao",
+    equipamentos.c.proxima_calibracao,
+)
+Index(
+    "ix_cal_equipamentos_status_calibracao",
+    equipamentos.c.status_calibracao,
+)
 
 auditoria_alteracoes = Table(
     "auditoria_alteracoes",
@@ -119,6 +144,17 @@ auditoria_alteracoes = Table(
     Column("valor_novo", Text, nullable=False),
     Column("tipo_alteracao", String(30), nullable=False),
 )
+Index(
+    "ix_cal_auditoria_alteracoes_data_id",
+    auditoria_alteracoes.c.data_hora,
+    auditoria_alteracoes.c.id,
+)
+Index(
+    "ix_cal_auditoria_alteracoes_codigo_data",
+    auditoria_alteracoes.c.codigo_normalizado,
+    auditoria_alteracoes.c.data_hora,
+    auditoria_alteracoes.c.id,
+)
 
 auditoria_eventos = Table(
     "auditoria_eventos",
@@ -131,6 +167,17 @@ auditoria_eventos = Table(
     Column("equipamento", String(200), nullable=False, default=""),
     Column("codigo_normalizado", String(200), nullable=False, default=""),
 )
+Index(
+    "ix_cal_auditoria_eventos_data_id",
+    auditoria_eventos.c.data_hora,
+    auditoria_eventos.c.id,
+)
+Index(
+    "ix_cal_auditoria_eventos_codigo_data",
+    auditoria_eventos.c.codigo_normalizado,
+    auditoria_eventos.c.data_hora,
+    auditoria_eventos.c.id,
+)
 
 
 def _url_configurada() -> str:
@@ -140,13 +187,48 @@ def _url_configurada() -> str:
             url = st.secrets.get(DATABASE_URL_SECRET)
         except StreamlitSecretNotFoundError:
             url = None
+    if url:
+        url = str(url).strip()
+    exigir_banco_compartilhado = os.environ.get(
+        REQUIRE_SHARED_DATABASE_SECRET
+    )
+    if exigir_banco_compartilhado is None:
+        try:
+            exigir_banco_compartilhado = st.secrets.get(
+                REQUIRE_SHARED_DATABASE_SECRET,
+                False,
+            )
+        except StreamlitSecretNotFoundError:
+            exigir_banco_compartilhado = False
+    if not isinstance(exigir_banco_compartilhado, bool):
+        valor_obrigatoriedade = str(exigir_banco_compartilhado).strip().casefold()
+        if valor_obrigatoriedade in {"1", "true", "yes", "sim"}:
+            exigir_banco_compartilhado = True
+        elif valor_obrigatoriedade in {"0", "false", "no", "não", "nao", ""}:
+            exigir_banco_compartilhado = False
+        else:
+            raise ValueError(
+                f"{REQUIRE_SHARED_DATABASE_SECRET} deve ser true ou false."
+            )
     if not url:
+        if exigir_banco_compartilhado:
+            raise RuntimeError(
+                f"{DATABASE_URL_SECRET} não foi configurada. "
+                f"Configure a conexão PostgreSQL persistente antes de iniciar o app."
+            )
         _migrar_banco_local(LEGACY_DATABASE_PATH, DATABASE_PATH)
         return f"sqlite:///{DATABASE_PATH.resolve().as_posix()}"
     if url.startswith("postgres://"):
         url = "postgresql+psycopg://" + url[len("postgres://") :]
     elif url.startswith("postgresql://"):
         url = "postgresql+psycopg://" + url[len("postgresql://") :]
+    if exigir_banco_compartilhado and not url.startswith(
+        ("postgresql://", "postgresql+psycopg://")
+    ):
+        raise ValueError(
+            f"{REQUIRE_SHARED_DATABASE_SECRET} está ativo, mas "
+            f"{DATABASE_URL_SECRET} não aponta para PostgreSQL."
+        )
     return url
 
 
@@ -211,7 +293,8 @@ def _engine(database_url: str | None = None) -> Engine:
     return _engine_para_url(database_url or _url_configurada())
 
 
-def inicializar_banco(database_url: str | None = None) -> None:
+@lru_cache(maxsize=4)
+def _inicializar_banco_para_url(database_url: str) -> None:
     engine = _engine(database_url)
     metadata.create_all(engine)
     colunas_auditoria = {
@@ -234,6 +317,10 @@ def inicializar_banco(database_url: str | None = None) -> None:
                 "ALTER TABLE auditoria_eventos "
                 "ADD COLUMN codigo_normalizado VARCHAR(200) NOT NULL DEFAULT ''"
             )
+
+
+def inicializar_banco(database_url: str | None = None) -> None:
+    _inicializar_banco_para_url(database_url or _url_configurada())
 
 
 def _agora() -> datetime:
@@ -298,9 +385,10 @@ def registrar_evento(
     if not tipo_evento.strip() or not descricao.strip():
         raise ValueError("Tipo e descrição do evento são obrigatórios.")
     with _engine(database_url).begin() as conexao:
+        actor = _exigir_perfil(conexao, usuario, {"ADMIN", "QUALIDADE"})
         _registrar_evento(
             conexao,
-            usuario.strip() or "sistema",
+            actor["email"],
             tipo_evento.strip(),
             descricao.strip(),
             equipamento.strip(),
@@ -342,6 +430,12 @@ def registrar_auditoria(
             f"'{'' if valor_novo is None else valor_novo}'.",
             equipamento.strip(),
         )
+
+
+def perfil_autorizado(usuario: Any, perfis: set[str]) -> bool:
+    if isinstance(usuario, dict):
+        return perfil_permitido(usuario.get("perfil"), perfis)
+    return perfil_permitido(getattr(usuario, "perfil", None), perfis)
 
 
 def _exigir_perfil(
@@ -427,11 +521,185 @@ def provisionar_administrador(
         )
 
 
-def redefinir_senha_administrador(email: str, senha: str) -> None:
+def migrar_administrador_sqlite(
+    caminho_origem: str | Path,
+    email: str,
+    database_url: str | None = None,
+) -> None:
+    email = _validar_email(email)
+    origem = Path(caminho_origem).expanduser()
+    if not origem.is_file():
+        raise FileNotFoundError(f"Banco SQLite de origem não encontrado: {origem}")
+
+    banco_origem = sqlite3.connect(str(origem.resolve()))
+    try:
+        banco_origem.row_factory = sqlite3.Row
+        banco_origem.execute("PRAGMA query_only = ON")
+        tabela = banco_origem.execute(
+            "SELECT 1 FROM sqlite_master "
+            "WHERE type = 'table' AND name = 'cal_usuarios'"
+        ).fetchone()
+        if tabela is None:
+            raise ValueError(
+                "O banco de origem não contém usuários da Gestão de Calibração."
+            )
+        usuario_origem = banco_origem.execute(
+            "SELECT nome, email, senha_hash, perfil, status, criado_em, "
+            "aprovado_por, aprovado_em FROM cal_usuarios "
+            "WHERE email = ? COLLATE NOCASE",
+            (email,),
+        ).fetchone()
+    except sqlite3.Error as erro:
+        logger.exception("Falha ao ler o administrador do banco SQLite de origem.")
+        raise OSError("Não foi possível ler o banco SQLite de origem.") from erro
+    finally:
+        banco_origem.close()
+
+    if usuario_origem is None:
+        raise ValueError(
+            f"Não foi encontrado cadastro para {email} no banco de origem."
+        )
+    if (
+        str(usuario_origem["perfil"]).upper() != "ADMIN"
+        or str(usuario_origem["status"]).upper() != "ATIVO"
+    ):
+        raise ValueError(
+            "A conta de origem precisa ser um administrador ativo."
+        )
+    senha_hash = str(usuario_origem["senha_hash"])
+    if len(senha_hash) != 60 or not senha_hash.startswith(
+        ("$2a$", "$2b$", "$2y$")
+    ):
+        raise ValueError("A conta de origem não possui um hash de senha válido.")
+
+    def converter_data(valor: Any, campo: str) -> datetime | None:
+        if valor is None:
+            return None
+        try:
+            data = (
+                valor
+                if isinstance(valor, datetime)
+                else datetime.fromisoformat(str(valor))
+            )
+        except ValueError as erro:
+            raise ValueError(
+                f"A data {campo} do administrador de origem é inválida."
+            ) from erro
+        if data.tzinfo is None:
+            return data.replace(tzinfo=timezone.utc)
+        return data
+
+    criado_em = converter_data(usuario_origem["criado_em"], "criado_em")
+    if criado_em is None:
+        raise ValueError("A conta de origem não possui data de criação.")
+    aprovado_em = converter_data(usuario_origem["aprovado_em"], "aprovado_em")
+
+    inicializar_banco(database_url)
+    with _engine(database_url).begin() as conexao:
+        administrador_ativo = conexao.execute(
+            select(usuarios.c.id).where(
+                usuarios.c.perfil == "ADMIN",
+                usuarios.c.status == "ATIVO",
+            ).limit(1)
+        ).first()
+        if administrador_ativo is not None:
+            raise ValueError(
+                "Já existe um administrador ativo no banco de destino; "
+                "nenhuma conta foi migrada."
+            )
+        usuario_existente = conexao.execute(
+            select(usuarios.c.id).where(usuarios.c.email == email)
+        ).first()
+        if usuario_existente is not None:
+            raise ValueError(
+                "Já existe uma conta com esse e-mail no banco de destino; "
+                "use o fluxo de recuperação em vez de sobrescrevê-la."
+            )
+        conexao.execute(
+            insert(usuarios).values(
+                nome=usuario_origem["nome"],
+                email=email,
+                senha_hash=senha_hash,
+                perfil="ADMIN",
+                status="ATIVO",
+                criado_em=criado_em,
+                aprovado_por=usuario_origem["aprovado_por"] or email,
+                aprovado_em=aprovado_em or _agora(),
+            )
+        )
+        _registrar_evento(
+            conexao,
+            email,
+            "Administrador migrado do SQLite",
+            f"Conta de administrador {email} migrada do banco SQLite legado.",
+        )
+
+
+def recuperar_primeiro_administrador(
+    nome: str,
+    email: str,
+    senha: str,
+    database_url: str | None = None,
+) -> None:
+    nome = nome.strip()
+    email = _validar_email(email)
+    if not nome:
+        raise ValueError("Informe o nome do administrador.")
+    hash_senha = _hash_senha(senha)
+    inicializar_banco(database_url)
+    with _engine(database_url).begin() as conexao:
+        administrador_ativo = conexao.execute(
+            select(usuarios.c.id).where(
+                usuarios.c.perfil == "ADMIN",
+                usuarios.c.status == "ATIVO",
+            ).limit(1)
+        ).first()
+        if administrador_ativo is not None:
+            raise ValueError(
+                "Já existe um administrador ativo. Use o fluxo normal de "
+                "redefinição de senha ou aprovação."
+            )
+
+        usuario = conexao.execute(
+            select(usuarios.c.id).where(usuarios.c.email == email)
+        ).first()
+        if usuario is None:
+            raise ValueError(
+                "Não existe cadastro para esse e-mail. Se o banco estiver vazio, "
+                "use database.provision_calibration_admin."
+            )
+
+        agora = _agora()
+        conexao.execute(
+            update(usuarios)
+            .where(usuarios.c.id == usuario.id)
+            .values(
+                nome=nome,
+                senha_hash=hash_senha,
+                perfil="ADMIN",
+                status="ATIVO",
+                aprovado_por=email,
+                aprovado_em=agora,
+            )
+        )
+        _registrar_evento(
+            conexao,
+            email,
+            "Primeiro administrador recuperado",
+            f"Conta {email} promovida a ADMIN e senha redefinida.",
+        )
+
+
+def redefinir_senha_administrador(
+    email: str,
+    senha: str,
+    solicitante: str,
+) -> None:
     email = _validar_email(email)
     hash_senha = _hash_senha(senha)
     inicializar_banco()
     with _engine().begin() as conexao:
+        _exigir_perfil(conexao, solicitante, {"ADMIN"})
         administrador = conexao.execute(
             select(usuarios.c.id).where(
                 usuarios.c.email == email,
@@ -505,7 +773,23 @@ def usuario_ativo(email: str) -> dict[str, Any] | None:
     }
 
 
-def listar_usuarios(status: str | None = None) -> pd.DataFrame:
+def administrador_configurado() -> bool:
+    inicializar_banco()
+    with _engine().connect() as conexao:
+        return (
+            conexao.execute(
+                select(usuarios.c.id)
+                .where(
+                    usuarios.c.perfil == "ADMIN",
+                    usuarios.c.status == "ATIVO",
+                )
+                .limit(1)
+            ).first()
+            is not None
+        )
+
+
+def listar_usuarios(solicitante: str, status: str | None = None) -> pd.DataFrame:
     inicializar_banco()
     consulta = select(
         usuarios.c.id,
@@ -522,7 +806,25 @@ def listar_usuarios(status: str | None = None) -> pd.DataFrame:
             raise ValueError("Status de usuário inválido.")
         consulta = consulta.where(usuarios.c.status == status)
     with _engine().connect() as conexao:
+        _exigir_perfil(conexao, solicitante, {"ADMIN"})
         return pd.read_sql(consulta.order_by(usuarios.c.criado_em), conexao)
+
+
+def listar_usuarios_para_responsaveis(solicitante: str) -> pd.DataFrame:
+    inicializar_banco()
+    with _engine().connect() as conexao:
+        _exigir_perfil(conexao, solicitante, {"ADMIN", "QUALIDADE"})
+        return pd.read_sql(
+            select(
+                usuarios.c.nome,
+                usuarios.c.email,
+                usuarios.c.perfil,
+            ).where(
+                usuarios.c.status == "ATIVO",
+                usuarios.c.perfil.in_(PAPEIS_AUDITORIA),
+            ),
+            conexao,
+        )
 
 
 def aprovar_solicitacao(
@@ -760,24 +1062,42 @@ def salvar_analise_certificado(
         date_format="iso",
     )
     inicializar_banco()
-    with _engine().begin() as conexao:
-        existente = conexao.execute(
-            select(certificados).where(
-                certificados.c.chave_analise == chave_analise
-            )
-        ).mappings().first()
-        valores = {
-            "hash_pdf": hash_pdf,
-            "nome_arquivo": str(nome_arquivo),
-            "conteudo_pdf": conteudo_pdf,
-            "resultado_json": resultado_json,
-            "medicoes_json": medicoes_json,
-            "usuario": _normalizar_email(usuario)
-            if usuario != "Não autenticado"
-            else usuario,
-            "criado_em": _agora(),
-        }
-        if existente is None:
+    valores = {
+        "hash_pdf": hash_pdf,
+        "nome_arquivo": str(nome_arquivo),
+        "conteudo_pdf": conteudo_pdf,
+        "resultado_json": resultado_json,
+        "medicoes_json": medicoes_json,
+        "usuario": _normalizar_email(usuario)
+        if usuario != "Não autenticado"
+        else usuario,
+        "criado_em": _agora(),
+    }
+
+    def registro_inalterado(registro) -> bool:
+        return all(
+            registro[campo] == valor
+            for campo, valor in valores.items()
+            if campo != "criado_em"
+        )
+
+    try:
+        with _engine().begin() as conexao:
+            existente = conexao.execute(
+                select(certificados).where(
+                    certificados.c.chave_analise == chave_analise
+                )
+            ).mappings().first()
+            if existente is not None:
+                if registro_inalterado(existente):
+                    return int(existente["id"])
+                conexao.execute(
+                    update(certificados)
+                    .where(certificados.c.id == existente["id"])
+                    .values(**valores)
+                )
+                return int(existente["id"])
+
             chave = conexao.execute(
                 insert(certificados).values(
                     chave_analise=chave_analise,
@@ -785,18 +1105,23 @@ def salvar_analise_certificado(
                 )
             )
             return int(chave.inserted_primary_key[0])
-        if all(
-            existente[campo] == valor
-            for campo, valor in valores.items()
-            if campo != "criado_em"
-        ):
+    except IntegrityError:
+        with _engine().begin() as conexao:
+            existente = conexao.execute(
+                select(certificados).where(
+                    certificados.c.chave_analise == chave_analise
+                )
+            ).mappings().first()
+            if existente is None:
+                raise
+            if registro_inalterado(existente):
+                return int(existente["id"])
+            conexao.execute(
+                update(certificados)
+                .where(certificados.c.id == existente["id"])
+                .values(**valores)
+            )
             return int(existente["id"])
-        conexao.execute(
-            update(certificados)
-            .where(certificados.c.id == existente["id"])
-            .values(**valores)
-        )
-        return int(existente["id"])
 
 
 def listar_analises_certificados(limite: int = 100) -> pd.DataFrame:
@@ -839,9 +1164,10 @@ def carregar_analise_certificado(analise_id: int) -> dict[str, Any]:
     }
 
 
-def carregar_equipamentos() -> pd.DataFrame:
+def carregar_equipamentos(usuario: str) -> pd.DataFrame:
     inicializar_banco()
     with _engine().connect() as conexao:
+        _exigir_perfil(conexao, usuario, set(PERFIS_USUARIO))
         registros = pd.read_sql(
             select(
                 equipamentos.c.codigo_normalizado,
@@ -873,6 +1199,7 @@ def carregar_equipamentos() -> pd.DataFrame:
 
 
 def resumir_equipamentos() -> tuple[int, int]:
+    inicializar_banco()
     with _engine().connect() as conexao:
         registros = pd.read_sql(
             select(equipamentos.c.proxima_calibracao),
@@ -887,9 +1214,15 @@ def resumir_equipamentos() -> tuple[int, int]:
     return len(registros), int(status.eq("VENCIDO").sum())
 
 
-def carregar_auditoria_alteracoes() -> pd.DataFrame:
+def carregar_auditoria_alteracoes(
+    usuario: str,
+    limite: int = 51,
+    deslocamento: int = 0,
+) -> pd.DataFrame:
+    validar_paginacao(limite, deslocamento)
     inicializar_banco()
     with _engine().connect() as conexao:
+        _exigir_perfil(conexao, usuario, PAPEIS_AUDITORIA)
         return pd.read_sql(
             select(
                 auditoria_alteracoes.c.data_hora.label("Data/Hora"),
@@ -899,15 +1232,22 @@ def carregar_auditoria_alteracoes() -> pd.DataFrame:
                 auditoria_alteracoes.c.valor_antigo.label("Valor Antigo"),
                 auditoria_alteracoes.c.valor_novo.label("Valor Novo"),
                 auditoria_alteracoes.c.tipo_alteracao.label("Tipo de Alteração"),
-            ).order_by(auditoria_alteracoes.c.data_hora.desc()),
+            )
+            .order_by(
+                auditoria_alteracoes.c.data_hora.desc(),
+                auditoria_alteracoes.c.id.desc(),
+            )
+            .limit(limite)
+            .offset(deslocamento),
             conexao,
         )
 
 
-def carregar_historico_equipamento(codigo: str) -> pd.DataFrame:
+def carregar_historico_equipamento(codigo: str, usuario: str) -> pd.DataFrame:
     inicializar_banco()
     codigo = normalizar_codigo(codigo)
     with _engine().connect() as conexao:
+        _exigir_perfil(conexao, usuario, set(PERFIS_USUARIO))
         alteracoes = pd.read_sql(
             select(
                 auditoria_alteracoes.c.data_hora.label("Data"),
@@ -956,9 +1296,15 @@ def carregar_historico_equipamento(codigo: str) -> pd.DataFrame:
     return historico.sort_values("Data", ascending=False, kind="stable")
 
 
-def carregar_auditoria_eventos() -> pd.DataFrame:
+def carregar_auditoria_eventos(
+    usuario: str,
+    limite: int = 51,
+    deslocamento: int = 0,
+) -> pd.DataFrame:
+    validar_paginacao(limite, deslocamento)
     inicializar_banco()
     with _engine().connect() as conexao:
+        _exigir_perfil(conexao, usuario, PAPEIS_AUDITORIA)
         return pd.read_sql(
             select(
                 auditoria_eventos.c.data_hora.label("Data/Hora"),
@@ -966,30 +1312,114 @@ def carregar_auditoria_eventos() -> pd.DataFrame:
                 auditoria_eventos.c.tipo_evento.label("Tipo de Evento"),
                 auditoria_eventos.c.descricao.label("Descrição"),
                 auditoria_eventos.c.equipamento.label("Equipamento"),
-            ).order_by(auditoria_eventos.c.data_hora.desc()),
+            )
+            .order_by(
+                auditoria_eventos.c.data_hora.desc(),
+                auditoria_eventos.c.id.desc(),
+            )
+            .limit(limite)
+            .offset(deslocamento),
             conexao,
         )
 
 
-def exportar_dataframe_excel(dataframe: pd.DataFrame, nome_aba: str) -> bytes:
+def _metadados_exportacao(
+    dataframe: pd.DataFrame,
+    contexto: Mapping[str, Any] | None = None,
+) -> pd.DataFrame:
+    linhas = [
+        (
+            "Gerado em",
+            datetime.now(APPLICATION_TIMEZONE).isoformat(timespec="seconds"),
+        ),
+        ("Registros exportados", len(dataframe)),
+    ]
+    if contexto:
+        linhas.extend(
+            (str(chave), str(valor).replace("\r", " ").replace("\n", " "))
+            for chave, valor in contexto.items()
+        )
+    return pd.DataFrame(linhas, columns=["Informação", "Valor"])
+
+
+def exportar_dataframe_excel(
+    dataframe: pd.DataFrame,
+    nome_aba: str,
+    contexto: Mapping[str, Any] | None = None,
+    ajustar_largura: bool = False,
+) -> bytes:
     from io import BytesIO
 
+    dataframe_excel = dataframe.copy()
+    fuso_local = APPLICATION_TIMEZONE
+    caracteres_xml_invalidos = re.compile(r"[\x00-\x08\x0B\x0C\x0E-\x1F]")
+    for coluna in dataframe_excel.columns:
+        valores = dataframe_excel[coluna]
+        if isinstance(valores.dtype, pd.DatetimeTZDtype):
+            dataframe_excel[coluna] = valores.dt.tz_convert(
+                fuso_local
+            ).dt.tz_localize(None)
+        dataframe_excel[coluna] = dataframe_excel[coluna].map(
+            lambda valor: (
+                valor.astimezone(fuso_local).replace(tzinfo=None)
+                if isinstance(valor, datetime) and valor.tzinfo is not None
+                else caracteres_xml_invalidos.sub("", valor)
+                if isinstance(valor, str)
+                else valor
+            )
+        )
+
     buffer = BytesIO()
+    nome_aba = nome_aba.strip()[:31] or "Dados"
+    nome_contexto = "Metadados" if nome_aba.casefold() == "contexto" else "Contexto"
     with pd.ExcelWriter(buffer, engine="openpyxl") as escritor:
-        dataframe.to_excel(
+        dataframe_excel.to_excel(
             escritor,
-            sheet_name=nome_aba[:31],
+            sheet_name=nome_aba,
             index=False,
         )
-        escritor.sheets[nome_aba[:31]].freeze_panes = "A2"
-        escritor.sheets[nome_aba[:31]].auto_filter.ref = (
-            escritor.sheets[nome_aba[:31]].dimensions
+        planilha = escritor.sheets[nome_aba]
+        planilha.freeze_panes = "A2"
+        if dataframe_excel.shape[1]:
+            planilha.auto_filter.ref = planilha.dimensions
+        if ajustar_largura:
+            for coluna in planilha.columns:
+                letra = coluna[0].column_letter
+                largura = max(
+                    (len(str(celula.value or "")) for celula in coluna),
+                    default=10,
+                )
+                planilha.column_dimensions[letra].width = min(
+                    max(largura + 2, 12),
+                    48,
+                )
+        metadados = _metadados_exportacao(dataframe_excel, contexto)
+        metadados.to_excel(
+            escritor,
+            sheet_name=nome_contexto,
+            index=False,
         )
+        escritor.sheets[nome_contexto].freeze_panes = "A2"
+        escritor.sheets[nome_contexto].column_dimensions["A"].width = 28
+        escritor.sheets[nome_contexto].column_dimensions["B"].width = 60
     return buffer.getvalue()
 
 
-def exportar_dataframe_csv(dataframe: pd.DataFrame) -> bytes:
-    return dataframe.to_csv(index=False).encode("utf-8-sig")
+def exportar_dataframe_csv(
+    dataframe: pd.DataFrame,
+    contexto: Mapping[str, Any] | None = None,
+) -> bytes:
+    metadados = _metadados_exportacao(dataframe, contexto)
+    linhas_contexto = [
+        "# Exportação QMAX",
+        *(
+            f"# {linha['Informação']}: {linha['Valor']}"
+            for linha in metadados.to_dict(orient="records")
+        ),
+        "",
+    ]
+    conteudo = "\n".join(linhas_contexto) + dataframe.to_csv(index=False)
+    return conteudo.encode("utf-8-sig")
 
 
 __all__ = [
@@ -1007,10 +1437,13 @@ __all__ = [
     "criar_usuario",
     "exportar_dataframe_csv",
     "exportar_dataframe_excel",
+    "perfil_autorizado",
     "importar_equipamentos",
     "inicializar_banco",
     "listar_analises_certificados",
+    "listar_usuarios_para_responsaveis",
     "listar_usuarios",
+    "migrar_administrador_sqlite",
     "normalizar_codigo",
     "provisionar_administrador",
     "redefinir_senha_administrador",

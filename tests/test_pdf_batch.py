@@ -111,4 +111,5 @@ class CertificateBatchTests(unittest.TestCase):
             falha["Resultado"],
             "Falha ao processar — erro inesperado",
         )
-        self.assertIn("PDF inválido", falha["Detalhe"])
+        self.assertNotIn("PDF inválido", falha["Detalhe"])
+        self.assertIn("falha inesperada", falha["Detalhe"])

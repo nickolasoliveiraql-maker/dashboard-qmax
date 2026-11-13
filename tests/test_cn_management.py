@@ -9,20 +9,25 @@ from unittest.mock import patch
 
 import openpyxl
 import pandas as pd
-from sqlalchemy import func, inspect, select
+from sqlalchemy import func, inspect, insert, select
 
 from core.cn_management import (
+    _acoes_prioritarias,
     _contagens_status,
     _codigo_linha_para_familia,
     _dados_gantt_cns,
     _figura_gantt_cns,
     _formatar_identificador_cn,
+    _formatar_data_hora_local,
+    _garantir_responsavel_usuario,
     _indicadores_dashboard,
     _referencias_para_familia,
     analisar_planilha_cns,
 )
+from core.time_utils import converter_para_horario_local
 from database.calibration_store import (
     DATABASE_URL_SECRET,
+    REQUIRE_SHARED_DATABASE_SECRET,
     _engine_para_url,
     autenticar_usuario,
     aprovar_solicitacao,
@@ -41,6 +46,7 @@ from database.cn_store import (
     cn_notificacoes,
     cn_registros,
     carregar_cns,
+    carregar_responsaveis,
     carregar_notificacoes,
     carregar_referencias_cns,
     carregar_todas_notificacoes_administracao,
@@ -123,7 +129,10 @@ class CNManagementTests(unittest.TestCase):
         )
         self.env_patch = patch.dict(
             os.environ,
-            {DATABASE_URL_SECRET: self.database_url},
+            {
+                DATABASE_URL_SECRET: self.database_url,
+                REQUIRE_SHARED_DATABASE_SECRET: "false",
+            },
         )
         self.env_patch.start()
         inicializar_banco(self.database_url)
@@ -164,6 +173,142 @@ class CNManagementTests(unittest.TestCase):
         self.assertEqual(cns.iloc[0]["status"], "ATRASADO")
         self.assertIsNone(cns.iloc[0]["etapas"][0]["data_conclusao"])
         self.assertEqual(cns.iloc[0]["etapas"][0]["status_calculado"], "ATRASADO")
+
+    def test_cn_summary_initializes_empty_database(self):
+        with tempfile.TemporaryDirectory() as diretorio:
+            database_url = "sqlite:///" + (Path(diretorio) / "cn-summary.db").as_posix()
+            try:
+                self.assertEqual(resumir_cns(database_url), (0, 0))
+            finally:
+                _engine_para_url(database_url).dispose()
+
+    def test_cn_loader_initializes_empty_database(self):
+        with tempfile.TemporaryDirectory() as diretorio:
+            database_url = "sqlite:///" + (Path(diretorio) / "cn-loader.db").as_posix()
+            try:
+                registros = carregar_cns(database_url)
+                self.assertTrue(registros.empty)
+                self.assertTrue(inspect(_engine(database_url)).has_table("cn_registros"))
+            finally:
+                _engine_para_url(database_url).dispose()
+
+    def test_cn_schema_creates_indexes_for_list_and_history_queries(self):
+        inicializar_banco(self.database_url)
+        inspector = inspect(_engine(self.database_url))
+        indices_registros = {
+            indice["name"]
+            for indice in inspector.get_indexes("cn_registros")
+        }
+        indices_etapas = {
+            indice["name"]
+            for indice in inspector.get_indexes("cn_etapas")
+        }
+        indices_auditoria = {
+            indice["name"]
+            for indice in inspector.get_indexes("cn_auditoria")
+        }
+        indices_notificacoes = {
+            indice["name"]
+            for indice in inspector.get_indexes("cn_notificacoes")
+        }
+
+        self.assertIn("ix_cn_registros_status", indices_registros)
+        self.assertIn("ix_cn_registros_familia", indices_registros)
+        self.assertIn("ix_cn_etapas_responsavel_prazo", indices_etapas)
+        self.assertIn("ix_cn_auditoria_data_id", indices_auditoria)
+        self.assertIn("ix_cn_notificacoes_dest_data_id", indices_notificacoes)
+
+    def test_approved_user_is_added_as_responsible_when_none_are_active(self):
+        responsavel = carregar_responsaveis(self.database_url).iloc[0]
+        administrar_responsavel(
+            int(responsavel["id"]),
+            responsavel["usuario"],
+            responsavel["email"],
+            responsavel["setor"],
+            False,
+            "admin@example.com",
+            self.database_url,
+        )
+
+        responsaveis = _garantir_responsavel_usuario(
+            {
+                "nome": "Admin CN",
+                "email": "admin@example.com",
+                "perfil": "ADMIN",
+            },
+            self.database_url,
+        )
+
+        self.assertEqual(responsaveis["email"].tolist(), ["admin@example.com"])
+        self.assertEqual(responsaveis.iloc[0]["setor"], "Não informado")
+
+    def test_active_cn_users_are_added_as_responsibles_and_pending_users_are_omitted(self):
+        request_id = criar_usuario(
+            "Giovana Oliveira",
+            "giovana@example.com",
+            "SenhaSegura!456",
+        )
+        usuario_sessao = {
+            "nome": "Admin CN",
+            "email": "admin@example.com",
+            "perfil": "ADMIN",
+        }
+
+        responsaveis = _garantir_responsavel_usuario(
+            usuario_sessao,
+            self.database_url,
+        )
+        self.assertNotIn("giovana@example.com", responsaveis["email"].tolist())
+
+        aprovar_solicitacao(request_id, "admin@example.com", "QUALIDADE")
+        responsaveis = _garantir_responsavel_usuario(
+            usuario_sessao,
+            self.database_url,
+        )
+
+        giovana = responsaveis.loc[
+            responsaveis["email"] == "giovana@example.com"
+        ].iloc[0]
+        self.assertEqual(giovana["usuario"], "Giovana Oliveira")
+        self.assertEqual(giovana["setor"], "Não informado")
+
+        administrar_responsavel(
+            int(giovana["id"]),
+            giovana["usuario"],
+            giovana["email"],
+            "Engenharia",
+            True,
+            "admin@example.com",
+            self.database_url,
+        )
+        responsaveis = _garantir_responsavel_usuario(
+            usuario_sessao,
+            self.database_url,
+        )
+        giovana = responsaveis.loc[
+            responsaveis["email"] == "giovana@example.com"
+        ]
+        self.assertEqual(len(giovana), 1)
+        self.assertEqual(giovana.iloc[0]["setor"], "Engenharia")
+
+    def test_leitor_is_not_added_as_a_responsible_for_cn_registration(self):
+        request_id = criar_usuario(
+            "Leitor CN",
+            "leitor@example.com",
+            "SenhaSegura!456",
+        )
+        aprovar_solicitacao(request_id, "admin@example.com", "LEITOR")
+
+        responsaveis = _garantir_responsavel_usuario(
+            {
+                "nome": "Admin CN",
+                "email": "admin@example.com",
+                "perfil": "ADMIN",
+            },
+            self.database_url,
+        )
+
+        self.assertNotIn("leitor@example.com", responsaveis["email"].tolist())
 
     def test_import_matches_line_code_by_family_and_description(self):
         workbook = openpyxl.load_workbook(BytesIO(criar_planilha_cns()))
@@ -414,7 +559,10 @@ class CNManagementTests(unittest.TestCase):
             alertas[0]["detalhe"],
             self.database_url,
         )
-        auditoria = carregar_auditoria(self.database_url)
+        auditoria = carregar_auditoria(
+            self.database_url,
+            usuario="admin@example.com",
+        )
         self.assertEqual(auditoria.iloc[0]["CN"], "7")
         self.assertEqual(auditoria.iloc[0]["Campo"], "G")
         self.assertEqual(auditoria.iloc[0]["Tipo Alteração"], "ALERTA DE IMPORTAÇÃO")
@@ -450,7 +598,11 @@ class CNManagementTests(unittest.TestCase):
         self.assertEqual(cn["status"], "PROGRAMADO")
         self.assertEqual(cn["status_confirmacao"], "PENDENTE")
         self.assertEqual(
-            carregar_notificacoes("admin@example.com", self.database_url).iloc[0]["Tipo"],
+            carregar_notificacoes(
+                "admin@example.com",
+                self.database_url,
+                usuario="admin@example.com",
+            ).iloc[0]["Tipo"],
             "CN Criada",
         )
 
@@ -501,20 +653,34 @@ class CNManagementTests(unittest.TestCase):
             "admin@example.com",
             self.database_url,
         )
-        auditoria_antes = len(carregar_auditoria(self.database_url))
+        auditoria_antes = len(
+            carregar_auditoria(
+                self.database_url,
+                usuario="admin@example.com",
+            )
+        )
         notificacoes_antes = len(
-            carregar_notificacoes("admin@example.com", self.database_url)
+            carregar_notificacoes(
+                "admin@example.com",
+                self.database_url,
+                usuario="admin@example.com",
+            )
         )
 
-        with patch(
-            "database.cn_store.inicializar_banco",
-            side_effect=AssertionError("The summary must not initialize or migrate the database."),
-        ):
-            self.assertEqual(resumir_cns(self.database_url), (1, 1))
+        self.assertEqual(resumir_cns(self.database_url), (1, 1))
 
-        self.assertEqual(len(carregar_auditoria(self.database_url)), auditoria_antes)
         self.assertEqual(
-            len(carregar_notificacoes("admin@example.com", self.database_url)),
+            len(carregar_auditoria(self.database_url, usuario="admin@example.com")),
+            auditoria_antes,
+        )
+        self.assertEqual(
+            len(
+                carregar_notificacoes(
+                    "admin@example.com",
+                    self.database_url,
+                    usuario="admin@example.com",
+                )
+            ),
             notificacoes_antes,
         )
 
@@ -558,11 +724,7 @@ class CNManagementTests(unittest.TestCase):
                 select(func.count()).select_from(cn_notificacoes)
             ).scalar_one()
 
-        with patch(
-            "database.cn_store.inicializar_banco",
-            side_effect=AssertionError("A leitura não deve inicializar nem migrar o banco."),
-        ):
-            cns = carregar_cns(self.database_url)
+        cns = carregar_cns(self.database_url)
 
         self.assertEqual(cns.iloc[0]["status"], "ATRASADO")
         with engine.connect() as conexao:
@@ -622,7 +784,10 @@ class CNManagementTests(unittest.TestCase):
                 ).scalar_one(),
                 "ATRASADO",
             )
-        auditoria = carregar_auditoria(self.database_url)
+        auditoria = carregar_auditoria(
+            self.database_url,
+            usuario="admin@example.com",
+        )
         self.assertIn("ALTERAÇÃO DE STATUS", auditoria["Tipo Alteração"].tolist())
 
     def test_admin_management_updates_responsibles_and_preserves_delete_audit(self):
@@ -692,6 +857,125 @@ class CNManagementTests(unittest.TestCase):
                 "admin@example.com",
                 self.database_url,
             ).empty
+        )
+
+    def test_cn_audit_is_loaded_in_pages(self):
+        agora = datetime.now().astimezone()
+        with _engine(self.database_url).begin() as conexao:
+            conexao.execute(
+                insert(cn_auditoria),
+                [
+                    {
+                        "data_hora": agora + timedelta(seconds=indice),
+                        "usuario": "admin@example.com",
+                        "numero_cn": f"CN-{indice}",
+                        "campo": "Status",
+                        "valor_antigo": "PENDENTE",
+                        "valor_novo": "IMPLEMENTADO",
+                        "tipo_alteracao": "EDIÇÃO",
+                        "detalhe": "",
+                    }
+                    for indice in range(55)
+                ],
+            )
+
+        primeira_pagina = carregar_auditoria(
+            self.database_url,
+            limite=51,
+            usuario="admin@example.com",
+        )
+        segunda_pagina = carregar_auditoria(
+            self.database_url,
+            limite=51,
+            deslocamento=50,
+            usuario="admin@example.com",
+        )
+
+        self.assertEqual(len(primeira_pagina), 51)
+        self.assertEqual(len(segunda_pagina), 5)
+        self.assertNotEqual(
+            primeira_pagina.iloc[49]["CN"],
+            segunda_pagina.iloc[0]["CN"],
+        )
+
+    def test_cn_audit_filters_apply_before_pagination(self):
+        agora = datetime.now().astimezone()
+        with _engine(self.database_url).begin() as conexao:
+            conexao.execute(
+                insert(cn_auditoria),
+                [
+                    {
+                        "data_hora": agora,
+                        "usuario": "admin@example.com",
+                        "numero_cn": f"CN-{indice}",
+                        "campo": "Prazo da etapa",
+                        "valor_antigo": "",
+                        "valor_novo": "2026-10-30",
+                        "tipo_alteracao": "ALTERAÇÃO DE DATAS",
+                        "detalhe": "",
+                    }
+                    for indice in range(60)
+                ],
+            )
+
+        filtrada = carregar_auditoria(
+            self.database_url,
+            limite=10,
+            usuario="admin@example.com",
+            busca_cn="CN-5",
+            busca_usuario="admin",
+            busca_tipo="DATAS",
+            data_inicio=agora.date(),
+            data_fim=agora.date(),
+        )
+
+        self.assertEqual(len(filtrada), 10)
+        self.assertTrue(filtrada["CN"].str.contains("CN-5").all())
+        self.assertTrue(filtrada["Tipo Alteração"].eq("ALTERAÇÃO DE DATAS").all())
+
+    def test_cn_audit_rejects_invalid_pagination(self):
+        with self.assertRaisesRegex(ValueError, "limite da página"):
+            carregar_auditoria(
+                self.database_url,
+                limite=0,
+                usuario="admin@example.com",
+            )
+        with self.assertRaisesRegex(ValueError, "deslocamento da página"):
+            carregar_auditoria(
+                self.database_url,
+                deslocamento=-1,
+                usuario="admin@example.com",
+            )
+
+    def test_cn_audit_and_notifications_enforce_authenticated_profiles(self):
+        solicitacao_id = criar_usuario(
+            "Leitor CN",
+            "leitor@example.com",
+            "SenhaSegura!456",
+        )
+        aprovar_solicitacao(solicitacao_id, "admin@example.com", "LEITOR")
+
+        with self.assertRaises(PermissionError):
+            carregar_auditoria(
+                self.database_url,
+                usuario="leitor@example.com",
+            )
+        with self.assertRaises(PermissionError):
+            carregar_auditoria(self.database_url)
+        with self.assertRaises(PermissionError):
+            carregar_notificacoes(
+                "admin@example.com",
+                self.database_url,
+                usuario="leitor@example.com",
+            )
+
+        self.assertIsInstance(
+            carregar_notificacoes(
+                "leitor@example.com",
+                self.database_url,
+                usuario="leitor@example.com",
+            ),
+            pd.DataFrame,
         )
 
     def test_full_cleanup_backs_up_cn_data_and_preserves_users_master_and_audit(self):
@@ -1063,6 +1347,55 @@ class CNManagementTests(unittest.TestCase):
             "CN #3616947-06",
         )
 
+    def test_local_datetime_display_converts_utc_to_machine_timezone(self):
+        valor = "2026-10-30T14:55:25+00:00"
+
+        self.assertEqual(
+            _formatar_data_hora_local(valor),
+            converter_para_horario_local(
+                datetime.fromisoformat(valor)
+            ).strftime("%d/%m/%Y %H:%M:%S"),
+        )
+
+    def test_dashboard_priority_actions_include_overdue_and_near_due_stages(self):
+        hoje = date(2026, 10, 30)
+        dataframe = pd.DataFrame(
+            [
+                {
+                    "numero_cn": "129",
+                    "criticidade": "Alta",
+                    "etapas": [
+                        {
+                            "etapa": "PROG. (QUALY)",
+                            "status_calculado": "ATRASADO",
+                            "data_planejada": date(2026, 10, 20),
+                            "data_conclusao": None,
+                            "responsavel_email": "owner@example.com",
+                        },
+                        {
+                            "etapa": "MASTER BOARD",
+                            "status_calculado": "PENDENTE",
+                            "data_planejada": date(2026, 11, 5),
+                            "data_conclusao": None,
+                            "responsavel_email": "owner@example.com",
+                        },
+                        {
+                            "etapa": "Fechamento",
+                            "status_calculado": "PENDENTE",
+                            "data_planejada": date(2026, 12, 1),
+                            "data_conclusao": None,
+                            "responsavel_email": "owner@example.com",
+                        },
+                    ],
+                }
+            ]
+        )
+
+        acoes = _acoes_prioritarias(dataframe, hoje)
+
+        self.assertEqual(acoes["Situação"].tolist(), ["Atrasada", "Prazo próximo"])
+        self.assertEqual(acoes["Dias"].tolist(), [10, 6])
+
     def test_dashboard_status_buckets_normalize_text_and_reconcile_total(self):
         dataframe = pd.DataFrame(
             {
@@ -1131,10 +1464,17 @@ class CNManagementTests(unittest.TestCase):
             cns.iloc[0]["etapas"][0]["status_calculado"],
             "CONCLUÍDO",
         )
-        auditoria = carregar_auditoria(self.database_url)
+        auditoria = carregar_auditoria(
+            self.database_url,
+            usuario="admin@example.com",
+        )
         self.assertIn("CONFIRMAÇÃO DE RECEBIMENTO", auditoria["Tipo Alteração"].tolist())
         self.assertIn("ALTERAÇÃO DE DATAS", auditoria["Tipo Alteração"].tolist())
-        notificacoes = carregar_notificacoes("admin@example.com", self.database_url)
+        notificacoes = carregar_notificacoes(
+            "admin@example.com",
+            self.database_url,
+            usuario="admin@example.com",
+        )
         self.assertIn("CN Criada", notificacoes["Tipo"].tolist())
 
     def test_stage_receipt_confirms_progress_and_closes_cn_after_all_stages(self):
@@ -1191,7 +1531,10 @@ class CNManagementTests(unittest.TestCase):
         self.assertTrue(
             all(etapa["data_recebimento"] for etapa in cn["etapas"])
         )
-        auditoria = carregar_auditoria(self.database_url)
+        auditoria = carregar_auditoria(
+            self.database_url,
+            usuario="admin@example.com",
+        )
         self.assertEqual(
             int(auditoria["Tipo Alteração"].eq("CONFIRMAÇÃO DE RECEBIMENTO").sum()),
             len(ETAPAS_CN) + 1,
@@ -1258,9 +1601,23 @@ class CNManagementTests(unittest.TestCase):
                 (datetime.now() - timedelta(hours=73),),
             )
         self.assertEqual(processar_escalonamentos(self.database_url), 4)
-        notificacoes = carregar_notificacoes("admin@example.com", self.database_url)
+        notificacoes = carregar_notificacoes(
+            "admin@example.com",
+            self.database_url,
+            usuario="admin@example.com",
+        )
         self.assertIn("CN sem confirmação — lembrete", notificacoes["Tipo"].tolist())
         self.assertIn("CN sem confirmação — alerta", notificacoes["Tipo"].tolist())
+        lembretes_nao_lidos = carregar_notificacoes(
+            "admin@example.com",
+            self.database_url,
+            usuario="admin@example.com",
+            lida=False,
+            busca="lembrete",
+        )
+        self.assertEqual(lembretes_nao_lidos["Tipo"].tolist(), [
+            "CN sem confirmação — lembrete"
+        ])
 
 
 if __name__ == "__main__":

@@ -133,12 +133,13 @@ def analisar_lote_certificados(
             chave = f"{indice + 1}. {arquivo.name}"
             try:
                 resultado, medicoes = futuro.result()
-            except Exception as erro:
-                logger.exception("Falha inesperada ao analisar %s", arquivo.name)
+            except Exception:
+                logger.exception("Falha inesperada ao analisar um certificado PDF.")
                 resultado = _resultado_lote_nao_analisado(
                     arquivo,
                     "Falha ao processar — erro inesperado",
-                    f"Erro durante a análise deste PDF: {erro}",
+                    "Ocorreu uma falha inesperada durante a análise. "
+                    "Consulte o suporte se o problema persistir.",
                 )
                 medicoes = pd.DataFrame()
             resultados[indice] = resultado

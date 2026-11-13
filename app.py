@@ -4,7 +4,6 @@ import logging
 import math
 import re
 import sqlite3
-import unicodedata
 import zipfile
 from difflib import get_close_matches
 
@@ -23,6 +22,7 @@ from config.settings import (
     MAX_CERTIFICATE_FILE_MB,
     MAX_CERTIFICATE_PAGES,
     MAX_CERTIFICATE_TEXT_CHARS,
+    MAX_SPREADSHEET_FILE_MB,
     MONTH_ORDER,
 )
 from core.calibration_management import (
@@ -37,7 +37,14 @@ from core.home_navigation import (
     PAINEIS_POR_NOME,
 )
 from core.text_utils import chave_coluna, limpar_texto, normalizar_mes
+from core.certificate_rules import avaliar_correcao_com_incerteza
+from core.dashboard_imports import (
+    tentar_ler_conteudo_do_arquivo,
+    validar_planilha_upload,
+)
 from core.pdf_batch import analisar_lote_certificados
+from core.observability import medir_tempo
+from core.import_validation import validar_duplicidade_colunas
 from core.quality_actions_dashboard import (
     exibir_dashboard_operacional,
     exibir_relatorios_acoes,
@@ -350,110 +357,6 @@ def localizar_coluna(df, aliases, fallback_positions=None):
             return df.columns[idx]
 
     raise KeyError(f"Coluna necessária não encontrada. Esperado um destes nomes: {aliases}")
-
-
-def tentar_ler_conteudo_do_arquivo(file_uploader):
-    file_uploader.seek(0)
-    nome = str(file_uploader.name or "").lower()
-
-    if nome.endswith((".csv", ".txt")):
-        conteudo = file_uploader.getvalue()
-        try:
-            texto = conteudo.decode("utf-8-sig")
-        except UnicodeDecodeError:
-            texto = conteudo.decode("latin-1")
-        linhas = texto.splitlines()
-        if not linhas:
-            raise ValueError("O arquivo carregado está vazio.")
-
-        linhas_validas = []
-        numeros_linha_origem = []
-        linhas_invalidas = 0
-        header = None
-        for numero_linha, linha in enumerate(linhas, start=1):
-            if not linha.strip():
-                continue
-            if header is None:
-                header = linha
-                linhas_validas.append(linha)
-                numeros_linha_origem.append(numero_linha)
-                continue
-            if linha.startswith(",,,,"):
-                continue
-            colunas = [c.strip() for c in linha.split(",")]
-            if len(colunas) < 2:
-                linhas_invalidas += 1
-                continue
-            linhas_validas.append(linha)
-            numeros_linha_origem.append(numero_linha)
-
-        if len(linhas_validas) < 2:
-            raise ValueError("Não foi possível localizar a tabela FORMS no arquivo CSV/TXT.")
-
-        df = pd.read_csv(io.StringIO("\n".join(linhas_validas)))
-        df.columns = [str(c).strip() for c in df.columns]
-        numeros_linhas_dados = numeros_linha_origem[1:]
-        if len(numeros_linhas_dados) != len(df):
-            raise ValueError(
-                "Não foi possível mapear com segurança as linhas de origem do arquivo CSV/TXT."
-            )
-        df.index = numeros_linhas_dados
-        return df, linhas_invalidas
-
-    if nome.endswith(".xls") and not nome.endswith((".xlsx", ".xlsm")):
-        raise ValueError(
-            "O formato .xls não permite ignorar fórmulas com segurança. "
-            "Salve a planilha como .xlsx ou .xlsm e carregue novamente."
-        )
-
-    if nome.endswith((".xlsx", ".xlsm")):
-        file_uploader.seek(0)
-        workbook = openpyxl.load_workbook(
-            file_uploader,
-            read_only=True,
-            data_only=True,
-        )
-        try:
-            planilha_forms = next(
-                (sheet for sheet in workbook.sheetnames if chave_coluna(sheet) == "FORMS"),
-                None,
-            )
-            if planilha_forms is None:
-                raise ValueError("A aba FORMS não foi encontrada no arquivo Excel.")
-
-            worksheet = workbook[planilha_forms]
-            linhas = []
-            for linha in worksheet.iter_rows():
-                linhas.append([celula.value for celula in linha])
-        finally:
-            workbook.close()
-
-        header_row = None
-        for idx, valores in enumerate(linhas[:30]):
-            normalizados = [chave_coluna(valor) for valor in valores]
-            tem_nome = any("NOME" in valor for valor in normalizados)
-            tem_registro = any("REGISTRO" in valor for valor in normalizados)
-            tem_status = any("STATUS" in valor for valor in normalizados)
-            tem_mes = any("MES" in valor for valor in normalizados)
-            if tem_nome and tem_registro and (tem_status or tem_mes):
-                header_row = idx
-                break
-
-        if header_row is None:
-            raise ValueError("Não foi possível localizar o cabeçalho da aba FORMS.")
-
-        cabecalhos = [
-            str(valor).strip() if valor is not None else f"Unnamed: {idx}"
-            for idx, valor in enumerate(linhas[header_row])
-        ]
-        df = pd.DataFrame(linhas[header_row + 1 :], columns=cabecalhos)
-        df.index = range(header_row + 2, header_row + 2 + len(df))
-
-        if df.empty:
-            raise ValueError("A planilha FORMS está vazia.")
-        return df, 0
-
-    raise ValueError("Formato de arquivo não suportado. Envie CSV, TXT ou Excel (.xlsx/.xlsm).")
 
 
 def parece_criterio_nao_numerico(*valores):
@@ -1015,7 +918,7 @@ def analisar_certificado_pdf(arquivo, criterios, linha_criterio_manual=None):
                     ),
                 }, pd.DataFrame()
             paginas.append(texto_pagina)
-    except (PdfReadError, ValueError, OSError, NotImplementedError) as erro:
+    except (PdfReadError, ValueError, OSError, NotImplementedError):
         return {
             "Arquivo": nome_arquivo,
             "Resultado": "Não analisado — falha na leitura do PDF",
@@ -1027,7 +930,10 @@ def analisar_certificado_pdf(arquivo, criterios, linha_criterio_manual=None):
             "Identificação": "",
             "Certificado": "",
             "Medições extraídas": 0,
-            "Detalhe": str(erro),
+            "Detalhe": (
+                "O PDF é inválido, está corrompido ou usa um formato que não "
+                "pôde ser lido. Exporte uma nova cópia e tente novamente."
+            ),
         }, pd.DataFrame()
 
     texto = "\n".join(paginas)
@@ -1268,7 +1174,7 @@ def analisar_certificado_pdf(arquivo, criterios, linha_criterio_manual=None):
                     else:
                         usar_limite_minimo = not minimo_nao_definido
                         fora_dos_limites = []
-                        incerteza_indisponivel = []
+                        valores_nao_finitos = []
                         unidade_incompativel = []
                         referencia_indisponivel = []
                         unidade_destino = (
@@ -1313,9 +1219,13 @@ def analisar_certificado_pdf(arquivo, criterios, linha_criterio_manual=None):
                                 medicao["Avaliação"] = "Revisão necessária"
                                 unidade_incompativel.append(medicao["Correção"])
                                 continue
-                            if not math.isfinite(incerteza) or incerteza < 0:
+                            if (
+                                not math.isfinite(correcao)
+                                or not math.isfinite(incerteza)
+                                or incerteza < 0
+                            ):
                                 medicao["Avaliação"] = "Revisão necessária"
-                                incerteza_indisponivel.append(correcao)
+                                valores_nao_finitos.append(correcao)
                                 continue
 
                             if usar_percentual:
@@ -1336,7 +1246,7 @@ def analisar_certificado_pdf(arquivo, criterios, linha_criterio_manual=None):
                                         if referencia_bruta is not None
                                         else None
                                     )
-                                if referencia is None:
+                                if referencia is None or not math.isfinite(referencia):
                                     medicao["Avaliação"] = "Revisão necessária"
                                     referencia_indisponivel.append(correcao)
                                     continue
@@ -1369,17 +1279,19 @@ def analisar_certificado_pdf(arquivo, criterios, linha_criterio_manual=None):
                                     unidade_incompativel.append(correcao)
                                     continue
 
+                            aprovada = avaliar_correcao_com_incerteza(
+                                correcao,
+                                incerteza,
+                                minimo_medicao,
+                                maximo_medicao,
+                                usar_limite_minimo,
+                            )
+                            if aprovada is None:
+                                medicao["Avaliação"] = "Revisão necessária"
+                                valores_nao_finitos.append(correcao)
+                                continue
                             limite_inferior_com_incerteza = correcao - incerteza
                             limite_superior_com_incerteza = correcao + incerteza
-                            aprovada = (
-                                (
-                                    minimo_medicao
-                                    <= limite_inferior_com_incerteza
-                                    if usar_limite_minimo
-                                    else True
-                                )
-                                and limite_superior_com_incerteza <= maximo_medicao
-                            )
                             medicao["Correção"] = correcao
                             medicao["Incerteza"] = incerteza
                             medicao["Correção - U"] = limite_inferior_com_incerteza
@@ -1428,11 +1340,11 @@ def analisar_certificado_pdf(arquivo, criterios, linha_criterio_manual=None):
                                 f"não foi possível determinar a base percentual de "
                                 f"{len(referencia_indisponivel)} medição(ões)"
                             )
-                        elif incerteza_indisponivel:
-                            resultado = "Revisão necessária — incerteza U indisponível"
+                        elif valores_nao_finitos:
+                            resultado = "Revisão necessária — valores numéricos inválidos"
                             detalhe.append(
-                                f"não foi possível validar U em "
-                                f"{len(incerteza_indisponivel)} medição(ões)"
+                                f"{len(valores_nao_finitos)} medição(ões) contêm "
+                                "valores não finitos ou incerteza negativa"
                             )
                         elif usar_limite_minimo:
                             resultado = "Aprovado — Correção ± U dentro dos limites"
@@ -1849,6 +1761,7 @@ def construir_dataframe_custos(arquivo):
     if arquivo is None:
         raise ValueError("Carregue a planilha de custos para visualizar o painel.")
 
+    validar_planilha_upload(arquivo)
     nome = str(arquivo.name or "").lower()
     if not nome.endswith((".xlsx", ".xlsm")):
         raise ValueError("A planilha de custos deve estar no formato .xlsx ou .xlsm.")
@@ -1939,6 +1852,7 @@ def construir_dataframe_organograma(arquivo):
     if arquivo is None:
         raise ValueError("Carregue a planilha do organograma semanal para visualizar o painel.")
 
+    validar_planilha_upload(arquivo)
     nome = str(arquivo.name or "").lower()
     if nome.endswith((".xlsx", ".xlsm")):
         engine = "openpyxl"
@@ -2117,15 +2031,23 @@ def formatar_reais(valor):
     return "R$ " + formatado.replace(",", "X").replace(".", ",").replace("X", ".")
 
 
+def invalidar_cache_dados() -> None:
+    carregar_dataframe_cacheado.clear()
+    _carregar_indicadores_central.clear()
+    st.session_state.pop("_cache_analise_pdf_inicial", None)
+    st.session_state.pop("_cache_analise_pdf_final", None)
+
+
 def salvar_upload_se_necessario(arquivo, tabela, dataframe):
     quantidade = salvar_dataframe(tabela, dataframe, arquivo.name)
     if quantidade:
-        st.cache_data.clear()
+        invalidar_cache_dados()
     return quantidade > 0
 
 
+@st.cache_data(ttl=30, show_spinner=False)
 def carregar_dataframe_cacheado(tabela):
-    return carregar_dataframe(tabela)
+    return carregar_dataframe(tabela).copy()
 
 
 def exibir_painel_custos(df_custos, colunas_adicionais=None):
@@ -2366,6 +2288,8 @@ def exibir_painel_organograma(arquivo):
         st.plotly_chart(figura_dias, width="stretch")
 
 
+@medir_tempo("indicadores_central")
+@st.cache_data(ttl=15, show_spinner=False)
 def _carregar_indicadores_central():
     indicadores = {
         "grupo_qualidade": ("— ações abertas", "— vencidas"),
@@ -2614,12 +2538,18 @@ elif tipo_painel in {
     arquivo_usuario = st.file_uploader(
         rotulo_upload,
         type=extensoes_upload,
+        max_upload_size=MAX_SPREADSHEET_FILE_MB,
+        help=(
+            f"Limite de {MAX_SPREADSHEET_FILE_MB} MB; planilhas também são "
+            "verificadas quanto a tamanho expandido, linhas, colunas e células."
+        ),
         key=chave_upload,
     )
 elif tipo_painel == "Target Gerência":
     arquivo_target = st.file_uploader(
         "Carregue a planilha com a aba Target Gerência",
         type=["xlsx", "xlsm"],
+        max_upload_size=MAX_SPREADSHEET_FILE_MB,
         key="arquivo_target_gerencia",
     )
 
@@ -2812,12 +2742,14 @@ if tipo_painel == "Certificados de Calibração":
                     resultado,
                     medicoes,
                 )
-            except (SQLAlchemyError, ValueError) as erro:
+            except SQLAlchemyError:
                 logger.exception("Falha ao persistir análise de certificado PDF.")
                 st.error(
-                    f"A análise de {arquivo.name} não foi salva para consulta "
-                    f"compartilhada: {erro}"
+                    "A análise não foi salva no histórico compartilhado. "
+                    "Tente novamente ou contate o suporte."
                 )
+            except ValueError as erro:
+                st.error(f"A análise de {arquivo.name} não pôde ser salva: {erro}")
         st.dataframe(
             df_resultados_pdf,
             hide_index=True,
@@ -2837,9 +2769,12 @@ if tipo_painel == "Certificados de Calibração":
                     )
         try:
             historico_certificados = listar_analises_certificados()
-        except SQLAlchemyError as erro:
+        except SQLAlchemyError:
             logger.exception("Falha ao consultar histórico compartilhado de certificados.")
-            st.error(f"Não foi possível carregar o histórico de certificados: {erro}")
+            st.error(
+                "Não foi possível carregar o histórico de certificados. "
+                "Tente novamente ou contate o suporte."
+            )
         else:
             st.subheader("Histórico compartilhado de certificados")
             if historico_certificados.empty:
@@ -2869,8 +2804,13 @@ if tipo_painel == "Certificados de Calibração":
                     analise_salva = carregar_analise_certificado(
                         analises[selecionada]
                     )
-                except (SQLAlchemyError, ValueError) as erro:
+                except SQLAlchemyError:
                     logger.exception("Falha ao abrir análise salva de certificado.")
+                    st.error(
+                        "Não foi possível abrir a análise salva. "
+                        "Tente novamente ou contate o suporte."
+                    )
+                except ValueError as erro:
                     st.error(f"Não foi possível abrir a análise: {erro}")
                 else:
                     st.json(analise_salva["resultado"])
@@ -2945,10 +2885,18 @@ elif tipo_painel == "Custos da não Qualidade":
         TypeError,
         OSError,
         ImportError,
+        SQLAlchemyError,
         sqlite3.Error,
         zipfile.BadZipFile,
     ) as erro:
-        st.error(f"Erro ao processar a planilha de custos: {erro}")
+        if isinstance(erro, SQLAlchemyError):
+            logger.exception("Falha de banco ao processar a planilha de custos.")
+            st.error(
+                "Não foi possível acessar o histórico de custos. "
+                "Tente novamente ou contate o suporte."
+            )
+        else:
+            st.error(f"Erro ao processar a planilha de custos: {erro}")
 elif tipo_painel == "Organograma Semanal":
     if arquivo_usuario is not None:
         try:
@@ -2981,6 +2929,11 @@ elif tipo_painel in {
                 df_bruto, linhas_invalidas = tentar_ler_conteudo_do_arquivo(
                     arquivo_usuario
                 )
+                problemas_cabecalho = validar_duplicidade_colunas(df_bruto)
+                if problemas_cabecalho:
+                    st.warning("Cabeçalhos duplicados encontrados: " + ", ".join(
+                        problema.coluna for problema in problemas_cabecalho
+                    ))
                 mapa_equipe_upload = construir_mapa_equipe_excel(arquivo_usuario)
                 df_estrutura = diagnosticar_estrutura_forms(df_bruto)
                 df_forms_upload, _ = construir_dataframe_forms(
@@ -3075,7 +3028,7 @@ elif tipo_painel in {
             mapa_equipe_upload,
         )
         st.caption(
-            f"Histórico consolidado: {len(df_forms)} ação(ões) carregadas do SQLite."
+            f"Histórico consolidado: {len(df_forms)} ação(ões) carregadas do banco."
         )
 
         meses_disponiveis = sorted(
@@ -3104,5 +3057,13 @@ elif tipo_painel in {
                 meses_disponiveis,
             )
 
-    except Exception as e:
-        st.error(f"Erro ao processar dados do arquivo: {e}")
+    except Exception:
+        logger.exception(
+            "Falha inesperada ao carregar ou processar o painel %s.",
+            tipo_painel,
+        )
+        st.error(
+            "Ocorreu um erro inesperado ao processar este painel. "
+            "Tente novamente; se persistir, contate o suporte com o horário "
+            "da ocorrência."
+        )
