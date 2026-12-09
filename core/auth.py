@@ -38,7 +38,13 @@ from sqlalchemy.exc import IntegrityError
 
 from core.business_rules import PERFIS_SISTEMA, perfil_permitido
 from core.time_utils import agora_utc
-from database.audit_store import auditoria_eventos, registrar_evento_conexao
+from database.audit_store import (
+    ENTIDADE_USUARIO,
+    MODULO_ACESSO,
+    TIPO_EVENTO,
+    auditoria,
+    registrar_evento_conexao,
+)
 from database.engine import inicializar_esquema, metadata, obter_engine
 
 
@@ -175,6 +181,29 @@ def _usuario_publico(usuario: Mapping[str, Any]) -> dict[str, Any]:
     }
 
 
+def _evento_acesso(
+    conexao: Any,
+    usuario: str,
+    tipo_evento: str,
+    descricao: str,
+    *,
+    alvo: str = "",
+    motivo: str = "",
+) -> None:
+    """Evento do módulo ACESSO; ``alvo`` é o e-mail do usuário afetado
+    (padrão: o próprio autor)."""
+    registrar_evento_conexao(
+        conexao,
+        usuario,
+        tipo_evento,
+        descricao,
+        modulo=MODULO_ACESSO,
+        entidade_tipo=ENTIDADE_USUARIO,
+        entidade_id=alvo or usuario,
+        motivo=motivo,
+    )
+
+
 # ---------------------------------------------------------------------------
 # Autorização
 # ---------------------------------------------------------------------------
@@ -255,7 +284,7 @@ def criar_usuario(nome: str, email: str, senha: str) -> int:
             )
         except IntegrityError as erro:
             raise ValueError("Já existe uma conta ou solicitação para esse e-mail.") from erro
-        registrar_evento_conexao(
+        _evento_acesso(
             conexao,
             email,
             "Solicitação de acesso",
@@ -294,7 +323,7 @@ def provisionar_administrador(
                 aprovado_em=agora_utc(),
             )
         )
-        registrar_evento_conexao(
+        _evento_acesso(
             conexao,
             email,
             "Administrador inicial provisionado",
@@ -408,7 +437,7 @@ def migrar_administrador_sqlite(
                 aprovado_em=aprovado_em or agora_utc(),
             )
         )
-        registrar_evento_conexao(
+        _evento_acesso(
             conexao,
             email,
             "Administrador migrado do SQLite",
@@ -463,7 +492,7 @@ def recuperar_primeiro_administrador(
                 aprovado_em=agora,
             )
         )
-        registrar_evento_conexao(
+        _evento_acesso(
             conexao,
             email,
             "Primeiro administrador recuperado",
@@ -495,7 +524,7 @@ def redefinir_senha_administrador(
             .where(usuarios.c.id == administrador.id)
             .values(senha_hash=hash_senha)
         )
-        registrar_evento_conexao(
+        _evento_acesso(
             conexao,
             email,
             "Senha de administrador redefinida",
@@ -509,22 +538,27 @@ def redefinir_senha_administrador(
 
 
 def _login_bloqueado(conexao: Any, email: str, agora: datetime) -> bool:
+    def _eventos_login(tipo: str) -> list[Any]:
+        return [
+            auditoria.c.usuario == email,
+            auditoria.c.campo == tipo,
+            auditoria.c.tipo_alteracao == TIPO_EVENTO,
+        ]
+
     ultimo_sucesso = conexao.execute(
-        select(func.max(auditoria_eventos.c.data_hora)).where(
-            auditoria_eventos.c.usuario == email,
-            auditoria_eventos.c.tipo_evento == EVENTO_LOGIN_OK,
+        select(func.max(auditoria.c.data_hora)).where(
+            *_eventos_login(EVENTO_LOGIN_OK)
         )
     ).scalar_one_or_none()
     inicio = agora - JANELA_BLOQUEIO_LOGIN
     filtros = [
-        auditoria_eventos.c.usuario == email,
-        auditoria_eventos.c.tipo_evento == EVENTO_LOGIN_FALHO,
-        auditoria_eventos.c.data_hora >= inicio,
+        *_eventos_login(EVENTO_LOGIN_FALHO),
+        auditoria.c.data_hora >= inicio,
     ]
     if ultimo_sucesso is not None:
-        filtros.append(auditoria_eventos.c.data_hora > ultimo_sucesso)
+        filtros.append(auditoria.c.data_hora > ultimo_sucesso)
     falhas = conexao.execute(
-        select(func.count()).select_from(auditoria_eventos).where(*filtros)
+        select(func.count()).select_from(auditoria).where(*filtros)
     ).scalar_one()
     return int(falhas) >= LIMITE_TENTATIVAS_LOGIN
 
@@ -542,7 +576,7 @@ def autenticar_usuario(email: str, senha: str) -> dict[str, Any] | None:
     with obter_engine().begin() as conexao:
         if _login_bloqueado(conexao, email, agora_utc()):
             bloqueado = True
-            registrar_evento_conexao(
+            _evento_acesso(
                 conexao,
                 email,
                 EVENTO_LOGIN_BLOQUEADO,
@@ -562,14 +596,14 @@ def autenticar_usuario(email: str, senha: str) -> dict[str, Any] | None:
                 senha_bytes, hash_referencia
             )
             if usuario is None or not senha_valida or usuario["status"] != "ATIVO":
-                registrar_evento_conexao(
+                _evento_acesso(
                     conexao,
                     email,
                     EVENTO_LOGIN_FALHO,
                     "Credenciais inválidas ou solicitação ainda não aprovada.",
                 )
             else:
-                registrar_evento_conexao(
+                _evento_acesso(
                     conexao, email, EVENTO_LOGIN_OK, "Autenticação concluída."
                 )
                 resultado = _usuario_publico(usuario)
@@ -674,11 +708,12 @@ def aprovar_solicitacao(
                 aprovado_em=agora_utc(),
             )
         )
-        registrar_evento_conexao(
+        _evento_acesso(
             conexao,
             admin["email"],
             "Usuário aprovado",
             f"Usuário {solicitacao['email']} aprovado com perfil {perfil}.",
+            alvo=solicitacao["email"],
         )
 
 
@@ -698,11 +733,12 @@ def rejeitar_solicitacao(solicitacao_id: int, aprovador: str) -> None:
             .where(usuarios.c.id == solicitacao_id)
             .values(status="REJEITADO")
         )
-        registrar_evento_conexao(
+        _evento_acesso(
             conexao,
             admin["email"],
             "Solicitação rejeitada",
             f"Solicitação de {solicitacao['email']} rejeitada.",
+            alvo=solicitacao["email"],
         )
 
 
@@ -737,12 +773,14 @@ def alterar_perfil_usuario(
             .where(usuarios.c.id == usuario_id)
             .values(perfil=perfil)
         )
-        registrar_evento_conexao(
+        _evento_acesso(
             conexao,
             admin["email"],
             "Perfil alterado",
             f"Perfil de {usuario['email']} alterado de "
-            f"{usuario['perfil']} para {perfil}. Motivo: {motivo}",
+            f"{usuario['perfil']} para {perfil}.",
+            alvo=usuario["email"],
+            motivo=motivo,
         )
 
 
@@ -768,12 +806,13 @@ def desativar_usuario(usuario_id: int, admin_email: str, motivo: str) -> None:
             .where(usuarios.c.id == usuario_id)
             .values(status="INATIVO")
         )
-        registrar_evento_conexao(
+        _evento_acesso(
             conexao,
             admin["email"],
             "Usuário desativado",
-            f"Acesso de {usuario['email']} ({usuario['perfil']}) desativado. "
-            f"Motivo: {motivo}",
+            f"Acesso de {usuario['email']} ({usuario['perfil']}) desativado.",
+            alvo=usuario["email"],
+            motivo=motivo,
         )
 
 
@@ -794,12 +833,13 @@ def reativar_usuario(usuario_id: int, admin_email: str, motivo: str) -> None:
             .where(usuarios.c.id == usuario_id)
             .values(status="ATIVO")
         )
-        registrar_evento_conexao(
+        _evento_acesso(
             conexao,
             admin["email"],
             "Usuário reativado",
-            f"Acesso de {usuario['email']} ({usuario['perfil']}) reativado. "
-            f"Motivo: {motivo}",
+            f"Acesso de {usuario['email']} ({usuario['perfil']}) reativado.",
+            alvo=usuario["email"],
+            motivo=motivo,
         )
 
 

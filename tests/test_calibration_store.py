@@ -33,7 +33,6 @@ from database.calibration_store import (
     listar_usuarios,
     listar_analises_certificados,
     _migrar_banco_local,
-    auditoria_eventos,
     metadata,
     migrar_administrador_sqlite,
     provisionar_administrador,
@@ -121,8 +120,7 @@ class CalibrationStoreTests(unittest.TestCase):
             for tabela in (
                 "cal_equipamentos",
                 "cal_certificados",
-                "auditoria_alteracoes",
-                "auditoria_eventos",
+                "qmax_auditoria",
             )
         }
 
@@ -134,14 +132,15 @@ class CalibrationStoreTests(unittest.TestCase):
             "ix_cal_certificados_criado_id",
             indices["cal_certificados"],
         )
+        self.assertIn("ix_qmax_auditoria_data_id", indices["qmax_auditoria"])
+        self.assertIn("ix_qmax_auditoria_entidade", indices["qmax_auditoria"])
         self.assertIn(
-            "ix_cal_auditoria_alteracoes_data_id",
-            indices["auditoria_alteracoes"],
+            "ix_qmax_auditoria_usuario_campo_data",
+            indices["qmax_auditoria"],
         )
-        self.assertIn(
-            "ix_cal_auditoria_eventos_data_id",
-            indices["auditoria_eventos"],
-        )
+        tabelas = set(inspector.get_table_names())
+        self.assertNotIn("auditoria_alteracoes", tabelas)
+        self.assertNotIn("auditoria_eventos", tabelas)
 
     def test_exports_include_query_context_in_excel_and_csv(self):
         dataframe = pd.DataFrame([{"Equipamento": "E-1", "Status": "VENCIDO"}])
@@ -428,6 +427,11 @@ class CalibrationStoreTests(unittest.TestCase):
             )
             """
         )
+        connection.execute(
+            "INSERT INTO auditoria_alteracoes VALUES "
+            "(1, '2025-03-01 10:00:00', 'antigo@example.com', 'E 10060', "
+            "'Fabricante', 'Acme', 'Beta', 'IMPORTACAO')"
+        )
         connection.commit()
         connection.close()
         inicializar_banco(legacy_url)
@@ -441,6 +445,25 @@ class CalibrationStoreTests(unittest.TestCase):
             )
         }
         self.assertIn("codigo_normalizado", columns)
+        with legacy_engine.connect() as conexao:
+            copiadas = conexao.exec_driver_sql(
+                "SELECT modulo, entidade_id, entidade_chave, campo, valor_antigo, "
+                "valor_novo, origem FROM qmax_auditoria"
+            ).fetchall()
+        self.assertEqual(
+            copiadas,
+            [
+                (
+                    "CALIBRAÇÃO",
+                    "E 10060",
+                    "E10060",
+                    "Fabricante",
+                    "Acme",
+                    "Beta",
+                    "auditoria_alteracoes#1",
+                )
+            ],
+        )
         legacy_engine.dispose()
         _engine_para_url(legacy_url).dispose()
 
@@ -532,8 +555,7 @@ class CalibrationStoreTests(unittest.TestCase):
         )
 
     def test_equipment_audit_events_are_loaded_in_pages(self):
-        with _engine_para_url(self.database_url).begin() as conexao:
-            conexao.execute(delete(auditoria_eventos))
+        existentes = len(carregar_auditoria_eventos("admin@example.com", 500))
         for indice in range(55):
             registrar_evento(
                 "admin@example.com",
@@ -545,7 +567,7 @@ class CalibrationStoreTests(unittest.TestCase):
         segunda_pagina = carregar_auditoria_eventos("admin@example.com", 51, 50)
 
         self.assertEqual(len(primeira_pagina), 51)
-        self.assertEqual(len(segunda_pagina), 5)
+        self.assertEqual(len(segunda_pagina), existentes + 5)
         self.assertNotEqual(
             primeira_pagina.iloc[49]["Descrição"],
             segunda_pagina.iloc[0]["Descrição"],

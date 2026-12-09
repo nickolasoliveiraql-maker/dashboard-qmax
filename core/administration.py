@@ -1,4 +1,5 @@
 import logging
+from datetime import date
 from typing import Any
 
 import pandas as pd
@@ -22,10 +23,8 @@ from core.pagination import (
     separar_pagina,
 )
 from core.ui_feedback import confirmar_acao_sensivel, exibir_erro_operacao
-from database.calibration_store import (
-    carregar_auditoria_alteracoes,
-    carregar_auditoria_eventos,
-)
+from database.audit_queries import carregar_auditoria_geral
+from database.audit_store import MODULOS_AUDITORIA
 
 
 logger = logging.getLogger(__name__)
@@ -256,6 +255,94 @@ def _gerar_tela_perfis_permissoes(usuario: dict[str, Any]) -> None:
         st.error(f"Não foi possível atualizar o perfil: {erro}")
 
 
+def _gerar_tela_auditoria_geral(usuario: dict[str, Any]) -> None:
+    st.subheader("Auditoria Geral")
+    st.caption(
+        "Trilha única de todos os módulos. Os registros são somente inserção: "
+        "o banco recusa qualquer alteração ou exclusão."
+    )
+    chave_paginacao = "pagina_admin_auditoria_geral"
+    linha1 = st.columns(3)
+    modulo = linha1[0].selectbox(
+        "Módulo",
+        ["Todos", *MODULOS_AUDITORIA],
+        key=f"{chave_paginacao}_modulo",
+    )
+    busca_entidade = linha1[1].text_input(
+        "Registro",
+        placeholder="Equipamento, CN ou e-mail",
+        key=f"{chave_paginacao}_entidade",
+    ).strip()
+    busca_usuario = linha1[2].text_input(
+        "Usuário",
+        placeholder="Quem fez a ação",
+        key=f"{chave_paginacao}_usuario",
+    ).strip()
+    linha2 = st.columns(3)
+    busca_campo = linha2[0].text_input(
+        "Campo / Evento",
+        key=f"{chave_paginacao}_campo",
+    ).strip()
+    busca_tipo = linha2[1].text_input(
+        "Tipo",
+        placeholder="Ex.: EDIÇÃO, EVENTO",
+        key=f"{chave_paginacao}_tipo",
+    ).strip()
+    periodo = linha2[2].date_input(
+        "Período",
+        value=(date.today().replace(day=1), date.today()),
+        key=f"{chave_paginacao}_periodo",
+    )
+    data_inicio = data_fim = None
+    if isinstance(periodo, (tuple, list)) and len(periodo) == 2:
+        data_inicio, data_fim = periodo
+    estado_filtros = (
+        modulo,
+        busca_entidade,
+        busca_usuario,
+        busca_campo,
+        busca_tipo,
+        data_inicio,
+        data_fim,
+    )
+    chave_filtros = f"{chave_paginacao}_filtros_aplicados"
+    if st.session_state.get(chave_filtros) != estado_filtros:
+        st.session_state[chave_paginacao] = 1
+        st.session_state[chave_filtros] = estado_filtros
+    limite, deslocamento = parametros_paginacao(chave_paginacao)
+    try:
+        auditoria_geral = carregar_auditoria_geral(
+            usuario["email"],
+            limite,
+            deslocamento,
+            modulo="" if modulo == "Todos" else modulo,
+            busca_entidade=busca_entidade,
+            busca_usuario=busca_usuario,
+            busca_campo=busca_campo,
+            busca_tipo=busca_tipo,
+            data_inicio=data_inicio,
+            data_fim=data_fim,
+        )
+    except (SQLAlchemyError, PermissionError, ValueError) as erro:
+        exibir_erro_operacao(
+            logger,
+            "Falha ao carregar auditoria geral.",
+            "Não foi possível carregar a auditoria geral",
+            erro,
+        )
+        return
+    auditoria_geral, tem_proxima = separar_pagina(auditoria_geral)
+    if auditoria_geral.empty:
+        st.info("Não há registros com os filtros selecionados.")
+    else:
+        st.dataframe(
+            auditoria_geral,
+            hide_index=True,
+            use_container_width=True,
+        )
+    exibir_controles_paginacao(chave_paginacao, tem_proxima)
+
+
 def render_administracao_global(usuario: dict[str, Any]) -> None:
     if not tem_permissao(usuario, "usuarios.administrar"):
         st.error("Somente o perfil ADMIN pode acessar a Administração.")
@@ -284,61 +371,7 @@ def render_administracao_global(usuario: dict[str, Any]) -> None:
     elif secao == "Perfis e Permissões":
         _gerar_tela_perfis_permissoes(usuario)
     elif secao == "Auditoria Geral":
-        st.subheader("Auditoria Geral")
-        tipo_auditoria = st.selectbox(
-            "Origem da auditoria",
-            [
-                "Alterações da calibração",
-                "Eventos do sistema",
-                "CN",
-            ],
-            key="tipo_auditoria_administracao_global",
-        )
-        chave_paginacao = {
-            "Alterações da calibração": "pagina_admin_auditoria_cal",
-            "Eventos do sistema": "pagina_admin_auditoria_eventos",
-            "CN": "pagina_admin_auditoria_cn",
-        }[tipo_auditoria]
-        limite, deslocamento = parametros_paginacao(chave_paginacao)
-        try:
-            if tipo_auditoria == "Alterações da calibração":
-                auditoria_geral = carregar_auditoria_alteracoes(
-                    usuario["email"],
-                    limite,
-                    deslocamento,
-                )
-            elif tipo_auditoria == "Eventos do sistema":
-                auditoria_geral = carregar_auditoria_eventos(
-                    usuario["email"],
-                    limite,
-                    deslocamento,
-                )
-            else:
-                from database.cn_store import carregar_auditoria_administracao
-
-                auditoria_geral = carregar_auditoria_administracao(
-                    usuario["email"],
-                    limite=limite,
-                    deslocamento=deslocamento,
-                )
-        except (SQLAlchemyError, PermissionError) as erro:
-            exibir_erro_operacao(
-                logger,
-                "Falha ao carregar auditoria geral.",
-                "Não foi possível carregar a auditoria geral",
-                erro,
-            )
-        else:
-            auditoria_geral, tem_proxima = separar_pagina(auditoria_geral)
-            if auditoria_geral.empty:
-                st.info("Não há eventos nesta página.")
-            else:
-                st.dataframe(
-                    auditoria_geral,
-                    hide_index=True,
-                    use_container_width=True,
-                )
-            exibir_controles_paginacao(chave_paginacao, tem_proxima)
+        _gerar_tela_auditoria_geral(usuario)
     elif secao == "Notificações":
         st.subheader("Notificações")
         try:

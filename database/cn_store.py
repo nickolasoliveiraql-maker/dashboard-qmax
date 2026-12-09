@@ -21,7 +21,6 @@ from sqlalchemy import (
     update,
 )
 
-from core.audit import registro_auditoria
 from core.observability import medir_tempo
 from core.business_rules import PERFIS_SISTEMA
 from core.business_rules import status_cn as calcular_status_cn
@@ -35,6 +34,13 @@ from sqlalchemy.exc import IntegrityError
 
 from core.auth import exigir_permissao, usuarios
 from core.auth import validar_email as _validar_email
+from database.audit_store import (
+    ENTIDADE_CN,
+    MODULO_CN,
+    auditoria,
+    consulta_auditoria,
+    registrar_alteracao_conexao,
+)
 from database.engine import (
     colunas_da_tabela,
     inicializar_esquema,
@@ -133,26 +139,6 @@ cn_confirmacoes = Table(
     Column("solicitada_em", DateTime(timezone=True), nullable=False),
     Column("data_hora", DateTime(timezone=True)),
     Column("usuario", String(320)),
-)
-
-cn_auditoria = Table(
-    "cn_auditoria",
-    metadata,
-    Column("id", Integer, primary_key=True, autoincrement=True),
-    Column("data_hora", DateTime(timezone=True), nullable=False),
-    Column("usuario", String(320), nullable=False),
-    Column("numero_cn", String(200), nullable=False),
-    Column("campo", String(200), nullable=False),
-    Column("valor_antigo", Text, nullable=False),
-    Column("valor_novo", Text, nullable=False),
-    Column("tipo_alteracao", String(50), nullable=False),
-    Column("detalhe", Text, nullable=False, default=""),
-)
-Index("ix_cn_auditoria_data_id", cn_auditoria.c.data_hora, cn_auditoria.c.id)
-Index(
-    "ix_cn_auditoria_numero_data",
-    cn_auditoria.c.numero_cn,
-    cn_auditoria.c.data_hora,
 )
 
 cn_notificacoes = Table(
@@ -441,27 +427,20 @@ def _auditar(
     novo: Any,
     tipo: str = "EDIÇÃO",
     detalhe: str = "",
+    motivo: str = "",
 ) -> None:
-    registro = registro_auditoria(
+    registrar_alteracao_conexao(
+        conexao,
         usuario=usuario,
-        entidade=numero_cn,
+        modulo=MODULO_CN,
+        entidade_tipo=ENTIDADE_CN,
+        entidade_id=numero_cn,
         campo=campo,
         valor_antigo=antigo,
         valor_novo=novo,
-        tipo=tipo,
+        tipo_alteracao=tipo,
+        motivo=motivo,
         detalhe=detalhe,
-    )
-    conexao.execute(
-        insert(cn_auditoria).values(
-            data_hora=registro["data_hora"],
-            usuario=registro["usuario"],
-            numero_cn=registro["entidade"],
-            campo=registro["campo"],
-            valor_antigo=registro["valor_antigo"],
-            valor_novo=registro["valor_novo"],
-            tipo_alteracao=registro["tipo_alteracao"],
-            detalhe=registro["detalhe"],
-        )
     )
 
 
@@ -1009,23 +988,26 @@ def listar_numeros_cns_importadas(
         exigir_permissao(conexao, usuario, "cn.administrar")
         return list(
             conexao.execute(
-                _consulta_numeros_cns_importadas().order_by(cn_auditoria.c.numero_cn)
+                _consulta_numeros_cns_importadas().order_by(auditoria.c.entidade_id)
             ).scalars()
         )
 
 
 def _consulta_numeros_cns_importadas() -> Any:
-    auditoria_posterior = cn_auditoria.alias("auditoria_posterior")
+    """CNs cuja criação mais recente veio da importação da planilha."""
+    posterior = auditoria.alias("auditoria_posterior")
     return (
-        select(cn_auditoria.c.numero_cn)
+        select(auditoria.c.entidade_id)
         .where(
-            cn_auditoria.c.campo == "Importação da planilha",
-            cn_auditoria.c.tipo_alteracao == "CRIAÇÃO",
-            ~select(auditoria_posterior.c.id)
+            auditoria.c.modulo == MODULO_CN,
+            auditoria.c.campo == "Importação da planilha",
+            auditoria.c.tipo_alteracao == "CRIAÇÃO",
+            ~select(posterior.c.id)
             .where(
-                auditoria_posterior.c.numero_cn == cn_auditoria.c.numero_cn,
-                auditoria_posterior.c.tipo_alteracao == "CRIAÇÃO",
-                auditoria_posterior.c.id > cn_auditoria.c.id,
+                posterior.c.modulo == MODULO_CN,
+                posterior.c.entidade_id == auditoria.c.entidade_id,
+                posterior.c.tipo_alteracao == "CRIAÇÃO",
+                posterior.c.id > auditoria.c.id,
             )
             .exists(),
         )
@@ -1650,45 +1632,31 @@ def _carregar_auditoria(
 ) -> pd.DataFrame:
     validar_paginacao(limite, deslocamento)
     inicializar_banco(database_url)
+    consulta = consulta_auditoria(
+        modulo=MODULO_CN,
+        busca_entidade=busca_cn,
+        busca_usuario=busca_usuario,
+        busca_campo=busca_campo,
+        busca_tipo=busca_tipo,
+        data_inicio=data_inicio,
+        data_fim=data_fim,
+    ).with_only_columns(
+        auditoria.c.data_hora.label("Data/Hora"),
+        auditoria.c.usuario.label("Usuário"),
+        auditoria.c.entidade_id.label("CN"),
+        auditoria.c.campo.label("Campo"),
+        auditoria.c.valor_antigo.label("Valor Antigo"),
+        auditoria.c.valor_novo.label("Valor Novo"),
+        auditoria.c.tipo_alteracao.label("Tipo Alteração"),
+        auditoria.c.motivo.label("Motivo"),
+        auditoria.c.detalhe.label("Detalhe"),
+    )
     with _engine(database_url).connect() as conexao:
         exigir_permissao(conexao, usuario, permissao)
-        filtros = []
-        for coluna, termo in (
-            (cn_auditoria.c.numero_cn, busca_cn),
-            (cn_auditoria.c.usuario, busca_usuario),
-            (cn_auditoria.c.campo, busca_campo),
-            (cn_auditoria.c.tipo_alteracao, busca_tipo),
-        ):
-            termo = termo.strip()
-            if termo:
-                filtros.append(coluna.contains(termo, autoescape=True))
-        inicio_utc, fim_utc = intervalo_data_utc(data_inicio, data_fim)
-        if inicio_utc is not None:
-            filtros.append(
-                cn_auditoria.c.data_hora >= inicio_utc
-            )
-        if fim_utc is not None:
-            filtros.append(
-                cn_auditoria.c.data_hora < fim_utc
-            )
-        consulta = (
-            select(
-                cn_auditoria.c.data_hora.label("Data/Hora"),
-                cn_auditoria.c.usuario.label("Usuário"),
-                cn_auditoria.c.numero_cn.label("CN"),
-                cn_auditoria.c.campo.label("Campo"),
-                cn_auditoria.c.valor_antigo.label("Valor Antigo"),
-                cn_auditoria.c.valor_novo.label("Valor Novo"),
-                cn_auditoria.c.tipo_alteracao.label("Tipo Alteração"),
-                cn_auditoria.c.detalhe.label("Detalhe"),
-            )
-            .order_by(cn_auditoria.c.data_hora.desc(), cn_auditoria.c.id.desc())
-            .limit(limite)
-            .offset(deslocamento)
+        return pd.read_sql(
+            consulta.limit(limite).offset(deslocamento),
+            conexao,
         )
-        if filtros:
-            consulta = consulta.where(*filtros)
-        return pd.read_sql(consulta, conexao)
 
 
 def carregar_notificacoes(

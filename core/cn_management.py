@@ -1810,6 +1810,7 @@ def _tela_auditoria(
                     "Campo",
                     "Alteração",
                     "Tipo Alteração",
+                    "Motivo",
                     "Detalhe",
                 ]
             ],

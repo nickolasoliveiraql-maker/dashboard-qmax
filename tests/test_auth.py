@@ -4,8 +4,6 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-from sqlalchemy import update
-
 import core.auth as auth
 from core.auth import (
     LIMITE_TENTATIVAS_LOGIN,
@@ -24,7 +22,7 @@ from core.auth import (
     tem_permissao,
     usuario_ativo,
 )
-from database.audit_store import auditoria_eventos
+from database.audit_store import auditoria
 from database.engine import (
     DATABASE_URL_SECRET,
     REQUIRE_SHARED_DATABASE_SECRET,
@@ -116,12 +114,17 @@ class AuthTests(unittest.TestCase):
         reativar_usuario(usuario_id, "admin@example.com", "Retorno ao setor")
         self.assertIsNotNone(usuario_ativo("pessoa@example.com"))
 
-        eventos = self._eventos()
-        self.assertIn(
-            ("Usuário desativado", "Desligamento da empresa"),
-            {(tipo, desc.split("Motivo: ")[-1]) for tipo, desc in eventos},
-        )
-        self.assertIn("Usuário reativado", {tipo for tipo, _ in eventos})
+        with engine_para_url(self.database_url).connect() as conexao:
+            motivos = {
+                (linha.campo, linha.motivo)
+                for linha in conexao.execute(
+                    auditoria.select().where(
+                        auditoria.c.entidade_id == "pessoa@example.com"
+                    )
+                )
+            }
+        self.assertIn(("Usuário desativado", "Desligamento da empresa"), motivos)
+        self.assertIn(("Usuário reativado", "Retorno ao setor"), motivos)
 
     def test_admin_cannot_deactivate_self_or_last_admin(self):
         with self.assertRaisesRegex(ValueError, "própria conta"):
@@ -146,17 +149,27 @@ class AuthTests(unittest.TestCase):
             usuario_id, "admin@example.com", "QUALIDADE", "Assumiu a função de auditor"
         )
         self.assertEqual(usuario_ativo("pessoa@example.com")["perfil"], "QUALIDADE")
-        descricoes = [desc for tipo, desc in self._eventos() if tipo == "Perfil alterado"]
-        self.assertIn("Motivo: Assumiu a função de auditor", descricoes[-1])
+        with engine_para_url(self.database_url).connect() as conexao:
+            evento = conexao.execute(
+                auditoria.select()
+                .where(auditoria.c.campo == "Perfil alterado")
+                .order_by(auditoria.c.id.desc())
+            ).mappings().first()
+        self.assertEqual(evento["motivo"], "Assumiu a função de auditor")
+        self.assertEqual(evento["modulo"], "ACESSO")
+        self.assertEqual(evento["entidade_id"], "pessoa@example.com")
+        self.assertEqual(evento["usuario"], "admin@example.com")
 
     # --- Bloqueio de login ----------------------------------------------
 
     def _eventos(self) -> list[tuple[str, str]]:
         with engine_para_url(self.database_url).connect() as conexao:
             return [
-                (linha.tipo_evento, linha.descricao)
+                (linha.campo, linha.detalhe)
                 for linha in conexao.execute(
-                    auditoria_eventos.select().order_by(auditoria_eventos.c.id)
+                    auditoria.select()
+                    .where(auditoria.c.tipo_alteracao == "EVENTO")
+                    .order_by(auditoria.c.id)
                 )
             ]
 
@@ -172,18 +185,15 @@ class AuthTests(unittest.TestCase):
 
     def test_lockout_expires_after_window(self):
         self._falhar_login("admin@example.com", LIMITE_TENTATIVAS_LOGIN)
-        # Simula a passagem do tempo envelhecendo as falhas além da janela.
-        with engine_para_url(self.database_url).begin() as conexao:
-            conexao.execute(
-                update(auditoria_eventos)
-                .where(auditoria_eventos.c.tipo_evento == auth.EVENTO_LOGIN_FALHO)
-                .values(
-                    data_hora=auth.agora_utc()
-                    - auth.JANELA_BLOQUEIO_LOGIN
-                    - auth.timedelta(minutes=1)
-                )
+        # A auditoria é somente inserção; simula a passagem do tempo
+        # adiantando o relógio usado na verificação do bloqueio.
+        depois_da_janela = (
+            auth.agora_utc() + auth.JANELA_BLOQUEIO_LOGIN + auth.timedelta(minutes=1)
+        )
+        with patch("core.auth.agora_utc", return_value=depois_da_janela):
+            self.assertIsNotNone(
+                autenticar_usuario("admin@example.com", SENHA_ADMIN)
             )
-        self.assertIsNotNone(autenticar_usuario("admin@example.com", SENHA_ADMIN))
 
     def test_successful_login_resets_failure_counter(self):
         self._falhar_login("admin@example.com", LIMITE_TENTATIVAS_LOGIN - 1)

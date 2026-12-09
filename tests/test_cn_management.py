@@ -34,6 +34,7 @@ from database.calibration_store import (
     criar_usuario,
     provisionar_administrador,
 )
+from database.audit_store import auditoria
 from database.cn_store import (
     ETAPAS_CN,
     FAMILIA_REFERENCIA_GLOBAL,
@@ -42,7 +43,6 @@ from database.cn_store import (
     carregar_auditoria,
     carregar_auditoria_administracao,
     baixar_backup_cns,
-    cn_auditoria,
     cn_notificacoes,
     cn_registros,
     carregar_cns,
@@ -205,7 +205,7 @@ class CNManagementTests(unittest.TestCase):
         }
         indices_auditoria = {
             indice["name"]
-            for indice in inspector.get_indexes("cn_auditoria")
+            for indice in inspector.get_indexes("qmax_auditoria")
         }
         indices_notificacoes = {
             indice["name"]
@@ -215,7 +215,7 @@ class CNManagementTests(unittest.TestCase):
         self.assertIn("ix_cn_registros_status", indices_registros)
         self.assertIn("ix_cn_registros_familia", indices_registros)
         self.assertIn("ix_cn_etapas_responsavel_prazo", indices_etapas)
-        self.assertIn("ix_cn_auditoria_data_id", indices_auditoria)
+        self.assertIn("ix_qmax_auditoria_cn", indices_auditoria)
         self.assertIn("ix_cn_notificacoes_dest_data_id", indices_notificacoes)
 
     def test_approved_user_is_added_as_responsible_when_none_are_active(self):
@@ -751,7 +751,7 @@ class CNManagementTests(unittest.TestCase):
                 select(cn_registros.c.status).where(cn_registros.c.id == cn_id)
             ).scalar_one()
             auditorias_antes = conexao.execute(
-                select(func.count()).select_from(cn_auditoria)
+                select(func.count()).select_from(auditoria)
             ).scalar_one()
             notificacoes_antes = conexao.execute(
                 select(func.count()).select_from(cn_notificacoes)
@@ -769,7 +769,7 @@ class CNManagementTests(unittest.TestCase):
             )
             self.assertEqual(
                 conexao.execute(
-                    select(func.count()).select_from(cn_auditoria)
+                    select(func.count()).select_from(auditoria)
                 ).scalar_one(),
                 auditorias_antes,
             )
@@ -896,12 +896,14 @@ class CNManagementTests(unittest.TestCase):
         agora = datetime.now().astimezone()
         with _engine(self.database_url).begin() as conexao:
             conexao.execute(
-                insert(cn_auditoria),
+                insert(auditoria),
                 [
                     {
                         "data_hora": agora + timedelta(seconds=indice),
                         "usuario": "admin@example.com",
-                        "numero_cn": f"CN-{indice}",
+                        "modulo": "CN",
+                        "entidade_tipo": "CN",
+                        "entidade_id": f"CN-{indice}",
                         "campo": "Status",
                         "valor_antigo": "PENDENTE",
                         "valor_novo": "IMPLEMENTADO",
@@ -935,12 +937,14 @@ class CNManagementTests(unittest.TestCase):
         agora = datetime.now().astimezone()
         with _engine(self.database_url).begin() as conexao:
             conexao.execute(
-                insert(cn_auditoria),
+                insert(auditoria),
                 [
                     {
                         "data_hora": agora,
                         "usuario": "admin@example.com",
-                        "numero_cn": f"CN-{indice}",
+                        "modulo": "CN",
+                        "entidade_tipo": "CN",
+                        "entidade_id": f"CN-{indice}",
                         "campo": "Prazo da etapa",
                         "valor_antigo": "",
                         "valor_novo": "2026-10-30",

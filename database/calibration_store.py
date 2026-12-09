@@ -10,6 +10,7 @@ from typing import Any, Mapping
 import pandas as pd
 from sqlalchemy import (
     Column,
+    case,
     DateTime,
     Index,
     Integer,
@@ -55,9 +56,13 @@ from core.auth import (  # noqa: F401
     usuarios,
     validar_email,
 )
-from database.audit_store import (  # noqa: F401
-    auditoria_alteracoes,
-    auditoria_eventos,
+from database.audit_store import (
+    ENTIDADE_EQUIPAMENTO,
+    MODULO_CALIBRACAO,
+    TIPO_EVENTO,
+    auditoria,
+    consulta_auditoria,
+    registrar_alteracao_conexao,
     registrar_evento_conexao,
 )
 from database.engine import (  # noqa: F401
@@ -149,7 +154,45 @@ def inicializar_banco(database_url: str | None = None) -> None:
 # database.audit_store; removidos na etapa 6.
 _normalizar_email = normalizar_email
 _validar_email = validar_email
-_registrar_evento = registrar_evento_conexao
+
+
+def _registrar_evento(
+    conexao: Any,
+    usuario: str,
+    tipo_evento: str,
+    descricao: str,
+    equipamento: str = "",
+) -> None:
+    registrar_evento_conexao(
+        conexao,
+        usuario,
+        tipo_evento,
+        descricao,
+        equipamento,
+        modulo=MODULO_CALIBRACAO,
+    )
+
+
+def _registrar_alteracao(
+    conexao: Any,
+    usuario: str,
+    equipamento: str,
+    campo: str,
+    valor_antigo: Any,
+    valor_novo: Any,
+    tipo_alteracao: str,
+) -> None:
+    registrar_alteracao_conexao(
+        conexao,
+        usuario=usuario,
+        modulo=MODULO_CALIBRACAO,
+        entidade_tipo=ENTIDADE_EQUIPAMENTO,
+        entidade_id=equipamento,
+        campo=campo,
+        valor_antigo=valor_antigo,
+        valor_novo=valor_novo,
+        tipo_alteracao=tipo_alteracao,
+    )
 _exigir_perfil = exigir_perfil
 
 
@@ -184,20 +227,16 @@ def registrar_auditoria(
 ) -> None:
     if not campo.strip() or not equipamento.strip():
         raise ValueError("Equipamento e campo são obrigatórios na auditoria.")
-    codigo_normalizado = normalizar_codigo(equipamento)
     with _engine(database_url).begin() as conexao:
         actor = exigir_permissao(conexao, usuario, "eventos.registrar")
-        conexao.execute(
-            insert(auditoria_alteracoes).values(
-                data_hora=_agora(),
-                usuario=actor["email"],
-                equipamento=equipamento.strip(),
-                codigo_normalizado=codigo_normalizado,
-                campo=campo.strip(),
-                valor_antigo="" if valor_antigo is None else str(valor_antigo),
-                valor_novo="" if valor_novo is None else str(valor_novo),
-                tipo_alteracao=tipo_alteracao.strip().upper(),
-            )
+        _registrar_alteracao(
+            conexao,
+            actor["email"],
+            equipamento.strip(),
+            campo.strip(),
+            valor_antigo,
+            valor_novo,
+            tipo_alteracao,
         )
         _registrar_evento(
             conexao,
@@ -259,17 +298,14 @@ def importar_equipamentos(dataframe: pd.DataFrame, usuario: str) -> dict[str, in
                     "atualizado_em": _agora(),
                 }
                 conexao.execute(insert(equipamentos).values(**valores))
-                conexao.execute(
-                    insert(auditoria_alteracoes).values(
-                        data_hora=_agora(),
-                        usuario=actor["email"],
-                        equipamento=registro["numero_equipamento"],
-                        codigo_normalizado=codigo,
-                        campo="Cadastro",
-                        valor_antigo="",
-                        valor_novo="Equipamento cadastrado.",
-                        tipo_alteracao="CADASTRO",
-                    )
+                _registrar_alteracao(
+                    conexao,
+                    actor["email"],
+                    registro["numero_equipamento"],
+                    "Cadastro",
+                    "",
+                    "Equipamento cadastrado.",
+                    "CADASTRO",
                 )
                 _registrar_evento(
                     conexao,
@@ -295,17 +331,14 @@ def importar_equipamentos(dataframe: pd.DataFrame, usuario: str) -> dict[str, in
                 .values(**registro, atualizado_em=_agora())
             )
             for campo, antigo, novo in alteracoes:
-                conexao.execute(
-                    insert(auditoria_alteracoes).values(
-                        data_hora=_agora(),
-                        usuario=actor["email"],
-                        equipamento=registro["numero_equipamento"],
-                        codigo_normalizado=codigo,
-                        campo=campo,
-                        valor_antigo=antigo or "",
-                        valor_novo=novo or "",
-                        tipo_alteracao="IMPORTACAO",
-                    )
+                _registrar_alteracao(
+                    conexao,
+                    actor["email"],
+                    registro["numero_equipamento"],
+                    campo,
+                    antigo or "",
+                    novo or "",
+                    "IMPORTACAO",
                 )
             _registrar_evento(
                 conexao,
@@ -518,21 +551,18 @@ def carregar_auditoria_alteracoes(
 ) -> pd.DataFrame:
     validar_paginacao(limite, deslocamento)
     inicializar_banco()
+    consulta = consulta_auditoria(modulo=MODULO_CALIBRACAO, somente_eventos=False)
     with _engine().connect() as conexao:
         exigir_permissao(conexao, usuario, "auditoria.ver")
         return pd.read_sql(
-            select(
-                auditoria_alteracoes.c.data_hora.label("Data/Hora"),
-                auditoria_alteracoes.c.usuario.label("Usuário"),
-                auditoria_alteracoes.c.equipamento.label("Equipamento"),
-                auditoria_alteracoes.c.campo.label("Campo Alterado"),
-                auditoria_alteracoes.c.valor_antigo.label("Valor Antigo"),
-                auditoria_alteracoes.c.valor_novo.label("Valor Novo"),
-                auditoria_alteracoes.c.tipo_alteracao.label("Tipo de Alteração"),
-            )
-            .order_by(
-                auditoria_alteracoes.c.data_hora.desc(),
-                auditoria_alteracoes.c.id.desc(),
+            consulta.with_only_columns(
+                auditoria.c.data_hora.label("Data/Hora"),
+                auditoria.c.usuario.label("Usuário"),
+                auditoria.c.entidade_id.label("Equipamento"),
+                auditoria.c.campo.label("Campo Alterado"),
+                auditoria.c.valor_antigo.label("Valor Antigo"),
+                auditoria.c.valor_novo.label("Valor Novo"),
+                auditoria.c.tipo_alteracao.label("Tipo de Alteração"),
             )
             .limit(limite)
             .offset(deslocamento),
@@ -540,57 +570,43 @@ def carregar_auditoria_alteracoes(
         )
 
 
+_EVENTOS_OMITIDOS_NO_HISTORICO = ("Equipamento cadastrado", "Equipamento atualizado")
+
+
 def carregar_historico_equipamento(codigo: str, usuario: str) -> pd.DataFrame:
+    """Alterações e eventos de um equipamento, mais recentes primeiro.
+
+    Eventos aparecem com ``Valor Anterior`` vazio e a descrição em
+    ``Valor Novo``; os eventos-resumo de cadastro/atualização são omitidos
+    porque as alterações de campo já os detalham.
+    """
     inicializar_banco()
     codigo = normalizar_codigo(codigo)
+    eh_evento = auditoria.c.tipo_alteracao == TIPO_EVENTO
+    consulta = (
+        select(
+            auditoria.c.data_hora.label("Data"),
+            auditoria.c.usuario.label("Usuário"),
+            auditoria.c.campo.label("Campo"),
+            auditoria.c.valor_antigo.label("Valor Anterior"),
+            auditoria.c.valor_novo.label("Valor Novo"),
+            auditoria.c.detalhe,
+            eh_evento.label("evento"),
+        )
+        .where(
+            auditoria.c.modulo == MODULO_CALIBRACAO,
+            auditoria.c.entidade_chave == codigo,
+            ~(eh_evento & auditoria.c.campo.in_(_EVENTOS_OMITIDOS_NO_HISTORICO)),
+        )
+        .order_by(auditoria.c.data_hora.desc(), auditoria.c.id.desc())
+    )
     with _engine().connect() as conexao:
         exigir_permissao(conexao, usuario, "calibracao.ver")
-        alteracoes = pd.read_sql(
-            select(
-                auditoria_alteracoes.c.data_hora.label("Data"),
-                auditoria_alteracoes.c.usuario.label("Usuário"),
-                auditoria_alteracoes.c.campo.label("Campo"),
-                auditoria_alteracoes.c.valor_antigo.label("Valor Anterior"),
-                auditoria_alteracoes.c.valor_novo.label("Valor Novo"),
-            )
-            .where(auditoria_alteracoes.c.codigo_normalizado == codigo)
-            .order_by(auditoria_alteracoes.c.data_hora.desc()),
-            conexao,
-        )
-        eventos = pd.read_sql(
-            select(
-                auditoria_eventos.c.data_hora.label("Data"),
-                auditoria_eventos.c.usuario.label("Usuário"),
-                auditoria_eventos.c.tipo_evento.label("Campo"),
-                auditoria_eventos.c.descricao.label("Valor Novo"),
-                auditoria_eventos.c.equipamento.label("Equipamento"),
-            )
-            .where(
-                auditoria_eventos.c.codigo_normalizado == codigo,
-                ~auditoria_eventos.c.tipo_evento.in_(
-                    ("Equipamento cadastrado", "Equipamento atualizado")
-                ),
-            )
-            .order_by(auditoria_eventos.c.data_hora.desc()),
-            conexao,
-        )
-    if not eventos.empty:
-        eventos["Valor Anterior"] = ""
-        eventos = eventos[
-            ["Data", "Usuário", "Campo", "Valor Anterior", "Valor Novo"]
-        ]
-    else:
-        eventos = pd.DataFrame(
-            columns=[
-                "Data",
-                "Usuário",
-                "Campo",
-                "Valor Anterior",
-                "Valor Novo",
-            ]
-        )
-    historico = pd.concat([alteracoes, eventos], ignore_index=True)
-    return historico.sort_values("Data", ascending=False, kind="stable")
+        historico = pd.read_sql(consulta, conexao)
+    eventos = historico["evento"].astype(bool)
+    historico.loc[eventos, "Valor Anterior"] = ""
+    historico.loc[eventos, "Valor Novo"] = historico.loc[eventos, "detalhe"]
+    return historico.drop(columns=["detalhe", "evento"]).reset_index(drop=True)
 
 
 def carregar_auditoria_eventos(
@@ -598,21 +614,25 @@ def carregar_auditoria_eventos(
     limite: int = 51,
     deslocamento: int = 0,
 ) -> pd.DataFrame:
+    """Eventos de calibração, acesso e sistema (exceto CN)."""
     validar_paginacao(limite, deslocamento)
     inicializar_banco()
+    consulta = consulta_auditoria(somente_eventos=True)
     with _engine().connect() as conexao:
         exigir_permissao(conexao, usuario, "auditoria.ver")
         return pd.read_sql(
-            select(
-                auditoria_eventos.c.data_hora.label("Data/Hora"),
-                auditoria_eventos.c.usuario.label("Usuário"),
-                auditoria_eventos.c.tipo_evento.label("Tipo de Evento"),
-                auditoria_eventos.c.descricao.label("Descrição"),
-                auditoria_eventos.c.equipamento.label("Equipamento"),
-            )
-            .order_by(
-                auditoria_eventos.c.data_hora.desc(),
-                auditoria_eventos.c.id.desc(),
+            consulta.with_only_columns(
+                auditoria.c.data_hora.label("Data/Hora"),
+                auditoria.c.usuario.label("Usuário"),
+                auditoria.c.campo.label("Tipo de Evento"),
+                auditoria.c.detalhe.label("Descrição"),
+                case(
+                    (
+                        auditoria.c.entidade_tipo == ENTIDADE_EQUIPAMENTO,
+                        auditoria.c.entidade_id,
+                    ),
+                    else_="",
+                ).label("Equipamento"),
             )
             .limit(limite)
             .offset(deslocamento),
