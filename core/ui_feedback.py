@@ -67,8 +67,18 @@ def formatar_status(valor: Any, incluir_icone: bool = False) -> str:
     return rotulo
 
 
+# Erros cujo texto foi escrito para o usuário (validação de dados e falta de
+# permissão). Os demais (banco, rede, bugs) podem expor detalhes internos como
+# host, esquema ou SQL, então a tela mostra só uma orientação genérica e o
+# detalhe técnico fica no log.
+ERROS_EXIBIVEIS = (ValueError, PermissionError)
+MENSAGEM_ERRO_INTERNO = "Tente novamente; se persistir, contate o suporte."
+
+
 def mensagem_erro_operacao(mensagem: str, erro: Exception) -> str:
-    return f"{mensagem}: {erro}"
+    if isinstance(erro, ERROS_EXIBIVEIS):
+        return f"{mensagem}: {erro}"
+    return f"{mensagem}. {MENSAGEM_ERRO_INTERNO}"
 
 
 def exibir_erro_operacao(

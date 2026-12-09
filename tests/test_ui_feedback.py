@@ -29,6 +29,21 @@ class UIFeedbackTests(unittest.TestCase):
             mensagem_erro_operacao("Falha ao salvar", ValueError("campo inválido")),
             "Falha ao salvar: campo inválido",
         )
+        self.assertEqual(
+            mensagem_erro_operacao("Falha ao salvar", PermissionError("sem acesso")),
+            "Falha ao salvar: sem acesso",
+        )
+
+    def test_internal_error_details_are_not_shown_to_user(self):
+        from sqlalchemy.exc import OperationalError
+
+        erro = OperationalError(
+            "SELECT 1", {}, Exception("host=db.interno senha=xyz")
+        )
+        mensagem = mensagem_erro_operacao("Falha ao carregar", erro)
+        self.assertNotIn("db.interno", mensagem)
+        self.assertNotIn("SELECT", mensagem)
+        self.assertTrue(mensagem.startswith("Falha ao carregar."))
 
 
 if __name__ == "__main__":

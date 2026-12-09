@@ -640,12 +640,38 @@ class CalibrationStoreTests(unittest.TestCase):
                 )
             )
         self.assertEqual(set(gravacoes_concorrentes), {primeira_gravacao})
-        historico = listar_analises_certificados()
+        historico = listar_analises_certificados("admin@example.com")
         self.assertEqual(len(historico), 1)
-        analise = carregar_analise_certificado(primeira_gravacao)
+        self.assertEqual(historico["Analisado por"].tolist(), ["admin@example.com"])
+        analise = carregar_analise_certificado(primeira_gravacao, "admin@example.com")
         self.assertEqual(analise["conteudo_pdf"], pdf)
         self.assertEqual(analise["resultado"]["Resultado"], "Conforme")
         self.assertEqual(analise["medicoes"]["Ponto"].tolist(), ["1"])
+
+    def test_reader_can_view_but_not_analyze_certificates(self):
+        leitor = criar_usuario("Leitor", "leitor@example.com", "SenhaSegura!456")
+        aprovar_solicitacao(leitor, "admin@example.com", "LEITOR")
+        pdf = b"%PDF-1.4 leitor"
+        resultado = {"Arquivo": "c.pdf", "Resultado": "Conforme", "Critério aplicado": ""}
+
+        with self.assertRaises(PermissionError):
+            salvar_analise_certificado(
+                "c.pdf", pdf, resultado, pd.DataFrame(), "leitor@example.com"
+            )
+        with self.assertRaises(PermissionError):
+            salvar_analise_certificado(
+                "c.pdf", pdf, resultado, pd.DataFrame(), "anonimo@example.com"
+            )
+        analise_id = salvar_analise_certificado(
+            "c.pdf", pdf, resultado, pd.DataFrame(), "admin@example.com"
+        )
+        self.assertEqual(len(listar_analises_certificados("leitor@example.com")), 1)
+        self.assertEqual(
+            carregar_analise_certificado(analise_id, "leitor@example.com")["conteudo_pdf"],
+            pdf,
+        )
+        with self.assertRaises(PermissionError):
+            listar_analises_certificados("anonimo@example.com")
 
     def test_importar_planilha_cal_loads_workbook_and_persists_it(self):
         quality = criar_usuario(

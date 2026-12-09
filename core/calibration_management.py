@@ -24,7 +24,6 @@ from pypdf.generic import (
 from sqlalchemy.exc import SQLAlchemyError
 
 from config.settings import MAX_SPREADSHEET_FILE_MB
-from core.authentication import render_autenticacao
 from core.dashboard_imports import validar_planilha_conteudo
 from core.ui_feedback import (
     STATUS_CORES,
@@ -36,7 +35,7 @@ from core.pagination import (
     parametros_paginacao,
     separar_pagina,
 )
-from core.auth import PAPEIS_AUDITORIA
+from core.auth import PAPEIS_AUDITORIA, tem_permissao
 from core.text_utils import normalizar_codigo
 from database.calibration_store import (
     carregar_auditoria_alteracoes,
@@ -1193,10 +1192,6 @@ def _gerar_tela_auditoria(usuario: dict[str, Any]) -> None:
         )
 
 
-def _render_autenticacao() -> dict[str, Any] | None:
-    return render_autenticacao()
-
-
 def gerar_dashboard(dataframe: pd.DataFrame) -> None:
     gerar_dashboard_calibracao(dataframe)
 
@@ -1209,25 +1204,10 @@ def gerar_relatorios(dataframe: pd.DataFrame) -> None:
     gerar_relatorio_calibracao(dataframe)
 
 
-def render_gestao_calibracao() -> None:
+def render_gestao_calibracao(usuario: dict[str, Any]) -> None:
     st.markdown("## 📏 Gestão de Calibração")
-    usuario = _render_autenticacao()
-    if usuario is None:
-        return
-    titulo_usuario, botao_sair = st.columns([4, 1])
-    titulo_usuario.caption(
-        f"Sessão: {usuario['nome']} · Perfil {usuario['perfil']}"
-    )
-    if botao_sair.button(
-        "Sair",
-        key="sair_gestao_calibracao",
-        use_container_width=True,
-    ):
-        st.session_state.pop("_usuario_gestao_calibracao", None)
-        st.rerun()
-
     arquivo = None
-    if usuario["perfil"] in PAPEIS_AUDITORIA:
+    if tem_permissao(usuario, "calibracao.importar"):
         arquivo = st.file_uploader(
             "Importe a planilha Excel com a aba CAL",
             type=["xlsx", "xlsm"],
@@ -1314,12 +1294,6 @@ def render_gestao_calibracao() -> None:
         _gerar_tela_auditoria(usuario)
 
 
-def render_administracao_global() -> None:
-    from core.administration import render_administracao_global as renderizar
-
-    renderizar()
-
-
 __all__ = [
     "ErroEstruturaCalibracao",
     "calcular_dias_restantes",
@@ -1334,7 +1308,6 @@ __all__ = [
     "gerar_relatorio_calibracao",
     "importar_planilha_cal",
     "normalizar_codigo",
-    "render_administracao_global",
     "render_gestao_calibracao",
     "validar_estrutura_cal",
 ]

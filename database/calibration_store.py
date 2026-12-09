@@ -334,8 +334,11 @@ def salvar_analise_certificado(
     conteudo_pdf: bytes,
     resultado: dict[str, Any],
     medicoes: pd.DataFrame,
-    usuario: str = "Não autenticado",
+    usuario: str,
 ) -> int:
+    """Grava a análise de um certificado. Exige a permissão
+    ``certificados.analisar`` (ADMIN/QUALIDADE); o autor é sempre o usuário
+    autenticado validado no banco."""
     if not conteudo_pdf:
         raise ValueError("O certificado PDF está vazio.")
     hash_pdf = hashlib.sha256(conteudo_pdf).hexdigest()
@@ -360,9 +363,7 @@ def salvar_analise_certificado(
         "conteudo_pdf": conteudo_pdf,
         "resultado_json": resultado_json,
         "medicoes_json": medicoes_json,
-        "usuario": _normalizar_email(usuario)
-        if usuario != "Não autenticado"
-        else usuario,
+        "usuario": "",  # preenchido com o e-mail validado dentro da transação
         "criado_em": _agora(),
     }
 
@@ -375,6 +376,8 @@ def salvar_analise_certificado(
 
     try:
         with _engine().begin() as conexao:
+            actor = exigir_permissao(conexao, usuario, "certificados.analisar")
+            valores["usuario"] = actor["email"]
             existente = conexao.execute(
                 select(certificados).where(
                     certificados.c.chave_analise == chave_analise
@@ -416,11 +419,12 @@ def salvar_analise_certificado(
             return int(existente["id"])
 
 
-def listar_analises_certificados(limite: int = 100) -> pd.DataFrame:
+def listar_analises_certificados(usuario: str, limite: int = 100) -> pd.DataFrame:
     if limite < 1:
         raise ValueError("O limite de análises deve ser maior que zero.")
     inicializar_banco()
     with _engine().connect() as conexao:
+        exigir_permissao(conexao, usuario, "certificados.ver")
         return pd.read_sql(
             select(
                 certificados.c.id,
@@ -435,9 +439,10 @@ def listar_analises_certificados(limite: int = 100) -> pd.DataFrame:
         )
 
 
-def carregar_analise_certificado(analise_id: int) -> dict[str, Any]:
+def carregar_analise_certificado(analise_id: int, usuario: str) -> dict[str, Any]:
     inicializar_banco()
     with _engine().connect() as conexao:
+        exigir_permissao(conexao, usuario, "certificados.ver")
         registro = conexao.execute(
             select(
                 certificados.c.nome_arquivo,

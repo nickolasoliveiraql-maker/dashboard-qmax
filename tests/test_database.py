@@ -15,6 +15,7 @@ from database.calibration_store import (
     DATABASE_URL_SECRET,
     _engine_para_url,
 )
+from core.auth import aprovar_solicitacao, criar_usuario, provisionar_administrador
 from database.connection import (
     _salvar_no_banco_compartilhado,
     carregar_dataframe,
@@ -48,10 +49,10 @@ class DatabasePersistenceTests(unittest.TestCase):
             connection.close()
         self.assertTrue({"acoes_qualidade", "custos_qualidade"}.issubset(tables))
 
-    def test_save_function_accepts_exactly_three_arguments(self):
+    def test_save_function_requires_the_uploading_user(self):
         self.assertEqual(
             list(inspect.signature(salvar_dataframe).parameters),
-            ["tabela", "dataframe", "nome_arquivo"],
+            ["tabela", "dataframe", "nome_arquivo", "usuario"],
         )
 
     def test_appends_rows_and_preserves_numeric_values(self):
@@ -63,6 +64,7 @@ class DatabasePersistenceTests(unittest.TestCase):
                 "custos_qualidade",
                 first_upload,
                 "custos.xlsx",
+                "admin@example.com",
             ),
             1,
         )
@@ -70,6 +72,7 @@ class DatabasePersistenceTests(unittest.TestCase):
             "custos_qualidade",
             second_upload,
             "custos-2.xlsx",
+            "admin@example.com",
         )
 
         history = carregar_dataframe("custos_qualidade")
@@ -85,11 +88,13 @@ class DatabasePersistenceTests(unittest.TestCase):
             "acoes_qualidade",
             pd.DataFrame({"Status": ["Aberto"]}),
             "acoes.xlsx",
+            "admin@example.com",
         )
         salvar_dataframe(
             "acoes_qualidade",
             pd.DataFrame({"Status": ["Concluído"], "Mês": ["Outubro"]}),
             "acoes-outubro.xlsx",
+            "admin@example.com",
         )
 
         history = carregar_dataframe("acoes_qualidade")
@@ -107,6 +112,7 @@ class DatabasePersistenceTests(unittest.TestCase):
                 "acoes_qualidade",
                 pd.DataFrame({"__qmax_id": [1]}),
                 "acoes.xlsx",
+                "admin@example.com",
             )
 
     def test_shared_history_is_visible_across_sessions_and_deduplicated(self):
@@ -124,17 +130,37 @@ class DatabasePersistenceTests(unittest.TestCase):
         ), patch("database.connection._migrar_historicos_sqlite_legados"):
             _engine_para_url.cache_clear()
             try:
+                provisionar_administrador(
+                    "Admin", "admin@example.com", "SenhaSegura!123"
+                )
+                leitor = criar_usuario("Leitor", "leitor@example.com", "SenhaSegura!456")
+                aprovar_solicitacao(leitor, "admin@example.com", "LEITOR")
                 dados = pd.DataFrame(
                     {"Número da Ação": ["A-1"], "Status": ["Aberto"]}
                 )
+                # Upload anônimo ou de LEITOR é recusado no servidor.
+                for usuario in ("leitor@example.com", "anonimo@example.com"):
+                    with self.assertRaises(PermissionError):
+                        salvar_dataframe(
+                            "acoes_qualidade", dados, "acoes.xlsx", usuario
+                        )
                 self.assertEqual(
-                    salvar_dataframe("acoes_qualidade", dados, "acoes.xlsx"),
+                    salvar_dataframe(
+                        "acoes_qualidade", dados, "acoes.xlsx", "admin@example.com"
+                    ),
                     1,
                 )
                 self.assertEqual(
-                    salvar_dataframe("acoes_qualidade", dados, "acoes.xlsx"),
+                    salvar_dataframe(
+                        "acoes_qualidade", dados, "acoes.xlsx", "admin@example.com"
+                    ),
                     0,
                 )
+                with _engine_para_url(database_url).connect() as conexao:
+                    autores = conexao.exec_driver_sql(
+                        "SELECT usuario FROM qmax_historicos"
+                    ).scalars().all()
+                self.assertEqual(autores, ["admin@example.com"])
                 dados_concorrentes = pd.DataFrame(
                     {"Número da Ação": ["A-2"], "Status": ["Aberto"]}
                 )
@@ -145,6 +171,7 @@ class DatabasePersistenceTests(unittest.TestCase):
                                 "acoes_qualidade",
                                 dados_concorrentes,
                                 "acoes.xlsx",
+                                "admin@example.com",
                             ),
                             range(8),
                         )

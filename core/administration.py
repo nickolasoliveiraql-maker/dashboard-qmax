@@ -14,8 +14,8 @@ from core.auth import (
     listar_usuarios,
     reativar_usuario,
     rejeitar_solicitacao,
+    tem_permissao,
 )
-from core.authentication import render_autenticacao
 from core.pagination import (
     exibir_controles_paginacao,
     parametros_paginacao,
@@ -256,22 +256,10 @@ def _gerar_tela_perfis_permissoes(usuario: dict[str, Any]) -> None:
         st.error(f"Não foi possível atualizar o perfil: {erro}")
 
 
-def render_administracao_global() -> None:
-    usuario = render_autenticacao()
-    if usuario is None:
-        return
-    if usuario["perfil"] != "ADMIN":
+def render_administracao_global(usuario: dict[str, Any]) -> None:
+    if not tem_permissao(usuario, "usuarios.administrar"):
         st.error("Somente o perfil ADMIN pode acessar a Administração.")
         return
-    titulo_usuario, botao_sair = st.columns([4, 1])
-    titulo_usuario.caption(f"Sessão: {usuario['nome']} · Perfil {usuario['perfil']}")
-    if botao_sair.button(
-        "Sair",
-        key="sair_administracao_global",
-        use_container_width=True,
-    ):
-        st.session_state.pop("_usuario_gestao_calibracao", None)
-        st.rerun()
 
     st.markdown("## ⚙ Administração")
     secao = st.selectbox(

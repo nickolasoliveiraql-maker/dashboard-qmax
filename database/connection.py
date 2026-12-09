@@ -22,10 +22,13 @@ from sqlalchemy import (
 )
 from sqlalchemy.exc import IntegrityError
 
+from core.auth import exigir_permissao
 from database.engine import (
+    colunas_da_tabela,
     inicializar_esquema,
     marcar_migracao_aplicada,
     metadata,
+    migracao,
     migracao_aplicada,
 )
 from database.engine import obter_engine as _engine
@@ -36,6 +39,11 @@ _DEFAULT_DATABASE_PATH = DATABASE_PATH
 TABLES = {
     "acoes_qualidade": "acoes_qualidade",
     "custos_qualidade": "custos_qualidade",
+}
+# Permissão exigida para gravar cada histórico.
+PERMISSAO_POR_TABELA = {
+    "acoes_qualidade": "acoes.importar",
+    "custos_qualidade": "custos.importar",
 }
 _INTERNAL_COLUMNS = {
     "__qmax_id",
@@ -52,9 +60,23 @@ historicos = Table(
     Column("arquivo_origem", Text, nullable=False),
     Column("conteudo_json", Text, nullable=False),
     Column("fingerprint", String(64), nullable=False),
+    # Autor do upload; nulo apenas em registros anteriores ao login obrigatório.
+    Column("usuario", String(320)),
     UniqueConstraint("tabela", "fingerprint", name="uq_qmax_historico_fingerprint"),
 )
 Index("ix_qmax_historicos_tabela_id", historicos.c.tabela, historicos.c.id)
+
+
+@migracao(
+    ordem=40,
+    versao="qmax_historicos_usuario_v1",
+    descricao="Registra o autor de cada upload de histórico",
+)
+def _migrar_usuario_historicos(conexao: Any) -> None:
+    if "usuario" not in colunas_da_tabela(conexao, "qmax_historicos"):
+        conexao.exec_driver_sql(
+            "ALTER TABLE qmax_historicos ADD COLUMN usuario VARCHAR(320)"
+        )
 
 
 def _identificador_sql(nome: str) -> str:
@@ -136,6 +158,7 @@ def _salvar_no_banco_compartilhado(
     tabela: str,
     dataframe: pd.DataFrame,
     nome_arquivo: str,
+    usuario: str,
     sal_fingerprint: str = "",
 ) -> int:
     dataframe_para_salvar = dataframe.copy()
@@ -164,6 +187,7 @@ def _salvar_no_banco_compartilhado(
     engine = _engine()
     try:
         with engine.begin() as conexao:
+            actor = exigir_permissao(conexao, usuario, PERMISSAO_POR_TABELA[tabela])
             conexao.execute(
                 insert(historicos).values(
                     tabela=tabela,
@@ -171,6 +195,7 @@ def _salvar_no_banco_compartilhado(
                     arquivo_origem=str(nome_arquivo),
                     conteudo_json=conteudo_json,
                     fingerprint=fingerprint,
+                    usuario=actor["email"],
                 )
             )
     except IntegrityError:
@@ -282,13 +307,22 @@ def salvar_dataframe(
     tabela: str,
     dataframe: pd.DataFrame,
     nome_arquivo: str,
+    usuario: str,
 ) -> int:
+    """Acrescenta um upload ao histórico compartilhado.
+
+    Exige a permissão de importação da tabela (ADMIN/QUALIDADE) e grava o
+    autor. O ramo SQLite em arquivo abaixo só é usado quando ``DATABASE_PATH``
+    é trocado (testes legados) e será removido na etapa 6.
+    """
     tabela = _validar_tabela(tabela)
     if dataframe.empty:
         raise ValueError("Não há registros válidos para salvar no histórico.")
     if DATABASE_PATH == _DEFAULT_DATABASE_PATH:
         inicializar_banco()
-        return _salvar_no_banco_compartilhado(tabela, dataframe, nome_arquivo)
+        return _salvar_no_banco_compartilhado(
+            tabela, dataframe, nome_arquivo, usuario
+        )
 
     dataframe_para_salvar = dataframe.copy()
     dataframe_para_salvar.columns = [

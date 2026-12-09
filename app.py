@@ -25,6 +25,8 @@ from config.settings import (
     MAX_SPREADSHEET_FILE_MB,
     MONTH_ORDER,
 )
+from core.auth import tem_permissao
+from core.authentication import exigir_login, render_barra_lateral_usuario
 from core.calibration_management import (
     render_gestao_calibracao,
 )
@@ -331,6 +333,25 @@ st.markdown(
     """,
     unsafe_allow_html=True,
 )
+
+# Portão único de login: sem sessão válida, a tela de login é exibida e a
+# execução para aqui — nenhuma tela, indicador ou upload abaixo é alcançado.
+usuario_logado = exigir_login()
+render_barra_lateral_usuario(usuario_logado)
+
+# Permissão necessária para enviar a planilha de cada painel (LEITOR só consulta).
+PERMISSAO_UPLOAD_PAINEL = {
+    "Dashboard Operacional": "acoes.importar",
+    "Custos da não Qualidade": "custos.importar",
+    "Organograma Semanal": "organograma.importar",
+    "Target Gerência": "target.importar",
+    "Certificados de Calibração": "certificados.analisar",
+}
+
+
+def pode_enviar_planilha(painel: str) -> bool:
+    permissao = PERMISSAO_UPLOAD_PAINEL.get(painel)
+    return permissao is not None and tem_permissao(usuario_logado, permissao)
 
 
 def localizar_coluna(df, aliases, fallback_positions=None):
@@ -2039,7 +2060,9 @@ def invalidar_cache_dados() -> None:
 
 
 def salvar_upload_se_necessario(arquivo, tabela, dataframe):
-    quantidade = salvar_dataframe(tabela, dataframe, arquivo.name)
+    quantidade = salvar_dataframe(
+        tabela, dataframe, arquivo.name, usuario_logado["email"]
+    )
     if quantidade:
         invalidar_cache_dados()
     return quantidade > 0
@@ -2390,10 +2413,16 @@ if tipo_painel == "Home":
         )
     st.subheader("Central de ferramentas")
     indicadores = _carregar_indicadores_central()
-    for inicio in range(0, len(CARDS_CENTRAL), 2):
+    cards_visiveis = [
+        card
+        for card in CARDS_CENTRAL
+        if card[3] != "⚙ Administração"
+        or tem_permissao(usuario_logado, "usuarios.administrar")
+    ]
+    for inicio in range(0, len(cards_visiveis), 2):
         colunas_cards = st.columns(2)
         for coluna, (titulo, icone, descricao, destino) in zip(
-            colunas_cards, CARDS_CENTRAL[inicio : inicio + 2]
+            colunas_cards, cards_visiveis[inicio : inicio + 2]
         ):
             with coluna:
                 metricas = indicadores.get(destino)
@@ -2499,7 +2528,13 @@ st.markdown(
 
 arquivo_usuario = None
 arquivo_certificado = []
-if tipo_painel == "Certificados de Calibração":
+arquivo_target = None
+if tipo_painel in PERMISSAO_UPLOAD_PAINEL and not pode_enviar_planilha(tipo_painel):
+    st.caption(
+        "🔒 Seu perfil permite apenas consulta. O envio de planilhas e a análise "
+        "de certificados são restritos aos perfis ADMIN e QUALIDADE."
+    )
+elif tipo_painel == "Certificados de Calibração":
     arquivo_certificado = st.file_uploader(
         "Carregue até 5 certificados de calibração em PDF",
         type=["pdf"],
@@ -2553,6 +2588,73 @@ elif tipo_painel == "Target Gerência":
         key="arquivo_target_gerencia",
     )
 
+def exibir_historico_certificados():
+    """Histórico compartilhado de análises (visível para todos os perfis)."""
+    try:
+        historico_certificados = listar_analises_certificados(usuario_logado["email"])
+    except PermissionError as erro:
+        st.error(f"Não foi possível carregar o histórico de certificados: {erro}")
+    except SQLAlchemyError:
+        logger.exception("Falha ao consultar histórico compartilhado de certificados.")
+        st.error(
+            "Não foi possível carregar o histórico de certificados. "
+            "Tente novamente ou contate o suporte."
+        )
+    else:
+        st.subheader("Histórico compartilhado de certificados")
+        if historico_certificados.empty:
+            st.info("Ainda não há análises de certificados salvas.")
+        else:
+            historico_exibicao = historico_certificados.copy()
+            historico_exibicao["Resultado"] = historico_exibicao[
+                "resultado_json"
+            ].map(lambda valor: pd.read_json(io.StringIO(valor)).iloc[0].get("Resultado", ""))
+            st.dataframe(
+                historico_exibicao.drop(columns=["resultado_json"]),
+                hide_index=True,
+                use_container_width=True,
+            )
+            analises = {
+                f"#{int(linha.id)} · {linha.Arquivo} · {linha.Resultado}": int(
+                    linha.id
+                )
+                for linha in historico_exibicao.itertuples(index=False)
+            }
+            selecionada = st.selectbox(
+                "Consultar análise salva",
+                list(analises),
+                key="historico_certificado_selecionado",
+            )
+            try:
+                analise_salva = carregar_analise_certificado(
+                    analises[selecionada],
+                    usuario_logado["email"],
+                )
+            except SQLAlchemyError:
+                logger.exception("Falha ao abrir análise salva de certificado.")
+                st.error(
+                    "Não foi possível abrir a análise salva. "
+                    "Tente novamente ou contate o suporte."
+                )
+            except (ValueError, PermissionError) as erro:
+                st.error(f"Não foi possível abrir a análise: {erro}")
+            else:
+                st.json(analise_salva["resultado"])
+                if not analise_salva["medicoes"].empty:
+                    st.dataframe(
+                        analise_salva["medicoes"],
+                        hide_index=True,
+                        use_container_width=True,
+                    )
+                st.download_button(
+                    "Baixar certificado original",
+                    analise_salva["conteudo_pdf"],
+                    analise_salva["nome_arquivo"],
+                    "application/pdf",
+                    key=f"download_certificado_{analises[selecionada]}",
+                )
+
+
 if tipo_painel == "Certificados de Calibração":
     st.subheader("Analisador de certificados de calibração")
     df_criterios = None
@@ -2590,7 +2692,8 @@ if tipo_painel == "Certificados de Calibração":
         st.error(f"Erro ao carregar os critérios internos de calibração: {erro}")
 
     if not arquivo_certificado:
-        st.caption("Envie um ou mais PDFs para extrair os dados disponíveis.")
+        if pode_enviar_planilha(tipo_painel):
+            st.caption("Envie um ou mais PDFs para extrair os dados disponíveis.")
     elif df_criterios is None:
         st.warning(
             "Os PDFs não foram analisados porque os critérios não puderam ser carregados."
@@ -2741,6 +2844,7 @@ if tipo_painel == "Certificados de Calibração":
                     arquivo.getvalue(),
                     resultado,
                     medicoes,
+                    usuario_logado["email"],
                 )
             except SQLAlchemyError:
                 logger.exception("Falha ao persistir análise de certificado PDF.")
@@ -2748,7 +2852,7 @@ if tipo_painel == "Certificados de Calibração":
                     "A análise não foi salva no histórico compartilhado. "
                     "Tente novamente ou contate o suporte."
                 )
-            except ValueError as erro:
+            except (ValueError, PermissionError) as erro:
                 st.error(f"A análise de {arquivo.name} não pôde ser salva: {erro}")
         st.dataframe(
             df_resultados_pdf,
@@ -2767,66 +2871,6 @@ if tipo_painel == "Certificados de Calibração":
                         hide_index=True,
                         use_container_width=True,
                     )
-        try:
-            historico_certificados = listar_analises_certificados()
-        except SQLAlchemyError:
-            logger.exception("Falha ao consultar histórico compartilhado de certificados.")
-            st.error(
-                "Não foi possível carregar o histórico de certificados. "
-                "Tente novamente ou contate o suporte."
-            )
-        else:
-            st.subheader("Histórico compartilhado de certificados")
-            if historico_certificados.empty:
-                st.info("Ainda não há análises de certificados salvas.")
-            else:
-                historico_exibicao = historico_certificados.copy()
-                historico_exibicao["Resultado"] = historico_exibicao[
-                    "resultado_json"
-                ].map(lambda valor: pd.read_json(io.StringIO(valor)).iloc[0].get("Resultado", ""))
-                st.dataframe(
-                    historico_exibicao.drop(columns=["resultado_json"]),
-                    hide_index=True,
-                    use_container_width=True,
-                )
-                analises = {
-                    f"#{int(linha.id)} · {linha.Arquivo} · {linha.Resultado}": int(
-                        linha.id
-                    )
-                    for linha in historico_exibicao.itertuples(index=False)
-                }
-                selecionada = st.selectbox(
-                    "Consultar análise salva",
-                    list(analises),
-                    key="historico_certificado_selecionado",
-                )
-                try:
-                    analise_salva = carregar_analise_certificado(
-                        analises[selecionada]
-                    )
-                except SQLAlchemyError:
-                    logger.exception("Falha ao abrir análise salva de certificado.")
-                    st.error(
-                        "Não foi possível abrir a análise salva. "
-                        "Tente novamente ou contate o suporte."
-                    )
-                except ValueError as erro:
-                    st.error(f"Não foi possível abrir a análise: {erro}")
-                else:
-                    st.json(analise_salva["resultado"])
-                    if not analise_salva["medicoes"].empty:
-                        st.dataframe(
-                            analise_salva["medicoes"],
-                            hide_index=True,
-                            use_container_width=True,
-                        )
-                    st.download_button(
-                        "Baixar certificado original",
-                        analise_salva["conteudo_pdf"],
-                        analise_salva["nome_arquivo"],
-                        "application/pdf",
-                        key=f"download_certificado_{analises[selecionada]}",
-                    )
         st.warning(
             "A decisão considera Correção ± U frente aos limites C/D. "
             "Quando o mínimo D não estiver definido, considera-se somente Correção + U "
@@ -2834,8 +2878,9 @@ if tipo_painel == "Certificados de Calibração":
             "associação ambígua sem escolha do avaliador, dado ilegível ou limite "
             "não interpretável permanece em revisão."
         )
+    exibir_historico_certificados()
 elif tipo_painel == "Gestão de Calibração":
-    render_gestao_calibracao()
+    render_gestao_calibracao(usuario_logado)
 elif tipo_painel == "Gestão de CN's":
     try:
         from core.cn_management import render_gestao_cns
@@ -2850,9 +2895,9 @@ elif tipo_painel == "Gestão de CN's":
             "`database/cn_store.py` junto com `app.py`."
         )
     else:
-        render_gestao_cns()
+        render_gestao_cns(usuario_logado)
 elif tipo_painel == "⚙ Administração":
-    render_administracao_global()
+    render_administracao_global(usuario_logado)
 elif tipo_painel == "Custos da não Qualidade":
     try:
         colunas_adicionais = None
@@ -2881,6 +2926,7 @@ elif tipo_painel == "Custos da não Qualidade":
             exibir_painel_custos(df_custos_historico, colunas_adicionais)
     except (
         ValueError,
+        PermissionError,
         KeyError,
         TypeError,
         OSError,
@@ -3008,6 +3054,7 @@ elif tipo_painel in {
                     )
             except (
                 ValueError,
+                PermissionError,
                 KeyError,
                 TypeError,
                 OSError,

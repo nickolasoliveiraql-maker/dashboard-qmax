@@ -30,12 +30,8 @@ from core.ui_feedback import (
 )
 from core.auth import (
     PAPEIS_AUDITORIA,
-    administrador_configurado,
-    autenticar_usuario,
-    criar_usuario,
     listar_usuarios,
     listar_usuarios_para_responsaveis,
-    usuario_ativo,
 )
 from database.calibration_store import (
     exportar_dataframe_csv,
@@ -226,86 +222,6 @@ def analisar_planilha_cns(conteudo: bytes) -> tuple[list[dict[str, Any]], list[d
         return registros, alertas
     finally:
         workbook.close()
-
-
-def _usuario_autenticado() -> dict[str, Any] | None:
-    sessao = st.session_state.get("_usuario_gestao_cns")
-    if not isinstance(sessao, dict):
-        return None
-    try:
-        usuario = usuario_ativo(sessao["email"])
-    except SQLAlchemyError as erro:
-        logger.exception("Falha ao validar sessão da Gestão de CN's.")
-        st.error(f"Não foi possível validar sua sessão: {erro}")
-        return None
-    if usuario is None:
-        st.session_state.pop("_usuario_gestao_cns", None)
-        return None
-    st.session_state["_usuario_gestao_cns"] = usuario
-    return usuario
-
-
-def _render_autenticacao(titulo: str = "Gestão de CN's") -> dict[str, Any] | None:
-    usuario = _usuario_autenticado()
-    if usuario is not None:
-        return usuario
-    st.subheader(f"Acesso à {titulo}")
-    entrar, solicitar = st.tabs(["Entrar", "Solicitar acesso"])
-    with entrar:
-        with st.form("login_gestao_cns"):
-            email = st.text_input("E-mail", key="login_cns_email")
-            senha = st.text_input("Senha", type="password", key="login_cns_senha")
-            enviado = st.form_submit_button("Entrar", type="primary")
-        if enviado:
-            try:
-                usuario = autenticar_usuario(email, senha)
-            except (ValueError, SQLAlchemyError) as erro:
-                logger.exception("Falha na autenticação da Gestão de CN's.")
-                st.error(f"Não foi possível autenticar: {erro}")
-            else:
-                if usuario is None:
-                    st.error("Credenciais inválidas ou solicitação ainda não aprovada.")
-                else:
-                    st.session_state["_usuario_gestao_cns"] = usuario
-                    st.rerun()
-    with solicitar:
-        with st.form("solicitar_acesso_cns"):
-            nome = st.text_input("Nome completo", key="solicitar_cns_nome")
-            novo_email = st.text_input("E-mail corporativo", key="solicitar_cns_email")
-            senha_nova = st.text_input(
-                "Senha (mínimo 12 caracteres)",
-                type="password",
-                key="solicitar_cns_senha",
-            )
-            confirmar = st.text_input(
-                "Confirme a senha",
-                type="password",
-                key="solicitar_cns_confirmar_senha",
-            )
-            enviado = st.form_submit_button("Enviar solicitação")
-        if enviado:
-            if senha_nova != confirmar:
-                st.error("As senhas não coincidem.")
-            else:
-                try:
-                    criar_usuario(nome, novo_email, senha_nova)
-                except (ValueError, SQLAlchemyError) as erro:
-                    logger.exception("Falha ao solicitar acesso à Gestão de CN's.")
-                    st.error(f"Não foi possível solicitar acesso: {erro}")
-                else:
-                    st.success("Solicitação registrada para aprovação.")
-    try:
-        admin_configurado = administrador_configurado()
-    except SQLAlchemyError as erro:
-        logger.exception("Falha ao consultar usuários da Gestão de CN's.")
-        st.error(f"Não foi possível consultar usuários: {erro}")
-    else:
-        if not admin_configurado:
-            st.info(
-                "Ainda não existe administrador. No ambiente local, crie o primeiro "
-                "administrador com `python -m database.provision_calibration_admin`."
-            )
-    return None
 
 
 def _formatar_data(valor: Any) -> date | None:
@@ -2169,19 +2085,9 @@ def _tela_cadastros_mestres(usuario: dict[str, Any]) -> None:
             st.info("Ainda não há famílias, descrições ou códigos de linha cadastrados.")
 
 
-def render_administracao_cadastros_mestres(
-    usuario: dict[str, Any] | None = None,
-) -> None:
-    usuario = usuario or _render_autenticacao("Administração")
-    if usuario is None:
-        return
-    try:
-        usuario_atual = usuario_ativo(usuario["email"])
-    except SQLAlchemyError as erro:
-        logger.exception("Falha ao validar acesso aos cadastros mestres.")
-        st.error(f"Não foi possível validar sua sessão: {erro}")
-        return
-    if usuario_atual is None or usuario_atual["perfil"] != "ADMIN":
+def render_administracao_cadastros_mestres(usuario: dict[str, Any]) -> None:
+    # O usuário já foi autenticado e revalidado pelo portão de login do app.
+    if usuario["perfil"] != "ADMIN":
         st.error("Somente o perfil ADMIN pode acessar os cadastros mestres.")
         return
 
@@ -2476,22 +2382,14 @@ def _garantir_responsavel_usuario(
     return responsaveis
 
 
-def render_gestao_cns() -> None:
+def render_gestao_cns(usuario: dict[str, Any]) -> None:
     st.markdown("## 📋 Gestão de CN's")
-    usuario = _render_autenticacao()
-    if usuario is None:
-        return
     resultado_limpeza = st.session_state.pop(
         "_resultado_limpeza_importacoes_cns",
         None,
     )
     if resultado_limpeza:
         st.success(resultado_limpeza)
-    topo, sair = st.columns([4, 1])
-    topo.caption(f"Sessão: {usuario['nome']} · Perfil {usuario['perfil']}")
-    if sair.button("Sair", key="sair_gestao_cns", use_container_width=True):
-        st.session_state.pop("_usuario_gestao_cns", None)
-        st.rerun()
     opcoes = [
         "Dashboard",
         "Acompanhamento",
