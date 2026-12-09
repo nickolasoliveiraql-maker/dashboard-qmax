@@ -1,0 +1,29 @@
+# Segredos
+.streamlit/secrets.toml
+.env
+.env.*
+!.env.example
+
+# Bancos locais (SQLite e arquivos auxiliares)
+*.db
+*.db-shm
+*.db-wal
+*.db-journal
+*.sqlite
+*.sqlite3
+
+# Python
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.coverage
+htmlcov/
+
+# Editores / SO
+.vscode/
+.idea/
+Thumbs.db
+desktop.ini
+~$*

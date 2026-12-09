@@ -1,0 +1,9 @@
+streamlit==1.66.0
+pandas==3.0.6
+plotly==7.1.0
+openpyxl==3.1.5
+pyxlsb==1.0.10
+pypdf==6.20.1
+bcrypt==5.0.0
+SQLAlchemy==2.1.4
+psycopg[binary]==3.3.6
