@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 from datetime import date, datetime, timezone
-from functools import lru_cache
 import json
 import re
 from typing import Any
@@ -12,7 +11,6 @@ from sqlalchemy import (
     DateTime,
     Index,
     Integer,
-    MetaData,
     String,
     Table,
     Text,
@@ -28,20 +26,25 @@ from core.observability import medir_tempo
 from core.business_rules import PERFIS_SISTEMA
 from core.business_rules import status_cn as calcular_status_cn
 from core.business_rules import status_etapa as calcular_status_etapa
+from core.business_rules import tem_valor as _tem_valor
 from core.pagination import validar_paginacao
+from core.time_utils import agora_utc as _agora
 from core.time_utils import intervalo_data_utc
-from sqlalchemy import inspect
 from sqlalchemy.engine import Engine
 from sqlalchemy.exc import IntegrityError
 
 from database.calibration_store import (
-    _engine,
     _exigir_perfil,
-    _url_configurada,
     _validar_email,
-    inicializar_banco as inicializar_banco_calibracao,
     usuarios,
 )
+from database.engine import (
+    colunas_da_tabela,
+    inicializar_esquema,
+    metadata,
+    migracao,
+)
+from database.engine import obter_engine as _engine
 
 
 ETAPAS_CN = (
@@ -59,8 +62,6 @@ ETAPAS_CN = (
 STATUS_ETAPA = ("PENDENTE", "EM ANDAMENTO", "CONCLUÍDO", "ATRASADO")
 STATUS_CN = ("PROGRAMADO", "IMPLEMENTADO", "ATRASADO")
 CRITICIDADES = ("Alta", "Média", "Baixa")
-
-metadata = MetaData()
 
 cn_referencias = Table(
     "cn_referencias",
@@ -187,13 +188,6 @@ cn_backups = Table(
 )
 Index("ix_cn_backups_criado_em", cn_backups.c.criado_em)
 
-cn_migracoes = Table(
-    "cn_migracoes",
-    metadata,
-    Column("versao", String(100), primary_key=True),
-    Column("aplicada_em", DateTime(timezone=True), nullable=False),
-)
-
 FAMILIA_REFERENCIA_GLOBAL = "Todas as famílias"
 
 _VERSAO_REFERENCIAS_INICIAIS = "cn_referencias_mestres_2026_01"
@@ -253,107 +247,96 @@ _REFERENCIAS_CNS_COMPLEMENTARES = (
 )
 
 
-def _agora() -> datetime:
-    return datetime.now(timezone.utc).replace(microsecond=0)
-
-
-def _tem_valor(valor: Any) -> bool:
-    if valor is None or pd.isna(valor):
-        return False
-    return str(valor).strip().upper() not in {"", "NA", "NAN", "NAT", "NONE"}
-
-
 def _texto_referencia(valor: Any) -> str:
     return "" if valor is None or pd.isna(valor) else str(valor).strip()
 
 
 def inicializar_banco(database_url: str | None = None) -> None:
-    url = database_url or _url_configurada()
-    _inicializar_banco_para_url(url)
-    _garantir_colunas_cns(url)
+    inicializar_esquema(database_url)
 
 
-def _garantir_colunas_cns(database_url: str) -> None:
-    engine = _engine(database_url)
-    colunas_etapas = {
-        coluna["name"] for coluna in inspect(engine).get_columns("cn_etapas")
+@migracao(
+    ordem=20,
+    versao="cn_etapas_recebimento_v1",
+    descricao="Adiciona data_recebimento/recebido_por às etapas de CN",
+)
+def _migrar_colunas_recebimento_etapas(conexao: Any) -> None:
+    colunas = colunas_da_tabela(conexao, "cn_etapas")
+    if "data_recebimento" not in colunas:
+        conexao.exec_driver_sql(
+            "ALTER TABLE cn_etapas ADD COLUMN data_recebimento VARCHAR(30)"
+        )
+    if "recebido_por" not in colunas:
+        conexao.exec_driver_sql(
+            "ALTER TABLE cn_etapas ADD COLUMN recebido_por VARCHAR(320)"
+        )
+
+
+@migracao(
+    ordem=21,
+    versao="cn_confirmacoes_solicitada_em_v1",
+    descricao="Adiciona solicitada_em às confirmações de CN",
+)
+def _migrar_coluna_solicitada_em(conexao: Any) -> None:
+    if "solicitada_em" not in colunas_da_tabela(conexao, "cn_confirmacoes"):
+        conexao.exec_driver_sql(
+            "ALTER TABLE cn_confirmacoes ADD COLUMN solicitada_em DATETIME"
+        )
+
+
+def _semear_referencias(
+    conexao: Any,
+    referencias: tuple[tuple[str, str, str], ...],
+) -> None:
+    existentes = {
+        (linha["familia"], linha["descricao"]): linha["id"]
+        for linha in conexao.execute(
+            select(
+                cn_referencias.c.id,
+                cn_referencias.c.familia,
+                cn_referencias.c.descricao,
+            )
+        ).mappings()
     }
-    with engine.begin() as conexao:
-        if "data_recebimento" not in colunas_etapas:
-            conexao.exec_driver_sql(
-                "ALTER TABLE cn_etapas ADD COLUMN data_recebimento VARCHAR(30)"
-            )
-        if "recebido_por" not in colunas_etapas:
-            conexao.exec_driver_sql(
-                "ALTER TABLE cn_etapas ADD COLUMN recebido_por VARCHAR(320)"
-            )
-    colunas_confirmacao = {
-        coluna["name"]
-        for coluna in inspect(engine).get_columns("cn_confirmacoes")
-    }
-    if "solicitada_em" not in colunas_confirmacao:
-        with engine.begin() as conexao:
-            conexao.exec_driver_sql(
-                "ALTER TABLE cn_confirmacoes ADD COLUMN solicitada_em DATETIME"
-            )
-
-
-@lru_cache(maxsize=4)
-def _inicializar_banco_para_url(database_url: str) -> None:
-    inicializar_banco_calibracao(database_url)
-    engine = _engine(database_url)
-    metadata.create_all(engine)
-    with engine.begin() as conexao:
-        for versao, referencias in (
-            (_VERSAO_REFERENCIAS_INICIAIS, _REFERENCIAS_CNS_INICIAIS),
-            (
-                _VERSAO_REFERENCIAS_COMPLEMENTARES,
-                _REFERENCIAS_CNS_COMPLEMENTARES,
-            ),
-        ):
-            migracao_aplicada = conexao.execute(
-                select(cn_migracoes.c.versao).where(
-                    cn_migracoes.c.versao == versao
+    for familia, descricao, codigo_linha in referencias:
+        referencia_id = existentes.get((familia, descricao))
+        if referencia_id is None:
+            resultado = conexao.execute(
+                insert(cn_referencias).values(
+                    familia=familia,
+                    descricao=descricao,
+                    codigo_linha=codigo_linha,
                 )
-            ).first()
-            if migracao_aplicada is not None:
-                continue
-
-            existentes = {
-                (linha["familia"], linha["descricao"]): linha["id"]
-                for linha in conexao.execute(
-                    select(
-                        cn_referencias.c.id,
-                        cn_referencias.c.familia,
-                        cn_referencias.c.descricao,
-                    )
-                ).mappings()
-            }
-            for familia, descricao, codigo_linha in referencias:
-                referencia_id = existentes.get((familia, descricao))
-                if referencia_id is None:
-                    resultado = conexao.execute(
-                        insert(cn_referencias).values(
-                            familia=familia,
-                            descricao=descricao,
-                            codigo_linha=codigo_linha,
-                        )
-                    )
-                    existentes[(familia, descricao)] = int(
-                        resultado.inserted_primary_key[0]
-                    )
-                else:
-                    conexao.execute(
-                        update(cn_referencias)
-                        .where(cn_referencias.c.id == referencia_id)
-                        .values(codigo_linha=codigo_linha)
-                    )
+            )
+            existentes[(familia, descricao)] = int(
+                resultado.inserted_primary_key[0]
+            )
+        else:
             conexao.execute(
-                insert(cn_migracoes).values(
-                    versao=versao,
-                    aplicada_em=_agora(),
-                )
+                update(cn_referencias)
+                .where(cn_referencias.c.id == referencia_id)
+                .values(codigo_linha=codigo_linha)
             )
+
+
+# As versões abaixo mantêm os nomes gravados pela antiga tabela cn_migracoes,
+# que são importados para qmax_schema_migracoes e não são reaplicados.
+@migracao(
+    ordem=30,
+    versao=_VERSAO_REFERENCIAS_INICIAIS,
+    descricao="Cadastros mestres iniciais de CN",
+)
+def _semear_referencias_iniciais(conexao: Any) -> None:
+    _semear_referencias(conexao, _REFERENCIAS_CNS_INICIAIS)
+
+
+@migracao(
+    ordem=31,
+    versao=_VERSAO_REFERENCIAS_COMPLEMENTARES,
+    descricao="Cadastros mestres complementares de CN",
+)
+def _semear_referencias_complementares(conexao: Any) -> None:
+    _semear_referencias(conexao, _REFERENCIAS_CNS_COMPLEMENTARES)
 
 
 def _normalizar_linhas_referencias(

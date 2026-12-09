@@ -10,6 +10,11 @@ except ZoneInfoNotFoundError:
     APPLICATION_TIMEZONE = timezone(timedelta(hours=-3))
 
 
+def agora_utc() -> datetime:
+    """Instante atual em UTC, sem microssegundos (padrão de gravação do SGQ)."""
+    return datetime.now(timezone.utc).replace(microsecond=0)
+
+
 def converter_para_horario_local(valor: datetime) -> datetime:
     if valor.tzinfo is None:
         valor = valor.replace(tzinfo=timezone.utc)

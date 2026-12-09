@@ -102,7 +102,7 @@ class CalibrationStoreTests(unittest.TestCase):
         self.temp_dir.cleanup()
 
     def test_required_shared_database_fails_without_connection_url(self):
-        with patch("database.calibration_store.st.secrets", {}):
+        with patch("database.engine.st.secrets", {}):
             with patch.dict(
                 os.environ,
                 {

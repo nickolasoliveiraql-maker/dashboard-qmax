@@ -13,7 +13,6 @@ from sqlalchemy import (
     DateTime,
     Index,
     Integer,
-    MetaData,
     String,
     Table,
     Text,
@@ -23,7 +22,13 @@ from sqlalchemy import (
 )
 from sqlalchemy.exc import IntegrityError
 
-from database.calibration_store import _engine
+from database.engine import (
+    inicializar_esquema,
+    marcar_migracao_aplicada,
+    metadata,
+    migracao_aplicada,
+)
+from database.engine import obter_engine as _engine
 
 
 DATABASE_PATH = Path(__file__).resolve().parent / "qualidade.db"
@@ -37,10 +42,10 @@ _INTERNAL_COLUMNS = {
     "__qmax_data_upload",
     "__qmax_arquivo_origem",
 }
-_HISTORICO_METADATA = MetaData()
+_VERSAO_MIGRACAO_HISTORICO_LEGADO = "database.quality_sqlite.v1"
 historicos = Table(
     "qmax_historicos",
-    _HISTORICO_METADATA,
+    metadata,
     Column("id", Integer, primary_key=True, autoincrement=True),
     Column("tabela", String(50), nullable=False),
     Column("data_upload", DateTime(timezone=True), nullable=False),
@@ -50,13 +55,6 @@ historicos = Table(
     UniqueConstraint("tabela", "fingerprint", name="uq_qmax_historico_fingerprint"),
 )
 Index("ix_qmax_historicos_tabela_id", historicos.c.tabela, historicos.c.id)
-_MIGRACOES_METADATA = MetaData()
-migracoes_historico = Table(
-    "qmax_historicos_migracoes",
-    _MIGRACOES_METADATA,
-    Column("origem", String(100), primary_key=True),
-    Column("migrado_em", DateTime(timezone=True), nullable=False),
-)
 
 
 def _identificador_sql(nome: str) -> str:
@@ -84,10 +82,8 @@ def _conectar(caminho_banco: str | Path | None = None):
 
 def inicializar_banco(caminho_banco: str | Path | None = None) -> None:
     if caminho_banco is None and DATABASE_PATH == _DEFAULT_DATABASE_PATH:
-        engine = _engine()
-        _HISTORICO_METADATA.create_all(engine)
-        _MIGRACOES_METADATA.create_all(engine)
-        _migrar_historicos_sqlite_legados(engine)
+        inicializar_esquema()
+        _migrar_historicos_sqlite_legados(_engine())
         return
     _inicializar_banco_sqlite(caminho_banco)
 
@@ -192,14 +188,10 @@ def _salvar_no_banco_compartilhado(
 
 
 def _migrar_historicos_sqlite_legados(engine: Any) -> None:
-    origem = "database.quality_sqlite.v1"
+    origem = _VERSAO_MIGRACAO_HISTORICO_LEGADO
     with engine.connect() as conexao:
-        ja_migrado = conexao.execute(
-            select(migracoes_historico.c.origem).where(
-                migracoes_historico.c.origem == origem
-            )
-        ).first()
-    if ja_migrado is not None:
+        ja_migrado = migracao_aplicada(conexao, origem)
+    if ja_migrado:
         return
 
     caminho = DATABASE_PATH
@@ -252,22 +244,12 @@ def _migrar_historicos_sqlite_legados(engine: Any) -> None:
                                 fingerprint=fingerprint,
                             )
                         )
-                conexao.execute(
-                    insert(migracoes_historico).values(
-                        origem=origem,
-                        migrado_em=datetime.now().astimezone(),
-                    )
-                )
+                marcar_migracao_aplicada(conexao, origem)
         finally:
             legado.close()
     else:
         with engine.begin() as conexao:
-            conexao.execute(
-                insert(migracoes_historico).values(
-                    origem=origem,
-                    migrado_em=datetime.now().astimezone(),
-                )
-            )
+            marcar_migracao_aplicada(conexao, origem)
 
 
 def _tipo_sqlite(coluna: pd.Series) -> str:

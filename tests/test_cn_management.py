@@ -607,23 +607,56 @@ class CNManagementTests(unittest.TestCase):
         )
 
     def test_existing_cn_database_migrates_stage_receipt_columns(self):
-        engine = _engine_para_url(self.database_url)
-        with engine.begin() as conexao:
-            conexao.exec_driver_sql(
-                "ALTER TABLE cn_etapas DROP COLUMN data_recebimento"
-            )
-            conexao.exec_driver_sql(
-                "ALTER TABLE cn_etapas DROP COLUMN recebido_por"
-            )
+        # Banco criado por uma versão antiga: cn_etapas sem as colunas de
+        # recebimento e sem registro de migrações versionadas.
+        legado_url = (
+            "sqlite:///" + (Path(self.temp_dir.name) / "cn-legado.db").as_posix()
+        )
+        engine = _engine_para_url(legado_url)
+        try:
+            with engine.begin() as conexao:
+                conexao.exec_driver_sql(
+                    "CREATE TABLE cn_etapas ("
+                    "id INTEGER PRIMARY KEY, cn_id INTEGER NOT NULL, "
+                    "etapa VARCHAR(100) NOT NULL, "
+                    "data_planejada VARCHAR(30) NOT NULL DEFAULT 'NA', "
+                    "data_conclusao VARCHAR(30), "
+                    "responsavel_email VARCHAR(320) NOT NULL)"
+                )
+                conexao.exec_driver_sql(
+                    "CREATE TABLE cn_migracoes ("
+                    "versao VARCHAR(100) PRIMARY KEY, aplicada_em DATETIME NOT NULL)"
+                )
+                conexao.exec_driver_sql(
+                    "INSERT INTO cn_migracoes VALUES "
+                    "('cn_referencias_mestres_2026_01', '2026-01-01 00:00:00')"
+                )
 
-        inicializar_banco(self.database_url)
+            inicializar_banco(legado_url)
 
-        colunas = {
-            coluna["name"]
-            for coluna in inspect(engine).get_columns("cn_etapas")
-        }
-        self.assertIn("data_recebimento", colunas)
-        self.assertIn("recebido_por", colunas)
+            colunas = {
+                coluna["name"]
+                for coluna in inspect(engine).get_columns("cn_etapas")
+            }
+            self.assertIn("data_recebimento", colunas)
+            self.assertIn("recebido_por", colunas)
+            with engine.connect() as conexao:
+                versoes = set(
+                    conexao.exec_driver_sql(
+                        "SELECT versao FROM qmax_schema_migracoes"
+                    ).scalars()
+                )
+                referencias = conexao.exec_driver_sql(
+                    "SELECT COUNT(*) FROM cn_referencias"
+                ).scalar_one()
+            self.assertIn("cn_etapas_recebimento_v1", versoes)
+            # A versão já aplicada pelo controle antigo foi importada e não
+            # foi reexecutada; só a complementar semeou cadastros.
+            self.assertIn("cn_referencias_mestres_2026_01", versoes)
+            self.assertIn("cn_referencias_mestres_2026_02", versoes)
+            self.assertEqual(referencias, 6)
+        finally:
+            engine.dispose()
 
     def test_cn_summary_is_read_only_and_uses_calculated_stage_status(self):
         etapas = {

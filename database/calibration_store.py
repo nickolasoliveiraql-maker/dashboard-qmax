@@ -1,15 +1,12 @@
 from __future__ import annotations
 
 from datetime import date, datetime, timezone
-from functools import lru_cache
 import hashlib
 import json
 import logging
-import os
 from pathlib import Path
 import re
 import sqlite3
-import tempfile
 from typing import Any, Mapping
 
 import bcrypt
@@ -20,35 +17,35 @@ from sqlalchemy import (
     Index,
     Integer,
     LargeBinary,
-    MetaData,
     String,
     Table,
     Text,
-    create_engine,
-    inspect,
     insert,
     select,
     update,
 )
-from sqlalchemy.engine import Engine
 from sqlalchemy.exc import IntegrityError
-from streamlit.errors import StreamlitSecretNotFoundError
 
-from core.time_utils import APPLICATION_TIMEZONE
-import streamlit as st
+from core.time_utils import APPLICATION_TIMEZONE, agora_utc
 
 from core.business_rules import PERFIS_SISTEMA, perfil_permitido
 from core.pagination import validar_paginacao
-
-
-LEGACY_DATABASE_PATH = Path(__file__).resolve().parent / "calibracao.db"
-DATABASE_PATH = (
-    Path(os.environ.get("LOCALAPPDATA", Path.home() / ".local" / "share"))
-    / "QMAX"
-    / "calibracao.db"
+from database.engine import (
+    DATABASE_PATH,
+    DATABASE_URL_SECRET,
+    LEGACY_DATABASE_PATH,
+    REQUIRE_SHARED_DATABASE_SECRET,
+    colunas_da_tabela,
+    engine_para_url,
+    inicializar_esquema,
+    metadata,
+    migracao,
+    migrar_banco_local,
+    obter_engine,
+    url_configurada,
 )
-DATABASE_URL_SECRET = "QMAX_CALIBRACAO_DATABASE_URL"
-REQUIRE_SHARED_DATABASE_SECRET = "QMAX_REQUIRE_SHARED_DATABASE"
+
+
 PERFIS_USUARIO = PERFIS_SISTEMA
 STATUS_USUARIO = ("PENDENTE", "ATIVO", "REJEITADO")
 PAPEIS_AUDITORIA = {"ADMIN", "QUALIDADE"}
@@ -70,8 +67,6 @@ COLUNAS_EQUIPAMENTO = {
     "status_equipamento": "Status Equipamento",
     "frequencia_calibracao": "FREQUENCIA_CALIBRACAO",
 }
-
-metadata = MetaData()
 
 usuarios = Table(
     "cal_usuarios",
@@ -180,151 +175,31 @@ Index(
 )
 
 
-def _url_configurada() -> str:
-    url = os.environ.get(DATABASE_URL_SECRET)
-    if not url:
-        try:
-            url = st.secrets.get(DATABASE_URL_SECRET)
-        except StreamlitSecretNotFoundError:
-            url = None
-    if url:
-        url = str(url).strip()
-    exigir_banco_compartilhado = os.environ.get(
-        REQUIRE_SHARED_DATABASE_SECRET
-    )
-    if exigir_banco_compartilhado is None:
-        try:
-            exigir_banco_compartilhado = st.secrets.get(
-                REQUIRE_SHARED_DATABASE_SECRET,
-                False,
-            )
-        except StreamlitSecretNotFoundError:
-            exigir_banco_compartilhado = False
-    if not isinstance(exigir_banco_compartilhado, bool):
-        valor_obrigatoriedade = str(exigir_banco_compartilhado).strip().casefold()
-        if valor_obrigatoriedade in {"1", "true", "yes", "sim"}:
-            exigir_banco_compartilhado = True
-        elif valor_obrigatoriedade in {"0", "false", "no", "não", "nao", ""}:
-            exigir_banco_compartilhado = False
-        else:
-            raise ValueError(
-                f"{REQUIRE_SHARED_DATABASE_SECRET} deve ser true ou false."
-            )
-    if not url:
-        if exigir_banco_compartilhado:
-            raise RuntimeError(
-                f"{DATABASE_URL_SECRET} não foi configurada. "
-                f"Configure a conexão PostgreSQL persistente antes de iniciar o app."
-            )
-        _migrar_banco_local(LEGACY_DATABASE_PATH, DATABASE_PATH)
-        return f"sqlite:///{DATABASE_PATH.resolve().as_posix()}"
-    if url.startswith("postgres://"):
-        url = "postgresql+psycopg://" + url[len("postgres://") :]
-    elif url.startswith("postgresql://"):
-        url = "postgresql+psycopg://" + url[len("postgresql://") :]
-    if exigir_banco_compartilhado and not url.startswith(
-        ("postgresql://", "postgresql+psycopg://")
-    ):
-        raise ValueError(
-            f"{REQUIRE_SHARED_DATABASE_SECRET} está ativo, mas "
-            f"{DATABASE_URL_SECRET} não aponta para PostgreSQL."
-        )
-    return url
-
-
-def _migrar_banco_local(origem: Path, destino: Path) -> None:
-    if destino.exists() or not origem.exists() or origem.resolve() == destino.resolve():
-        return
-    destino.parent.mkdir(parents=True, exist_ok=True)
-    arquivo_temporario = tempfile.NamedTemporaryFile(
-        prefix="calibracao-",
-        suffix=".db",
-        dir=destino.parent,
-        delete=False,
-    )
-    caminho_temporario = Path(arquivo_temporario.name)
-    arquivo_temporario.close()
-    banco_origem: sqlite3.Connection | None = None
-    banco_destino: sqlite3.Connection | None = None
-    try:
-        banco_origem = sqlite3.connect(str(origem), timeout=30)
-        banco_destino = sqlite3.connect(str(caminho_temporario), timeout=30)
-        banco_origem.backup(banco_destino)
-        banco_destino.close()
-        banco_destino = None
-        banco_origem.close()
-        banco_origem = None
-        os.replace(caminho_temporario, destino)
-    except (OSError, sqlite3.Error) as erro:
-        logger.exception(
-            "Falha ao migrar o banco de calibração para o armazenamento local."
-        )
-        raise OSError(
-            "Não foi possível copiar o banco de calibração da unidade de rede "
-            "para o armazenamento local."
-        ) from erro
-    finally:
-        if banco_destino is not None:
-            banco_destino.close()
-        if banco_origem is not None:
-            banco_origem.close()
-        caminho_temporario.unlink(missing_ok=True)
-    logger.info("Banco de calibração migrado para armazenamento local: %s", destino)
-
-
-@lru_cache(maxsize=4)
-def _engine_para_url(url: str) -> Engine:
-    if url.startswith("sqlite:///") and ":memory:" not in url:
-        caminho = url[len("sqlite:///") :]
-        Path(caminho).parent.mkdir(parents=True, exist_ok=True)
-        return create_engine(
-            url,
-            connect_args={"check_same_thread": False, "timeout": 30},
-        )
-    if url.endswith(":memory:"):
-        return create_engine(
-            url,
-            connect_args={"check_same_thread": False},
-        )
-    return create_engine(url, pool_pre_ping=True)
-
-
-def _engine(database_url: str | None = None) -> Engine:
-    return _engine_para_url(database_url or _url_configurada())
-
-
-@lru_cache(maxsize=4)
-def _inicializar_banco_para_url(database_url: str) -> None:
-    engine = _engine(database_url)
-    metadata.create_all(engine)
-    colunas_auditoria = {
-        coluna["name"]
-        for coluna in inspect(engine).get_columns("auditoria_alteracoes")
-    }
-    if "codigo_normalizado" not in colunas_auditoria:
-        with engine.begin() as conexao:
+@migracao(
+    ordem=10,
+    versao="cal_auditoria_codigo_normalizado_v1",
+    descricao="Adiciona codigo_normalizado às auditorias da calibração",
+)
+def _migrar_codigo_normalizado_auditoria(conexao: Any) -> None:
+    for tabela in ("auditoria_alteracoes", "auditoria_eventos"):
+        if "codigo_normalizado" not in colunas_da_tabela(conexao, tabela):
             conexao.exec_driver_sql(
-                "ALTER TABLE auditoria_alteracoes "
+                f"ALTER TABLE {tabela} "
                 "ADD COLUMN codigo_normalizado VARCHAR(200) NOT NULL DEFAULT ''"
             )
-    colunas_eventos = {
-        coluna["name"]
-        for coluna in inspect(engine).get_columns("auditoria_eventos")
-    }
-    if "codigo_normalizado" not in colunas_eventos:
-        with engine.begin() as conexao:
-            conexao.exec_driver_sql(
-                "ALTER TABLE auditoria_eventos "
-                "ADD COLUMN codigo_normalizado VARCHAR(200) NOT NULL DEFAULT ''"
-            )
+
+
+# Aliases mantidos por compatibilidade com imports existentes; serão
+# removidos na etapa final da unificação (imports passam a usar database.engine).
+_url_configurada = url_configurada
+_migrar_banco_local = migrar_banco_local
+_engine_para_url = engine_para_url
+_engine = obter_engine
+_agora = agora_utc
 
 
 def inicializar_banco(database_url: str | None = None) -> None:
-    _inicializar_banco_para_url(database_url or _url_configurada())
-
-
-def _agora() -> datetime:
-    return datetime.now(timezone.utc).replace(microsecond=0)
+    inicializar_esquema(database_url)
 
 
 def _normalizar_email(email: str) -> str:

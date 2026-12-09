@@ -1,13 +1,12 @@
 from __future__ import annotations
 
-from datetime import datetime, timezone
 from typing import Any
+
+from core.time_utils import agora_utc
 
 TIPOS_ALTERACAO = ("CRIAÇÃO", "EDIÇÃO", "EXCLUSÃO", "IMPORTAÇÃO", "AUTORIZAÇÃO", "SISTEMA")
 
-
-def agora_auditoria() -> datetime:
-    return datetime.now(timezone.utc).replace(microsecond=0)
+agora_auditoria = agora_utc
 
 
 def valor_auditoria(valor: Any) -> str:
