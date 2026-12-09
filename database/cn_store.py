@@ -33,11 +33,8 @@ from core.time_utils import intervalo_data_utc
 from sqlalchemy.engine import Engine
 from sqlalchemy.exc import IntegrityError
 
-from database.calibration_store import (
-    _exigir_perfil,
-    _validar_email,
-    usuarios,
-)
+from core.auth import exigir_permissao, usuarios
+from core.auth import validar_email as _validar_email
 from database.engine import (
     colunas_da_tabela,
     inicializar_esquema,
@@ -399,7 +396,7 @@ def salvar_referencias_cns(
     linhas = _normalizar_linhas_referencias(referencias)
     inicializar_banco(database_url)
     with _engine(database_url).begin() as conexao:
-        _exigir_perfil(conexao, usuario, {"ADMIN", "QUALIDADE"})
+        exigir_permissao(conexao, usuario, "cn.cadastros.editar")
         _salvar_linhas_referencias_em_conexao(conexao, linhas)
 
 
@@ -523,7 +520,7 @@ def criar_backup_cns(
 ) -> dict[str, Any]:
     inicializar_banco(database_url)
     with _engine(database_url).begin() as conexao:
-        actor = _exigir_perfil(conexao, usuario, {"ADMIN"})
+        actor = exigir_permissao(conexao, usuario, "cn.backup")
         backup_id, conteudo_json, quantidade_cns = _criar_backup_cns_em_conexao(
             conexao,
             actor["email"],
@@ -541,7 +538,7 @@ def listar_backups_cns(
 ) -> pd.DataFrame:
     inicializar_banco(database_url)
     with _engine(database_url).connect() as conexao:
-        _exigir_perfil(conexao, usuario, {"ADMIN"})
+        exigir_permissao(conexao, usuario, "cn.backup")
         return pd.read_sql(
             select(
                 cn_backups.c.id,
@@ -560,7 +557,7 @@ def baixar_backup_cns(
 ) -> bytes:
     inicializar_banco(database_url)
     with _engine(database_url).connect() as conexao:
-        _exigir_perfil(conexao, usuario, {"ADMIN"})
+        exigir_permissao(conexao, usuario, "cn.backup")
         conteudo = conexao.execute(
             select(cn_backups.c.conteudo_json).where(
                 cn_backups.c.id == backup_id
@@ -610,7 +607,7 @@ def criar_cn(
     if criticidade not in CRITICIDADES:
         raise ValueError("Criticidade inválida.")
     with _engine(database_url).begin() as conexao:
-        actor = _exigir_perfil(conexao, usuario, {"ADMIN", "QUALIDADE"})
+        actor = exigir_permissao(conexao, usuario, "cn.editar")
         responsavel_ativo = conexao.execute(
             select(cn_responsaveis.c.email).where(
                 cn_responsaveis.c.email == responsavel.casefold(),
@@ -787,7 +784,7 @@ def importar_cns(
 ) -> dict[str, int]:
     inicializar_banco(database_url)
     with _engine(database_url).begin() as conexao:
-        actor = _exigir_perfil(conexao, usuario, {"ADMIN", "QUALIDADE"})
+        actor = exigir_permissao(conexao, usuario, "cn.importar")
         return _importar_cns_em_conexao(conexao, registros, actor)
 
 
@@ -823,7 +820,7 @@ def limpar_dados_cns(
 ) -> dict[str, int]:
     inicializar_banco(database_url)
     with _engine(database_url).begin() as conexao:
-        actor = _exigir_perfil(conexao, usuario, {"ADMIN"})
+        actor = exigir_permissao(conexao, usuario, "cn.administrar")
         backup_id, _, quantidade_cns = _criar_backup_cns_em_conexao(
             conexao,
             actor["email"],
@@ -848,7 +845,7 @@ def reimportar_base_cns(
 ) -> dict[str, int]:
     inicializar_banco(database_url)
     with _engine(database_url).begin() as conexao:
-        actor = _exigir_perfil(conexao, usuario, {"ADMIN"})
+        actor = exigir_permissao(conexao, usuario, "cn.administrar")
         backup_id, _, quantidade_cns = _criar_backup_cns_em_conexao(
             conexao,
             actor["email"],
@@ -880,7 +877,7 @@ def atualizar_cn(
 ) -> None:
     inicializar_banco(database_url)
     with _engine(database_url).begin() as conexao:
-        actor = _exigir_perfil(conexao, usuario, {"ADMIN", "QUALIDADE"})
+        actor = exigir_permissao(conexao, usuario, "cn.editar")
         atual = conexao.execute(
             select(cn_registros).where(cn_registros.c.id == cn_id)
         ).mappings().first()
@@ -949,7 +946,7 @@ def excluir_cn(
 ) -> None:
     inicializar_banco(database_url)
     with _engine(database_url).begin() as conexao:
-        actor = _exigir_perfil(conexao, usuario, {"ADMIN"})
+        actor = exigir_permissao(conexao, usuario, "cn.administrar")
         registro = conexao.execute(
             select(cn_registros).where(cn_registros.c.id == cn_id)
         ).mappings().first()
@@ -976,7 +973,7 @@ def limpar_cns_importadas(
 ) -> int:
     inicializar_banco(database_url)
     with _engine(database_url).begin() as conexao:
-        actor = _exigir_perfil(conexao, usuario, {"ADMIN"})
+        actor = exigir_permissao(conexao, usuario, "cn.administrar")
         registros = conexao.execute(
             select(cn_registros).where(
                 cn_registros.c.numero_cn.in_(_consulta_numeros_cns_importadas())
@@ -1009,7 +1006,7 @@ def listar_numeros_cns_importadas(
 ) -> list[str]:
     inicializar_banco(database_url)
     with _engine(database_url).connect() as conexao:
-        _exigir_perfil(conexao, usuario, {"ADMIN"})
+        exigir_permissao(conexao, usuario, "cn.administrar")
         return list(
             conexao.execute(
                 _consulta_numeros_cns_importadas().order_by(cn_auditoria.c.numero_cn)
@@ -1096,7 +1093,7 @@ def atualizar_etapa(
         raise ValueError("A etapa deve ter um responsável.")
     inicializar_banco(database_url)
     with _engine(database_url).begin() as conexao:
-        actor = _exigir_perfil(conexao, usuario, {"ADMIN", "QUALIDADE", "LEITOR"})
+        actor = exigir_permissao(conexao, usuario, "cn.etapa.atualizar")
         if conexao.execute(
             select(cn_responsaveis.c.email).where(
                 cn_responsaveis.c.email == responsavel_email.casefold(),
@@ -1169,7 +1166,7 @@ def confirmar_recebimento(
 ) -> None:
     inicializar_banco(database_url)
     with _engine(database_url).begin() as conexao:
-        actor = _exigir_perfil(conexao, usuario, {"ADMIN", "QUALIDADE", "LEITOR"})
+        actor = exigir_permissao(conexao, usuario, "cn.confirmar")
         cn = conexao.execute(
             select(cn_registros).where(cn_registros.c.id == cn_id)
         ).mappings().first()
@@ -1209,7 +1206,7 @@ def confirmar_recebimento_etapa(
     inicializar_banco(database_url)
     agora = _agora()
     with _engine(database_url).begin() as conexao:
-        actor = _exigir_perfil(conexao, usuario, {"ADMIN", "QUALIDADE", "LEITOR"})
+        actor = exigir_permissao(conexao, usuario, "cn.confirmar")
         cn = conexao.execute(
             select(cn_registros).where(cn_registros.c.id == cn_id)
         ).mappings().first()
@@ -1469,7 +1466,7 @@ def listar_responsaveis_administracao(
 ) -> pd.DataFrame:
     inicializar_banco(database_url)
     with _engine(database_url).connect() as conexao:
-        _exigir_perfil(conexao, usuario, {"ADMIN"})
+        exigir_permissao(conexao, usuario, "cn.responsaveis.administrar")
         return pd.read_sql(
             select(cn_responsaveis).order_by(cn_responsaveis.c.usuario),
             conexao,
@@ -1493,7 +1490,7 @@ def administrar_responsavel(
 
     inicializar_banco(database_url)
     with _engine(database_url).begin() as conexao:
-        actor = _exigir_perfil(conexao, usuario, {"ADMIN"})
+        actor = exigir_permissao(conexao, usuario, "cn.responsaveis.administrar")
         if ativo and conexao.execute(
             select(usuarios.c.id).where(
                 usuarios.c.email == email,
@@ -1559,7 +1556,7 @@ def salvar_responsavel(
         raise ValueError("Usuário, e-mail e setor são obrigatórios.")
     inicializar_banco(database_url)
     with _engine(database_url).begin() as conexao:
-        _exigir_perfil(conexao, criado_por, {"ADMIN", "QUALIDADE"})
+        exigir_permissao(conexao, criado_por, "cn.responsaveis.editar")
         atual = conexao.execute(
             select(cn_responsaveis).where(cn_responsaveis.c.email == email.casefold())
         ).mappings().first()
@@ -1597,7 +1594,7 @@ def carregar_auditoria(
         raise PermissionError("É necessário autenticar para consultar a auditoria.")
     return _carregar_auditoria(
         usuario,
-        {"ADMIN", "QUALIDADE"},
+        "auditoria.ver",
         database_url,
         limite,
         deslocamento,
@@ -1625,7 +1622,7 @@ def carregar_auditoria_administracao(
 ) -> pd.DataFrame:
     return _carregar_auditoria(
         usuario,
-        {"ADMIN"},
+        "auditoria.ver_global",
         database_url,
         limite,
         deslocamento,
@@ -1640,7 +1637,7 @@ def carregar_auditoria_administracao(
 
 def _carregar_auditoria(
     usuario: str,
-    perfis_permitidos: set[str],
+    permissao: str,
     database_url: str | None,
     limite: int,
     deslocamento: int,
@@ -1654,7 +1651,7 @@ def _carregar_auditoria(
     validar_paginacao(limite, deslocamento)
     inicializar_banco(database_url)
     with _engine(database_url).connect() as conexao:
-        _exigir_perfil(conexao, usuario, perfis_permitidos)
+        exigir_permissao(conexao, usuario, permissao)
         filtros = []
         for coluna, termo in (
             (cn_auditoria.c.numero_cn, busca_cn),
@@ -1709,10 +1706,10 @@ def carregar_notificacoes(
         raise PermissionError("É necessário autenticar para consultar notificações.")
     inicializar_banco(database_url)
     with _engine(database_url).connect() as conexao:
-        actor = _exigir_perfil(conexao, usuario, set(PERFIS_SISTEMA))
+        actor = exigir_permissao(conexao, usuario, "cn.ver")
         if actor["email"] != destinatario.casefold():
             raise PermissionError("Só é permitido consultar as próprias notificações.")
-        _exigir_perfil(conexao, usuario, set(PERFIS_SISTEMA))
+        exigir_permissao(conexao, usuario, "cn.ver")
         filtros = [cn_notificacoes.c.destinatario == actor["email"]]
         if lida is not None:
             filtros.append(cn_notificacoes.c.lida == int(lida))
@@ -1756,7 +1753,7 @@ def carregar_todas_notificacoes_administracao(
     validar_paginacao(limite, deslocamento)
     inicializar_banco(database_url)
     with _engine(database_url).connect() as conexao:
-        _exigir_perfil(conexao, usuario, {"ADMIN"})
+        exigir_permissao(conexao, usuario, "notificacoes.ver_todas")
         return pd.read_sql(
             select(
                 cn_notificacoes.c.id,
@@ -1786,7 +1783,7 @@ def marcar_notificacao_lida(
 ) -> None:
     inicializar_banco(database_url)
     with _engine(database_url).begin() as conexao:
-        _exigir_perfil(conexao, usuario, set(PERFIS_SISTEMA))
+        exigir_permissao(conexao, usuario, "cn.ver")
         conexao.execute(
             update(cn_notificacoes)
             .where(
@@ -1942,7 +1939,7 @@ def registrar_alerta_importacao(
 ) -> None:
     inicializar_banco(database_url)
     with _engine(database_url).begin() as conexao:
-        _exigir_perfil(conexao, usuario, {"ADMIN", "QUALIDADE"})
+        exigir_permissao(conexao, usuario, "cn.importar")
         _auditar(
             conexao,
             usuario,

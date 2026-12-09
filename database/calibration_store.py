@@ -1,15 +1,12 @@
 from __future__ import annotations
 
-from datetime import date, datetime, timezone
+from datetime import date, datetime
 import hashlib
 import json
 import logging
-from pathlib import Path
 import re
-import sqlite3
 from typing import Any, Mapping
 
-import bcrypt
 import pandas as pd
 from sqlalchemy import (
     Column,
@@ -27,28 +24,56 @@ from sqlalchemy import (
 from sqlalchemy.exc import IntegrityError
 
 from core.time_utils import APPLICATION_TIMEZONE, agora_utc
-
-from core.business_rules import PERFIS_SISTEMA, perfil_permitido
 from core.pagination import validar_paginacao
-from database.engine import (
+from core.text_utils import normalizar_codigo
+
+# Usuários/RBAC agora vivem em core.auth. Os nomes abaixo continuam
+# reexportados por compatibilidade com imports existentes (removidos na etapa 6).
+from core.auth import (  # noqa: F401
+    PAPEIS_AUDITORIA,
+    PERFIS_USUARIO,
+    STATUS_USUARIO,
+    administrador_configurado,
+    alterar_perfil_usuario,
+    aprovar_solicitacao,
+    autenticar_usuario,
+    criar_usuario,
+    desativar_usuario,
+    exigir_perfil,
+    exigir_permissao,
+    listar_usuarios,
+    listar_usuarios_para_responsaveis,
+    migrar_administrador_sqlite,
+    normalizar_email,
+    perfil_autorizado,
+    provisionar_administrador,
+    reativar_usuario,
+    recuperar_primeiro_administrador,
+    redefinir_senha_administrador,
+    rejeitar_solicitacao,
+    usuario_ativo,
+    usuarios,
+    validar_email,
+)
+from database.audit_store import (  # noqa: F401
+    auditoria_alteracoes,
+    auditoria_eventos,
+    registrar_evento_conexao,
+)
+from database.engine import (  # noqa: F401
     DATABASE_PATH,
     DATABASE_URL_SECRET,
     LEGACY_DATABASE_PATH,
     REQUIRE_SHARED_DATABASE_SECRET,
-    colunas_da_tabela,
     engine_para_url,
     inicializar_esquema,
     metadata,
-    migracao,
     migrar_banco_local,
     obter_engine,
     url_configurada,
 )
 
 
-PERFIS_USUARIO = PERFIS_SISTEMA
-STATUS_USUARIO = ("PENDENTE", "ATIVO", "REJEITADO")
-PAPEIS_AUDITORIA = {"ADMIN", "QUALIDADE"}
 logger = logging.getLogger(__name__)
 
 COLUNAS_EQUIPAMENTO = {
@@ -67,20 +92,6 @@ COLUNAS_EQUIPAMENTO = {
     "status_equipamento": "Status Equipamento",
     "frequencia_calibracao": "FREQUENCIA_CALIBRACAO",
 }
-
-usuarios = Table(
-    "cal_usuarios",
-    metadata,
-    Column("id", Integer, primary_key=True, autoincrement=True),
-    Column("nome", String(200), nullable=False),
-    Column("email", String(320), nullable=False, unique=True),
-    Column("senha_hash", String(200), nullable=False),
-    Column("perfil", String(30), nullable=False),
-    Column("status", String(20), nullable=False),
-    Column("criado_em", DateTime(timezone=True), nullable=False),
-    Column("aprovado_por", String(320)),
-    Column("aprovado_em", DateTime(timezone=True)),
-)
 
 equipamentos = Table(
     "cal_equipamentos",
@@ -113,11 +124,6 @@ Index(
     certificados.c.id,
 )
 Index(
-    "ix_cal_usuarios_status_criado",
-    usuarios.c.status,
-    usuarios.c.criado_em,
-)
-Index(
     "ix_cal_equipamentos_proxima_calibracao",
     equipamentos.c.proxima_calibracao,
 )
@@ -125,69 +131,6 @@ Index(
     "ix_cal_equipamentos_status_calibracao",
     equipamentos.c.status_calibracao,
 )
-
-auditoria_alteracoes = Table(
-    "auditoria_alteracoes",
-    metadata,
-    Column("id", Integer, primary_key=True, autoincrement=True),
-    Column("data_hora", DateTime(timezone=True), nullable=False),
-    Column("usuario", String(320), nullable=False),
-    Column("equipamento", String(200), nullable=False),
-    Column("codigo_normalizado", String(200), nullable=False, default=""),
-    Column("campo", String(200), nullable=False),
-    Column("valor_antigo", Text, nullable=False),
-    Column("valor_novo", Text, nullable=False),
-    Column("tipo_alteracao", String(30), nullable=False),
-)
-Index(
-    "ix_cal_auditoria_alteracoes_data_id",
-    auditoria_alteracoes.c.data_hora,
-    auditoria_alteracoes.c.id,
-)
-Index(
-    "ix_cal_auditoria_alteracoes_codigo_data",
-    auditoria_alteracoes.c.codigo_normalizado,
-    auditoria_alteracoes.c.data_hora,
-    auditoria_alteracoes.c.id,
-)
-
-auditoria_eventos = Table(
-    "auditoria_eventos",
-    metadata,
-    Column("id", Integer, primary_key=True, autoincrement=True),
-    Column("data_hora", DateTime(timezone=True), nullable=False),
-    Column("usuario", String(320), nullable=False),
-    Column("tipo_evento", String(100), nullable=False),
-    Column("descricao", Text, nullable=False),
-    Column("equipamento", String(200), nullable=False, default=""),
-    Column("codigo_normalizado", String(200), nullable=False, default=""),
-)
-Index(
-    "ix_cal_auditoria_eventos_data_id",
-    auditoria_eventos.c.data_hora,
-    auditoria_eventos.c.id,
-)
-Index(
-    "ix_cal_auditoria_eventos_codigo_data",
-    auditoria_eventos.c.codigo_normalizado,
-    auditoria_eventos.c.data_hora,
-    auditoria_eventos.c.id,
-)
-
-
-@migracao(
-    ordem=10,
-    versao="cal_auditoria_codigo_normalizado_v1",
-    descricao="Adiciona codigo_normalizado às auditorias da calibração",
-)
-def _migrar_codigo_normalizado_auditoria(conexao: Any) -> None:
-    for tabela in ("auditoria_alteracoes", "auditoria_eventos"):
-        if "codigo_normalizado" not in colunas_da_tabela(conexao, tabela):
-            conexao.exec_driver_sql(
-                f"ALTER TABLE {tabela} "
-                "ADD COLUMN codigo_normalizado VARCHAR(200) NOT NULL DEFAULT ''"
-            )
-
 
 # Aliases mantidos por compatibilidade com imports existentes; serão
 # removidos na etapa final da unificação (imports passam a usar database.engine).
@@ -202,52 +145,12 @@ def inicializar_banco(database_url: str | None = None) -> None:
     inicializar_esquema(database_url)
 
 
-def _normalizar_email(email: str) -> str:
-    return email.strip().casefold()
-
-
-def _validar_email(email: str) -> str:
-    email_normalizado = _normalizar_email(email)
-    if not re.fullmatch(r"[^@\s]+@[^@\s]+\.[^@\s]+", email_normalizado):
-        raise ValueError("Informe um endereço de e-mail válido.")
-    return email_normalizado
-
-
-def normalizar_codigo(codigo: Any) -> str:
-    if codigo is None or pd.isna(codigo):
-        return ""
-    return re.sub(r"[\s-]+", "", str(codigo)).upper()
-
-
-def _hash_senha(senha: str) -> str:
-    senha_bytes = senha.encode("utf-8")
-    if len(senha) < 12:
-        raise ValueError("A senha deve ter pelo menos 12 caracteres.")
-    if len(senha_bytes) > 72:
-        raise ValueError("A senha não pode exceder 72 bytes.")
-    return bcrypt.hashpw(
-        senha_bytes,
-        bcrypt.gensalt(rounds=12),
-    ).decode("ascii")
-
-
-def _registrar_evento(
-    conexao: Any,
-    usuario: str,
-    tipo_evento: str,
-    descricao: str,
-    equipamento: str = "",
-) -> None:
-    conexao.execute(
-        insert(auditoria_eventos).values(
-            data_hora=_agora(),
-            usuario=usuario,
-            tipo_evento=tipo_evento,
-            descricao=descricao,
-            equipamento=equipamento,
-            codigo_normalizado=normalizar_codigo(equipamento),
-        )
-    )
+# Aliases de compatibilidade para nomes que migraram para core.auth /
+# database.audit_store; removidos na etapa 6.
+_normalizar_email = normalizar_email
+_validar_email = validar_email
+_registrar_evento = registrar_evento_conexao
+_exigir_perfil = exigir_perfil
 
 
 def registrar_evento(
@@ -260,7 +163,7 @@ def registrar_evento(
     if not tipo_evento.strip() or not descricao.strip():
         raise ValueError("Tipo e descrição do evento são obrigatórios.")
     with _engine(database_url).begin() as conexao:
-        actor = _exigir_perfil(conexao, usuario, {"ADMIN", "QUALIDADE"})
+        actor = exigir_permissao(conexao, usuario, "eventos.registrar")
         _registrar_evento(
             conexao,
             actor["email"],
@@ -283,7 +186,7 @@ def registrar_auditoria(
         raise ValueError("Equipamento e campo são obrigatórios na auditoria.")
     codigo_normalizado = normalizar_codigo(equipamento)
     with _engine(database_url).begin() as conexao:
-        actor = _exigir_perfil(conexao, usuario, {"ADMIN", "QUALIDADE"})
+        actor = exigir_permissao(conexao, usuario, "eventos.registrar")
         conexao.execute(
             insert(auditoria_alteracoes).values(
                 data_hora=_agora(),
@@ -304,492 +207,6 @@ def registrar_auditoria(
             f"'{'' if valor_antigo is None else valor_antigo}' para "
             f"'{'' if valor_novo is None else valor_novo}'.",
             equipamento.strip(),
-        )
-
-
-def perfil_autorizado(usuario: Any, perfis: set[str]) -> bool:
-    if isinstance(usuario, dict):
-        return perfil_permitido(usuario.get("perfil"), perfis)
-    return perfil_permitido(getattr(usuario, "perfil", None), perfis)
-
-
-def _exigir_perfil(
-    conexao: Any,
-    email: str,
-    perfis: set[str],
-) -> Any:
-    usuario = conexao.execute(
-        select(usuarios).where(usuarios.c.email == _normalizar_email(email))
-    ).mappings().first()
-    if usuario is None or usuario["status"] != "ATIVO":
-        raise PermissionError("Usuário não autenticado ou inativo.")
-    if usuario["perfil"] not in perfis:
-        raise PermissionError("Seu perfil não tem permissão para esta operação.")
-    return usuario
-
-
-def criar_usuario(nome: str, email: str, senha: str) -> int:
-    nome = nome.strip()
-    email = _validar_email(email)
-    if not nome:
-        raise ValueError("Informe o nome do usuário.")
-    inicializar_banco()
-    hash_senha = _hash_senha(senha)
-    with _engine().begin() as conexao:
-        try:
-            resultado = conexao.execute(
-                insert(usuarios).values(
-                    nome=nome,
-                    email=email,
-                    senha_hash=hash_senha,
-                    perfil="LEITOR",
-                    status="PENDENTE",
-                    criado_em=_agora(),
-                )
-            )
-        except IntegrityError as erro:
-            raise ValueError("Já existe uma conta ou solicitação para esse e-mail.") from erro
-        _registrar_evento(
-            conexao,
-            email,
-            "Solicitação de acesso",
-            f"Solicitação de acesso criada para {email}.",
-        )
-        return int(resultado.inserted_primary_key[0])
-
-
-def provisionar_administrador(
-    nome: str,
-    email: str,
-    senha: str,
-    database_url: str | None = None,
-) -> None:
-    nome = nome.strip()
-    email = _validar_email(email)
-    if not nome:
-        raise ValueError("Informe o nome do administrador.")
-    inicializar_banco(database_url)
-    hash_senha = _hash_senha(senha)
-    with _engine(database_url).begin() as conexao:
-        if conexao.execute(select(usuarios.c.id).limit(1)).first() is not None:
-            raise ValueError(
-                "Já existe um usuário. O administrador inicial só pode ser criado "
-                "quando o cadastro estiver vazio."
-            )
-        conexao.execute(
-            insert(usuarios).values(
-                nome=nome,
-                email=email,
-                senha_hash=hash_senha,
-                perfil="ADMIN",
-                status="ATIVO",
-                criado_em=_agora(),
-                aprovado_por=email,
-                aprovado_em=_agora(),
-            )
-        )
-        _registrar_evento(
-            conexao,
-            email,
-            "Administrador inicial provisionado",
-            f"Conta de administrador inicial criada para {email}.",
-        )
-
-
-def migrar_administrador_sqlite(
-    caminho_origem: str | Path,
-    email: str,
-    database_url: str | None = None,
-) -> None:
-    email = _validar_email(email)
-    origem = Path(caminho_origem).expanduser()
-    if not origem.is_file():
-        raise FileNotFoundError(f"Banco SQLite de origem não encontrado: {origem}")
-
-    banco_origem = sqlite3.connect(str(origem.resolve()))
-    try:
-        banco_origem.row_factory = sqlite3.Row
-        banco_origem.execute("PRAGMA query_only = ON")
-        tabela = banco_origem.execute(
-            "SELECT 1 FROM sqlite_master "
-            "WHERE type = 'table' AND name = 'cal_usuarios'"
-        ).fetchone()
-        if tabela is None:
-            raise ValueError(
-                "O banco de origem não contém usuários da Gestão de Calibração."
-            )
-        usuario_origem = banco_origem.execute(
-            "SELECT nome, email, senha_hash, perfil, status, criado_em, "
-            "aprovado_por, aprovado_em FROM cal_usuarios "
-            "WHERE email = ? COLLATE NOCASE",
-            (email,),
-        ).fetchone()
-    except sqlite3.Error as erro:
-        logger.exception("Falha ao ler o administrador do banco SQLite de origem.")
-        raise OSError("Não foi possível ler o banco SQLite de origem.") from erro
-    finally:
-        banco_origem.close()
-
-    if usuario_origem is None:
-        raise ValueError(
-            f"Não foi encontrado cadastro para {email} no banco de origem."
-        )
-    if (
-        str(usuario_origem["perfil"]).upper() != "ADMIN"
-        or str(usuario_origem["status"]).upper() != "ATIVO"
-    ):
-        raise ValueError(
-            "A conta de origem precisa ser um administrador ativo."
-        )
-    senha_hash = str(usuario_origem["senha_hash"])
-    if len(senha_hash) != 60 or not senha_hash.startswith(
-        ("$2a$", "$2b$", "$2y$")
-    ):
-        raise ValueError("A conta de origem não possui um hash de senha válido.")
-
-    def converter_data(valor: Any, campo: str) -> datetime | None:
-        if valor is None:
-            return None
-        try:
-            data = (
-                valor
-                if isinstance(valor, datetime)
-                else datetime.fromisoformat(str(valor))
-            )
-        except ValueError as erro:
-            raise ValueError(
-                f"A data {campo} do administrador de origem é inválida."
-            ) from erro
-        if data.tzinfo is None:
-            return data.replace(tzinfo=timezone.utc)
-        return data
-
-    criado_em = converter_data(usuario_origem["criado_em"], "criado_em")
-    if criado_em is None:
-        raise ValueError("A conta de origem não possui data de criação.")
-    aprovado_em = converter_data(usuario_origem["aprovado_em"], "aprovado_em")
-
-    inicializar_banco(database_url)
-    with _engine(database_url).begin() as conexao:
-        administrador_ativo = conexao.execute(
-            select(usuarios.c.id).where(
-                usuarios.c.perfil == "ADMIN",
-                usuarios.c.status == "ATIVO",
-            ).limit(1)
-        ).first()
-        if administrador_ativo is not None:
-            raise ValueError(
-                "Já existe um administrador ativo no banco de destino; "
-                "nenhuma conta foi migrada."
-            )
-        usuario_existente = conexao.execute(
-            select(usuarios.c.id).where(usuarios.c.email == email)
-        ).first()
-        if usuario_existente is not None:
-            raise ValueError(
-                "Já existe uma conta com esse e-mail no banco de destino; "
-                "use o fluxo de recuperação em vez de sobrescrevê-la."
-            )
-        conexao.execute(
-            insert(usuarios).values(
-                nome=usuario_origem["nome"],
-                email=email,
-                senha_hash=senha_hash,
-                perfil="ADMIN",
-                status="ATIVO",
-                criado_em=criado_em,
-                aprovado_por=usuario_origem["aprovado_por"] or email,
-                aprovado_em=aprovado_em or _agora(),
-            )
-        )
-        _registrar_evento(
-            conexao,
-            email,
-            "Administrador migrado do SQLite",
-            f"Conta de administrador {email} migrada do banco SQLite legado.",
-        )
-
-
-def recuperar_primeiro_administrador(
-    nome: str,
-    email: str,
-    senha: str,
-    database_url: str | None = None,
-) -> None:
-    nome = nome.strip()
-    email = _validar_email(email)
-    if not nome:
-        raise ValueError("Informe o nome do administrador.")
-    hash_senha = _hash_senha(senha)
-    inicializar_banco(database_url)
-    with _engine(database_url).begin() as conexao:
-        administrador_ativo = conexao.execute(
-            select(usuarios.c.id).where(
-                usuarios.c.perfil == "ADMIN",
-                usuarios.c.status == "ATIVO",
-            ).limit(1)
-        ).first()
-        if administrador_ativo is not None:
-            raise ValueError(
-                "Já existe um administrador ativo. Use o fluxo normal de "
-                "redefinição de senha ou aprovação."
-            )
-
-        usuario = conexao.execute(
-            select(usuarios.c.id).where(usuarios.c.email == email)
-        ).first()
-        if usuario is None:
-            raise ValueError(
-                "Não existe cadastro para esse e-mail. Se o banco estiver vazio, "
-                "use database.provision_calibration_admin."
-            )
-
-        agora = _agora()
-        conexao.execute(
-            update(usuarios)
-            .where(usuarios.c.id == usuario.id)
-            .values(
-                nome=nome,
-                senha_hash=hash_senha,
-                perfil="ADMIN",
-                status="ATIVO",
-                aprovado_por=email,
-                aprovado_em=agora,
-            )
-        )
-        _registrar_evento(
-            conexao,
-            email,
-            "Primeiro administrador recuperado",
-            f"Conta {email} promovida a ADMIN e senha redefinida.",
-        )
-
-
-def redefinir_senha_administrador(
-    email: str,
-    senha: str,
-    solicitante: str,
-) -> None:
-    email = _validar_email(email)
-    hash_senha = _hash_senha(senha)
-    inicializar_banco()
-    with _engine().begin() as conexao:
-        _exigir_perfil(conexao, solicitante, {"ADMIN"})
-        administrador = conexao.execute(
-            select(usuarios.c.id).where(
-                usuarios.c.email == email,
-                usuarios.c.perfil == "ADMIN",
-                usuarios.c.status == "ATIVO",
-            )
-        ).first()
-        if administrador is None:
-            raise ValueError("Não foi encontrado um administrador ativo com esse e-mail.")
-        conexao.execute(
-            update(usuarios)
-            .where(usuarios.c.id == administrador.id)
-            .values(senha_hash=hash_senha)
-        )
-        _registrar_evento(
-            conexao,
-            email,
-            "Senha de administrador redefinida",
-            "A senha do administrador foi redefinida pelo utilitário local.",
-        )
-
-
-def autenticar_usuario(email: str, senha: str) -> dict[str, Any] | None:
-    email = _validar_email(email)
-    inicializar_banco()
-    with _engine().begin() as conexao:
-        usuario = conexao.execute(
-            select(usuarios).where(usuarios.c.email == email)
-        ).mappings().first()
-        senha_valida = (
-            usuario is not None
-            and len(senha.encode("utf-8")) <= 72
-            and bcrypt.checkpw(
-                senha.encode("utf-8"),
-                usuario["senha_hash"].encode("ascii"),
-            )
-        )
-        if usuario is None or not senha_valida or usuario["status"] != "ATIVO":
-            _registrar_evento(
-                conexao,
-                email,
-                "Tentativa de login inválida",
-                "Credenciais inválidas ou solicitação ainda não aprovada.",
-            )
-            return None
-        _registrar_evento(conexao, email, "Login realizado", "Autenticação concluída.")
-        return {
-            "id": usuario["id"],
-            "nome": usuario["nome"],
-            "email": usuario["email"],
-            "perfil": usuario["perfil"],
-        }
-
-
-def usuario_ativo(email: str) -> dict[str, Any] | None:
-    inicializar_banco()
-    with _engine().connect() as conexao:
-        usuario = conexao.execute(
-            select(usuarios).where(
-                usuarios.c.email == _normalizar_email(email),
-                usuarios.c.status == "ATIVO",
-            )
-        ).mappings().first()
-    if usuario is None:
-        return None
-    return {
-        "id": usuario["id"],
-        "nome": usuario["nome"],
-        "email": usuario["email"],
-        "perfil": usuario["perfil"],
-    }
-
-
-def administrador_configurado() -> bool:
-    inicializar_banco()
-    with _engine().connect() as conexao:
-        return (
-            conexao.execute(
-                select(usuarios.c.id)
-                .where(
-                    usuarios.c.perfil == "ADMIN",
-                    usuarios.c.status == "ATIVO",
-                )
-                .limit(1)
-            ).first()
-            is not None
-        )
-
-
-def listar_usuarios(solicitante: str, status: str | None = None) -> pd.DataFrame:
-    inicializar_banco()
-    consulta = select(
-        usuarios.c.id,
-        usuarios.c.nome,
-        usuarios.c.email,
-        usuarios.c.perfil,
-        usuarios.c.status,
-        usuarios.c.criado_em,
-        usuarios.c.aprovado_por,
-        usuarios.c.aprovado_em,
-    )
-    if status is not None:
-        if status not in STATUS_USUARIO:
-            raise ValueError("Status de usuário inválido.")
-        consulta = consulta.where(usuarios.c.status == status)
-    with _engine().connect() as conexao:
-        _exigir_perfil(conexao, solicitante, {"ADMIN"})
-        return pd.read_sql(consulta.order_by(usuarios.c.criado_em), conexao)
-
-
-def listar_usuarios_para_responsaveis(solicitante: str) -> pd.DataFrame:
-    inicializar_banco()
-    with _engine().connect() as conexao:
-        _exigir_perfil(conexao, solicitante, {"ADMIN", "QUALIDADE"})
-        return pd.read_sql(
-            select(
-                usuarios.c.nome,
-                usuarios.c.email,
-                usuarios.c.perfil,
-            ).where(
-                usuarios.c.status == "ATIVO",
-                usuarios.c.perfil.in_(PAPEIS_AUDITORIA),
-            ),
-            conexao,
-        )
-
-
-def aprovar_solicitacao(
-    solicitacao_id: int,
-    aprovador: str,
-    perfil: str,
-) -> None:
-    perfil = perfil.strip().upper()
-    if perfil not in PERFIS_USUARIO:
-        raise ValueError("Perfil de usuário inválido.")
-    with _engine().begin() as conexao:
-        admin = _exigir_perfil(conexao, aprovador, {"ADMIN"})
-        solicitacao = conexao.execute(
-            select(usuarios).where(
-                usuarios.c.id == solicitacao_id,
-                usuarios.c.status == "PENDENTE",
-            )
-        ).mappings().first()
-        if solicitacao is None:
-            raise ValueError("A solicitação não existe ou já foi processada.")
-        agora = _agora()
-        conexao.execute(
-            update(usuarios)
-            .where(usuarios.c.id == solicitacao_id)
-            .values(
-                perfil=perfil,
-                status="ATIVO",
-                aprovado_por=admin["email"],
-                aprovado_em=agora,
-            )
-        )
-        _registrar_evento(
-            conexao,
-            admin["email"],
-            "Usuário aprovado",
-            f"Usuário {solicitacao['email']} aprovado com perfil {perfil}.",
-        )
-
-
-def rejeitar_solicitacao(solicitacao_id: int, aprovador: str) -> None:
-    with _engine().begin() as conexao:
-        admin = _exigir_perfil(conexao, aprovador, {"ADMIN"})
-        solicitacao = conexao.execute(
-            select(usuarios).where(
-                usuarios.c.id == solicitacao_id,
-                usuarios.c.status == "PENDENTE",
-            )
-        ).mappings().first()
-        if solicitacao is None:
-            raise ValueError("A solicitação não existe ou já foi processada.")
-        conexao.execute(
-            update(usuarios)
-            .where(usuarios.c.id == solicitacao_id)
-            .values(status="REJEITADO")
-        )
-        _registrar_evento(
-            conexao,
-            admin["email"],
-            "Solicitação rejeitada",
-            f"Solicitação de {solicitacao['email']} rejeitada.",
-        )
-
-
-def alterar_perfil_usuario(usuario_id: int, admin_email: str, perfil: str) -> None:
-    perfil = perfil.strip().upper()
-    if perfil not in PERFIS_USUARIO:
-        raise ValueError("Perfil de usuário inválido.")
-    with _engine().begin() as conexao:
-        admin = _exigir_perfil(conexao, admin_email, {"ADMIN"})
-        usuario = conexao.execute(
-            select(usuarios).where(
-                usuarios.c.id == usuario_id,
-                usuarios.c.status == "ATIVO",
-            )
-        ).mappings().first()
-        if usuario is None:
-            raise ValueError("Usuário ativo não encontrado.")
-        if usuario["perfil"] == perfil:
-            return
-        conexao.execute(
-            update(usuarios)
-            .where(usuarios.c.id == usuario_id)
-            .values(perfil=perfil)
-        )
-        _registrar_evento(
-            conexao,
-            admin["email"],
-            "Perfil alterado",
-            f"Perfil de {usuario['email']} alterado de "
-            f"{usuario['perfil']} para {perfil}.",
         )
 
 
@@ -827,7 +244,7 @@ def importar_equipamentos(dataframe: pd.DataFrame, usuario: str) -> dict[str, in
     atualizados = 0
     inalterados = 0
     with _engine().begin() as conexao:
-        actor = _exigir_perfil(conexao, usuario, {"ADMIN", "QUALIDADE"})
+        actor = exigir_permissao(conexao, usuario, "calibracao.importar")
         for registro in linhas:
             codigo = registro.pop("codigo_normalizado")
             existente = conexao.execute(
@@ -1042,7 +459,7 @@ def carregar_analise_certificado(analise_id: int) -> dict[str, Any]:
 def carregar_equipamentos(usuario: str) -> pd.DataFrame:
     inicializar_banco()
     with _engine().connect() as conexao:
-        _exigir_perfil(conexao, usuario, set(PERFIS_USUARIO))
+        exigir_permissao(conexao, usuario, "calibracao.ver")
         registros = pd.read_sql(
             select(
                 equipamentos.c.codigo_normalizado,
@@ -1097,7 +514,7 @@ def carregar_auditoria_alteracoes(
     validar_paginacao(limite, deslocamento)
     inicializar_banco()
     with _engine().connect() as conexao:
-        _exigir_perfil(conexao, usuario, PAPEIS_AUDITORIA)
+        exigir_permissao(conexao, usuario, "auditoria.ver")
         return pd.read_sql(
             select(
                 auditoria_alteracoes.c.data_hora.label("Data/Hora"),
@@ -1122,7 +539,7 @@ def carregar_historico_equipamento(codigo: str, usuario: str) -> pd.DataFrame:
     inicializar_banco()
     codigo = normalizar_codigo(codigo)
     with _engine().connect() as conexao:
-        _exigir_perfil(conexao, usuario, set(PERFIS_USUARIO))
+        exigir_permissao(conexao, usuario, "calibracao.ver")
         alteracoes = pd.read_sql(
             select(
                 auditoria_alteracoes.c.data_hora.label("Data"),
@@ -1179,7 +596,7 @@ def carregar_auditoria_eventos(
     validar_paginacao(limite, deslocamento)
     inicializar_banco()
     with _engine().connect() as conexao:
-        _exigir_perfil(conexao, usuario, PAPEIS_AUDITORIA)
+        exigir_permissao(conexao, usuario, "auditoria.ver")
         return pd.read_sql(
             select(
                 auditoria_eventos.c.data_hora.label("Data/Hora"),

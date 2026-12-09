@@ -4,7 +4,7 @@ from typing import Any
 import streamlit as st
 from sqlalchemy.exc import SQLAlchemyError
 
-from database.calibration_store import (
+from core.auth import (
     administrador_configurado,
     autenticar_usuario,
     criar_usuario,

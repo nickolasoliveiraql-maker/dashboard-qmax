@@ -28,18 +28,20 @@ from core.ui_feedback import (
     formatar_status,
     normalizar_status_visual,
 )
-from database.calibration_store import (
+from core.auth import (
     PAPEIS_AUDITORIA,
-    _engine,
     administrador_configurado,
     autenticar_usuario,
     criar_usuario,
-    exportar_dataframe_csv,
-    exportar_dataframe_excel,
     listar_usuarios,
     listar_usuarios_para_responsaveis,
     usuario_ativo,
 )
+from database.calibration_store import (
+    exportar_dataframe_csv,
+    exportar_dataframe_excel,
+)
+from database.engine import obter_engine as _engine
 from database.cn_store import (
     CRITICIDADES,
     ETAPAS_CN,

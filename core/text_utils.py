@@ -20,6 +20,13 @@ def chave_coluna(valor):
     return " ".join(texto.split())
 
 
+def normalizar_codigo(codigo) -> str:
+    """Código de equipamento/entidade sem espaços e hífens, em maiúsculas."""
+    if codigo is None or pd.isna(codigo):
+        return ""
+    return re.sub(r"[\s-]+", "", str(codigo)).upper()
+
+
 def normalizar_mes(valor):
     texto = limpar_texto(valor)
     if not texto:

@@ -63,6 +63,8 @@ DATABASE_PATH = (
 # Módulos que declaram tabelas/migrações. A ordem define a ordem de import,
 # mas a ordem de aplicação das migrações é dada pelo campo ``ordem``.
 _MODULOS_DE_ESQUEMA = (
+    "database.audit_store",
+    "core.auth",
     "database.calibration_store",
     "database.cn_store",
     "database.connection",

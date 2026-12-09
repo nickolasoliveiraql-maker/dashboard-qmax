@@ -5,6 +5,16 @@ import pandas as pd
 import streamlit as st
 from sqlalchemy.exc import SQLAlchemyError
 
+from core.auth import (
+    PERFIS_USUARIO,
+    TAMANHO_MINIMO_MOTIVO,
+    alterar_perfil_usuario,
+    aprovar_solicitacao,
+    desativar_usuario,
+    listar_usuarios,
+    reativar_usuario,
+    rejeitar_solicitacao,
+)
 from core.authentication import render_autenticacao
 from core.pagination import (
     exibir_controles_paginacao,
@@ -13,13 +23,8 @@ from core.pagination import (
 )
 from core.ui_feedback import confirmar_acao_sensivel, exibir_erro_operacao
 from database.calibration_store import (
-    PERFIS_USUARIO,
-    alterar_perfil_usuario,
-    aprovar_solicitacao,
     carregar_auditoria_alteracoes,
     carregar_auditoria_eventos,
-    listar_usuarios,
-    rejeitar_solicitacao,
 )
 
 
@@ -88,6 +93,22 @@ def _gerar_tela_solicitacoes_acesso(usuario: dict[str, Any]) -> None:
         st.error(f"Não foi possível concluir a operação de solicitações: {erro}")
 
 
+def _motivo_valido(motivo: str) -> bool:
+    return len(motivo.strip()) >= TAMANHO_MINIMO_MOTIVO
+
+
+def _campo_motivo(chave: str, rotulo: str = "Motivo da alteração") -> str:
+    return st.text_input(
+        f"{rotulo} (obrigatório)",
+        key=chave,
+        max_chars=500,
+        help=(
+            "Registrado na trilha de auditoria. "
+            f"Mínimo de {TAMANHO_MINIMO_MOTIVO} caracteres."
+        ),
+    )
+
+
 def _gerar_tela_usuarios(usuario: dict[str, Any]) -> None:
     if usuario["perfil"] != "ADMIN":
         st.error("Somente o perfil ADMIN pode administrar acessos.")
@@ -95,17 +116,92 @@ def _gerar_tela_usuarios(usuario: dict[str, Any]) -> None:
     st.subheader("Usuários")
     try:
         ativos = listar_usuarios(usuario["email"], "ATIVO")
-        if ativos.empty:
-            st.info("Não há usuários ativos.")
-            return
+        inativos = listar_usuarios(usuario["email"], "INATIVO")
+    except (SQLAlchemyError, ValueError, PermissionError) as erro:
+        logger.exception("Falha ao consultar usuários.")
+        st.error(f"Não foi possível carregar os usuários: {erro}")
+        return
+
+    if ativos.empty:
+        st.info("Não há usuários ativos.")
+    else:
         st.dataframe(
             ativos[["nome", "email", "perfil", "aprovado_em"]],
             hide_index=True,
             use_container_width=True,
         )
-    except (SQLAlchemyError, ValueError, PermissionError) as erro:
-        logger.exception("Falha ao consultar usuários ativos.")
-        st.error(f"Não foi possível carregar os usuários: {erro}")
+        desativaveis = ativos[ativos["email"] != usuario["email"]]
+        if not desativaveis.empty:
+            with st.expander("Desativar acesso de um usuário"):
+                st.caption(
+                    "Use para desligamentos ou mudanças de função. O cadastro e o "
+                    "histórico são preservados; o acesso pode ser reativado depois."
+                )
+                opcoes = {
+                    f"{linha.id} — {linha.nome} ({linha.email}) · {linha.perfil}": int(linha.id)
+                    for linha in desativaveis.itertuples(index=False)
+                }
+                escolha = st.selectbox(
+                    "Usuário a desativar",
+                    list(opcoes),
+                    key="usuario_desativar_admin",
+                )
+                motivo = _campo_motivo("motivo_desativar_admin", "Motivo da desativação")
+                confirmar = confirmar_acao_sensivel(
+                    f"confirmar_desativar_{opcoes[escolha]}",
+                    f"a desativação do acesso de {escolha}",
+                )
+                if st.button(
+                    "Desativar acesso",
+                    key="botao_desativar_admin",
+                    disabled=not (confirmar and _motivo_valido(motivo)),
+                ):
+                    try:
+                        desativar_usuario(opcoes[escolha], usuario["email"], motivo)
+                    except (SQLAlchemyError, ValueError, PermissionError) as erro:
+                        logger.exception("Falha ao desativar usuário.")
+                        st.error(f"Não foi possível desativar o usuário: {erro}")
+                    else:
+                        st.success("Acesso desativado.")
+                        st.rerun()
+
+    if not inativos.empty:
+        st.markdown("#### Usuários inativos")
+        st.dataframe(
+            inativos[["nome", "email", "perfil"]],
+            hide_index=True,
+            use_container_width=True,
+        )
+        with st.expander("Reativar acesso de um usuário"):
+            opcoes_inativos = {
+                f"{linha.id} — {linha.nome} ({linha.email}) · {linha.perfil}": int(linha.id)
+                for linha in inativos.itertuples(index=False)
+            }
+            escolha_inativo = st.selectbox(
+                "Usuário a reativar",
+                list(opcoes_inativos),
+                key="usuario_reativar_admin",
+            )
+            motivo_reativar = _campo_motivo(
+                "motivo_reativar_admin", "Motivo da reativação"
+            )
+            if st.button(
+                "Reativar acesso",
+                key="botao_reativar_admin",
+                disabled=not _motivo_valido(motivo_reativar),
+            ):
+                try:
+                    reativar_usuario(
+                        opcoes_inativos[escolha_inativo],
+                        usuario["email"],
+                        motivo_reativar,
+                    )
+                except (SQLAlchemyError, ValueError, PermissionError) as erro:
+                    logger.exception("Falha ao reativar usuário.")
+                    st.error(f"Não foi possível reativar o usuário: {erro}")
+                else:
+                    st.success("Acesso reativado.")
+                    st.rerun()
 
 
 def _gerar_tela_perfis_permissoes(usuario: dict[str, Any]) -> None:
@@ -137,6 +233,7 @@ def _gerar_tela_perfis_permissoes(usuario: dict[str, Any]) -> None:
             index=list(PERFIS_USUARIO).index(opcoes[selecionado].perfil),
             key="novo_perfil_cal",
         )
+        motivo_perfil = _campo_motivo("motivo_alterar_perfil_admin")
         confirmar_perfil = confirmar_acao_sensivel(
             f"confirmar_perfil_cal_{opcoes[selecionado].id}_{novo_perfil}",
             f"a alteração do perfil de {selecionado} para {novo_perfil}",
@@ -144,12 +241,13 @@ def _gerar_tela_perfis_permissoes(usuario: dict[str, Any]) -> None:
         if st.button(
             "Salvar perfil",
             key="salvar_perfil_cal",
-            disabled=not confirmar_perfil,
+            disabled=not (confirmar_perfil and _motivo_valido(motivo_perfil)),
         ):
             alterar_perfil_usuario(
                 int(opcoes[selecionado].id),
                 usuario["email"],
                 novo_perfil,
+                motivo_perfil,
             )
             st.success("Perfil atualizado.")
             st.rerun()
