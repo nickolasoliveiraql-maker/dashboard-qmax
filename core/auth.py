@@ -88,6 +88,10 @@ PERMISSOES: Mapping[str, frozenset[str]] = {
     "cn.cadastros.editar": _GESTAO,
     "cn.responsaveis.editar": _GESTAO,
     "cn.responsaveis.administrar": _ADMIN,
+    # Cadastros mestres (md_*). Custo padrão do PN é restrito à gestão.
+    "cadastros.ver": _TODOS,
+    "cadastros.editar": _GESTAO,
+    "cadastros.custos.ver": _GESTAO,
     # Dashboards alimentados por planilha
     "acoes.importar": _GESTAO,
     "custos.importar": _GESTAO,

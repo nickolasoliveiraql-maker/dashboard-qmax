@@ -66,6 +66,7 @@ _MODULOS_DE_ESQUEMA = (
     "database.calibration_store",
     "database.cn_store",
     "database.connection",
+    "database.master_data",
 )
 
 metadata = MetaData()

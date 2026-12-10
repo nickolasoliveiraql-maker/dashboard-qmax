@@ -1,0 +1,918 @@
+"""Cadastros mestres únicos do SGQ (tabelas ``md_*``).
+
+Todos os módulos (CN, FTQ, Scrap, PPAP, Auditorias, Satisfação...) devem
+referenciar clientes, projetos, famílias, part numbers, linhas, postos,
+turnos e defeitos por ``id`` destas tabelas, nunca por texto livre.
+
+Cada cadastro é descrito de forma declarativa (``Cadastro`` + ``Campo``) e
+operado por um único conjunto de funções genéricas:
+
+- ``listar_registros`` / ``obter_registro`` / ``opcoes_referencia``;
+- ``criar_registro``;
+- ``atualizar_registro`` (motivo obrigatório);
+- ``desativar_registro`` / ``reativar_registro`` (motivo obrigatório).
+
+Regras comuns (IATF 16949 §7.5.3):
+- registros nunca são apagados: são desativados com motivo;
+- o código é imutável após a criação (vai impresso em etiquetas/QR);
+- códigos que diferem só por espaço/hífen/caixa são considerados iguais;
+- referências só aceitam registros ativos;
+- não se desativa um registro com dependentes ativos, nem se reativa um
+  registro cujo "pai" está inativo;
+- toda alteração vai para ``qmax_auditoria`` no módulo CADASTROS;
+- campos sensíveis (custo padrão) ficam ocultos para quem não tem a
+  permissão correspondente.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+from datetime import date, datetime, time
+from decimal import Decimal, InvalidOperation
+import re
+from typing import Any, Iterable, Mapping
+
+from sqlalchemy import (
+    Boolean,
+    Column,
+    Date,
+    DateTime,
+    ForeignKey,
+    Integer,
+    Numeric,
+    String,
+    Table,
+    Time,
+    func,
+    insert,
+    or_,
+    select,
+    update,
+)
+from sqlalchemy.exc import IntegrityError
+
+from core.auth import exigir_permissao, tem_permissao, validar_motivo
+from core.text_utils import normalizar_codigo
+from core.time_utils import agora_utc
+from database.audit_store import MODULO_CADASTROS, registrar_alteracao_conexao
+from database.engine import inicializar_esquema, metadata, obter_engine
+
+
+PERMISSAO_VER = "cadastros.ver"
+PERMISSAO_EDITAR = "cadastros.editar"
+PERMISSAO_CUSTOS = "cadastros.custos.ver"
+
+TIPO_DESATIVACAO = "DESATIVAÇÃO"
+TIPO_REATIVACAO = "REATIVAÇÃO"
+
+TAMANHO_CODIGO = 60
+TAMANHO_DESCRICAO = 300
+# Letras/números e separadores usuais de PN (ex.: 5G1.971.111.A, L01-P03).
+# ":" fica de fora porque é o separador dos QR Codes (ex.: POSTO:L01-P03).
+_PADRAO_CODIGO = re.compile(r"[A-Z0-9][A-Z0-9 ._/-]*")
+
+FASES_PROJETO = ("PROTÓTIPO", "PRÉ-SÉRIE", "SÉRIE", "REPOSIÇÃO")
+TIPOS_POSTO = ("MONTAGEM", "TESTE ELÉTRICO", "MESA", "POKA-YOKE", "INSPEÇÃO")
+CATEGORIAS_6M = (
+    "MÃO DE OBRA",
+    "MÁQUINA",
+    "MATERIAL",
+    "MÉTODO",
+    "MEDIÇÃO",
+    "MEIO AMBIENTE",
+)
+CRITICIDADES_DEFEITO = ("ALTA", "MÉDIA", "BAIXA")
+
+# Colunas controladas pelo motor (não editáveis por ``atualizar_registro``).
+COLUNAS_DE_CONTROLE = (
+    "id",
+    "codigo",
+    "codigo_chave",
+    "descricao",
+    "ativo",
+    "criado_em",
+    "criado_por",
+    "atualizado_em",
+    "atualizado_por",
+    "desativado_em",
+    "desativado_por",
+    "motivo_desativacao",
+)
+
+
+# ---------------------------------------------------------------------------
+# Declaração
+# ---------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class Campo:
+    """Campo específico de um cadastro (além de código e descrição)."""
+
+    nome: str
+    rotulo: str
+    # texto | opcao | decimal | data | hora | booleano | referencia
+    tipo: str
+    obrigatorio: bool = False
+    opcoes: tuple[str, ...] = ()
+    referencia: str | None = None  # chave do cadastro referenciado
+    minimo: Decimal | None = None
+    maximo: Decimal | None = None
+    tamanho_maximo: int = 200
+    # Permissão necessária para ver/editar o campo (None = público).
+    permissao: str | None = None
+
+
+@dataclass(frozen=True)
+class Cadastro:
+    chave: str
+    rotulo: str
+    entidade: str  # entidade_tipo gravado na auditoria
+    tabela: Table
+    campos: tuple[Campo, ...] = ()
+    rotulo_codigo: str = "Código"
+    rotulo_descricao: str = "Descrição"
+
+    def campo(self, nome: str) -> Campo:
+        for campo in self.campos:
+            if campo.nome == nome:
+                return campo
+        raise ValueError(f"Campo desconhecido em {self.rotulo}: {nome!r}.")
+
+
+def _colunas_comuns() -> list[Column]:
+    return [
+        Column("id", Integer, primary_key=True, autoincrement=True),
+        Column("codigo", String(TAMANHO_CODIGO), nullable=False),
+        # Código sem espaços/hífens em maiúsculas: impede "L01-P01" e "L01 P01".
+        Column("codigo_chave", String(TAMANHO_CODIGO), nullable=False, unique=True),
+        Column("descricao", String(TAMANHO_DESCRICAO), nullable=False),
+        Column("ativo", Boolean, nullable=False, default=True),
+        Column("criado_em", DateTime(timezone=True), nullable=False),
+        Column("criado_por", String(320), nullable=False),
+        Column("atualizado_em", DateTime(timezone=True), nullable=False),
+        Column("atualizado_por", String(320), nullable=False),
+        Column("desativado_em", DateTime(timezone=True)),
+        Column("desativado_por", String(320)),
+        Column("motivo_desativacao", String(500)),
+    ]
+
+
+def _coluna_de(campo: Campo, tabelas: Mapping[str, Table]) -> Column:
+    tipos = {
+        "texto": String(campo.tamanho_maximo),
+        "opcao": String(40),
+        "decimal": Numeric(14, 4),
+        "data": Date,
+        "hora": Time,
+        "booleano": Boolean,
+    }
+    if campo.tipo == "referencia":
+        alvo = tabelas[campo.referencia]
+        return Column(
+            campo.nome,
+            Integer,
+            ForeignKey(alvo.c.id),
+            nullable=not campo.obrigatorio,
+            index=True,
+        )
+    if campo.tipo == "booleano":
+        return Column(campo.nome, Boolean, nullable=False, default=False)
+    return Column(campo.nome, tipos[campo.tipo], nullable=not campo.obrigatorio)
+
+
+# Ordem importa: um cadastro só pode referenciar cadastros declarados antes.
+_DECLARACOES: tuple[dict[str, Any], ...] = (
+    dict(
+        chave="clientes",
+        rotulo="Clientes",
+        entidade="CLIENTE",
+        tabela="md_clientes",
+        rotulo_descricao="Nome",
+        campos=(),
+    ),
+    dict(
+        chave="projetos",
+        rotulo="Projetos",
+        entidade="PROJETO",
+        tabela="md_projetos",
+        campos=(
+            Campo("cliente_id", "Cliente", "referencia", True, referencia="clientes"),
+            Campo("fase", "Fase", "opcao", True, opcoes=FASES_PROJETO),
+            Campo("data_sop", "Data de SOP", "data"),
+        ),
+    ),
+    dict(
+        chave="familias",
+        rotulo="Famílias",
+        entidade="FAMÍLIA",
+        tabela="md_familias",
+        campos=(),
+    ),
+    dict(
+        chave="linhas",
+        rotulo="Linhas",
+        entidade="LINHA",
+        tabela="md_linhas",
+        campos=(
+            Campo("area", "Área", "texto", tamanho_maximo=100),
+            Campo(
+                "meta_ftq", "Meta de FTQ (%)", "decimal",
+                minimo=Decimal("0"), maximo=Decimal("100"),
+            ),
+            Campo("meta_ppm", "Meta de PPM", "decimal", minimo=Decimal("0")),
+        ),
+    ),
+    dict(
+        chave="part_numbers",
+        rotulo="Part Numbers",
+        entidade="PART NUMBER",
+        tabela="md_part_numbers",
+        rotulo_codigo="Part Number",
+        campos=(
+            Campo("projeto_id", "Projeto", "referencia", True, referencia="projetos"),
+            Campo("familia_id", "Família", "referencia", True, referencia="familias"),
+            Campo("linha_padrao_id", "Linha padrão", "referencia", referencia="linhas"),
+            Campo("revisao", "Revisão vigente", "texto", True, tamanho_maximo=20),
+            Campo(
+                "custo_padrao", "Custo padrão (R$)", "decimal",
+                minimo=Decimal("0"), permissao=PERMISSAO_CUSTOS,
+            ),
+        ),
+    ),
+    dict(
+        chave="postos",
+        rotulo="Postos",
+        entidade="POSTO",
+        tabela="md_postos",
+        campos=(
+            Campo("linha_id", "Linha", "referencia", True, referencia="linhas"),
+            Campo("tipo", "Tipo de posto", "opcao", True, opcoes=TIPOS_POSTO),
+        ),
+    ),
+    dict(
+        chave="turnos",
+        rotulo="Turnos",
+        entidade="TURNO",
+        tabela="md_turnos",
+        campos=(
+            Campo("hora_inicio", "Início", "hora", True),
+            Campo("hora_fim", "Fim", "hora", True),
+        ),
+    ),
+    dict(
+        chave="defeitos",
+        rotulo="Defeitos",
+        entidade="DEFEITO",
+        tabela="md_defeitos",
+        campos=(
+            Campo("categoria", "Categoria (6M)", "opcao", True, opcoes=CATEGORIAS_6M),
+            Campo(
+                "criticidade", "Criticidade", "opcao", True,
+                opcoes=CRITICIDADES_DEFEITO,
+            ),
+            Campo("aplica_ftq", "Usado no FTQ", "booleano"),
+            Campo("aplica_scrap", "Usado no Scrap", "booleano"),
+            Campo("aplica_reclamacao", "Usado em Reclamações", "booleano"),
+        ),
+    ),
+)
+
+
+def _montar_cadastros() -> dict[str, Cadastro]:
+    tabelas: dict[str, Table] = {}
+    cadastros: dict[str, Cadastro] = {}
+    for declaracao in _DECLARACOES:
+        campos = declaracao["campos"]
+        tabela = Table(
+            declaracao["tabela"],
+            metadata,
+            *_colunas_comuns(),
+            *(_coluna_de(campo, tabelas) for campo in campos),
+        )
+        tabelas[declaracao["chave"]] = tabela
+        cadastros[declaracao["chave"]] = Cadastro(
+            chave=declaracao["chave"],
+            rotulo=declaracao["rotulo"],
+            entidade=declaracao["entidade"],
+            tabela=tabela,
+            campos=campos,
+            rotulo_codigo=declaracao.get("rotulo_codigo", "Código"),
+            rotulo_descricao=declaracao.get("rotulo_descricao", "Descrição"),
+        )
+    return cadastros
+
+
+CADASTROS: Mapping[str, Cadastro] = _montar_cadastros()
+
+
+def obter_cadastro(chave: str) -> Cadastro:
+    try:
+        return CADASTROS[chave]
+    except KeyError as erro:
+        raise ValueError(f"Cadastro desconhecido: {chave!r}.") from erro
+
+
+def _dependentes(cadastro: Cadastro) -> list[tuple[Cadastro, Campo]]:
+    """Campos de outros cadastros que apontam para ``cadastro``."""
+    return [
+        (outro, campo)
+        for outro in CADASTROS.values()
+        for campo in outro.campos
+        if campo.tipo == "referencia" and campo.referencia == cadastro.chave
+    ]
+
+
+# ---------------------------------------------------------------------------
+# Validação e conversão de valores
+# ---------------------------------------------------------------------------
+
+
+def normalizar_codigo_cadastro(codigo: Any) -> str:
+    texto = " ".join(str(codigo or "").split()).upper()
+    if not texto:
+        raise ValueError("Informe o código.")
+    if len(texto) > TAMANHO_CODIGO:
+        raise ValueError(f"O código pode ter no máximo {TAMANHO_CODIGO} caracteres.")
+    if not _PADRAO_CODIGO.fullmatch(texto):
+        raise ValueError(
+            "O código aceita apenas letras sem acento, números, espaço "
+            "e os separadores . _ / -"
+        )
+    return texto
+
+
+def _validar_descricao(cadastro: Cadastro, valor: Any) -> str:
+    texto = " ".join(str(valor or "").split())
+    if not texto:
+        raise ValueError(f"Informe {cadastro.rotulo_descricao.lower()}.")
+    if len(texto) > TAMANHO_DESCRICAO:
+        raise ValueError(
+            f"{cadastro.rotulo_descricao} pode ter no máximo "
+            f"{TAMANHO_DESCRICAO} caracteres."
+        )
+    return texto
+
+
+def _vazio(valor: Any) -> bool:
+    return valor is None or (isinstance(valor, str) and not valor.strip())
+
+
+def _converter_decimal(campo: Campo, valor: Any) -> Decimal:
+    if isinstance(valor, bool):
+        raise ValueError(f"{campo.rotulo}: informe um número.")
+    try:
+        numero = Decimal(str(valor).strip().replace(",", "."))
+    except InvalidOperation as erro:
+        raise ValueError(f"{campo.rotulo}: informe um número.") from erro
+    if not numero.is_finite():
+        raise ValueError(f"{campo.rotulo}: informe um número.")
+    if campo.minimo is not None and numero < campo.minimo:
+        raise ValueError(f"{campo.rotulo} não pode ser menor que {campo.minimo}.")
+    if campo.maximo is not None and numero > campo.maximo:
+        raise ValueError(f"{campo.rotulo} não pode ser maior que {campo.maximo}.")
+    return numero.quantize(Decimal("0.0001"))
+
+
+def _converter_data(campo: Campo, valor: Any) -> date:
+    if isinstance(valor, datetime):
+        return valor.date()
+    if isinstance(valor, date):
+        return valor
+    try:
+        return date.fromisoformat(str(valor).strip())
+    except ValueError as erro:
+        raise ValueError(f"{campo.rotulo}: use o formato AAAA-MM-DD.") from erro
+
+
+def _converter_hora(campo: Campo, valor: Any) -> time:
+    if isinstance(valor, time):
+        return valor.replace(second=0, microsecond=0, tzinfo=None)
+    try:
+        return time.fromisoformat(str(valor).strip()).replace(second=0, microsecond=0)
+    except ValueError as erro:
+        raise ValueError(f"{campo.rotulo}: use o formato HH:MM.") from erro
+
+
+def _converter_valor(conexao: Any, campo: Campo, valor: Any) -> Any:
+    if campo.tipo == "booleano":
+        if valor is None:
+            return False
+        if not isinstance(valor, bool):
+            raise ValueError(f"{campo.rotulo}: informe Sim ou Não.")
+        return valor
+    if _vazio(valor):
+        if campo.obrigatorio:
+            raise ValueError(f"Informe {campo.rotulo.lower()}.")
+        return None
+    if campo.tipo == "texto":
+        texto = " ".join(str(valor).split())
+        if len(texto) > campo.tamanho_maximo:
+            raise ValueError(
+                f"{campo.rotulo} pode ter no máximo {campo.tamanho_maximo} caracteres."
+            )
+        return texto
+    if campo.tipo == "opcao":
+        texto = " ".join(str(valor).split()).upper()
+        if texto not in campo.opcoes:
+            raise ValueError(
+                f"{campo.rotulo} inválido. Opções: {', '.join(campo.opcoes)}."
+            )
+        return texto
+    if campo.tipo == "decimal":
+        return _converter_decimal(campo, valor)
+    if campo.tipo == "data":
+        return _converter_data(campo, valor)
+    if campo.tipo == "hora":
+        return _converter_hora(campo, valor)
+    if campo.tipo == "referencia":
+        return _validar_referencia(conexao, campo, valor)
+    raise ValueError(f"Tipo de campo não suportado: {campo.tipo!r}.")
+
+
+def _validar_referencia(conexao: Any, campo: Campo, valor: Any) -> int:
+    try:
+        registro_id = int(valor)
+    except (TypeError, ValueError) as erro:
+        raise ValueError(f"{campo.rotulo}: seleção inválida.") from erro
+    alvo = obter_cadastro(campo.referencia)
+    linha = conexao.execute(
+        select(alvo.tabela.c.ativo).where(alvo.tabela.c.id == registro_id)
+    ).first()
+    if linha is None:
+        raise ValueError(f"{campo.rotulo}: registro não encontrado.")
+    if not linha.ativo:
+        raise ValueError(f"{campo.rotulo}: o registro selecionado está inativo.")
+    return registro_id
+
+
+def _validar_regras_do_registro(cadastro: Cadastro, valores: Mapping[str, Any]) -> None:
+    if cadastro.chave == "turnos" and valores.get("hora_inicio") == valores.get(
+        "hora_fim"
+    ):
+        raise ValueError("O início e o fim do turno não podem ser iguais.")
+
+
+# ---------------------------------------------------------------------------
+# Apresentação e auditoria
+# ---------------------------------------------------------------------------
+
+
+def _campo_visivel(campo: Campo, usuario: Mapping[str, Any]) -> bool:
+    return campo.permissao is None or tem_permissao(usuario, campo.permissao)
+
+
+def _exigir_campo_permitido(campo: Campo, usuario: Mapping[str, Any]) -> None:
+    if not _campo_visivel(campo, usuario):
+        raise PermissionError(
+            f"Seu perfil não tem permissão para alterar {campo.rotulo.lower()}."
+        )
+
+
+def _codigo_referenciado(conexao: Any, campo: Campo, registro_id: Any) -> str:
+    if registro_id is None:
+        return ""
+    alvo = obter_cadastro(campo.referencia)
+    codigo = conexao.execute(
+        select(alvo.tabela.c.codigo).where(alvo.tabela.c.id == registro_id)
+    ).scalar_one_or_none()
+    return codigo or f"#{registro_id}"
+
+
+def _texto_auditoria(conexao: Any, campo: Campo | None, valor: Any) -> str:
+    if valor is None:
+        return ""
+    if campo is not None and campo.tipo == "referencia":
+        return _codigo_referenciado(conexao, campo, valor)
+    if isinstance(valor, bool):
+        return "Sim" if valor else "Não"
+    if isinstance(valor, Decimal):
+        return format(valor.normalize(), "f")
+    if isinstance(valor, time):
+        return valor.strftime("%H:%M")
+    if isinstance(valor, date):
+        return valor.isoformat()
+    return str(valor)
+
+
+def _auditar(
+    conexao: Any,
+    cadastro: Cadastro,
+    usuario: str,
+    codigo: str,
+    campo: str,
+    antigo: str,
+    novo: str,
+    tipo: str,
+    motivo: str = "",
+) -> None:
+    registrar_alteracao_conexao(
+        conexao,
+        usuario=usuario,
+        modulo=MODULO_CADASTROS,
+        entidade_tipo=cadastro.entidade,
+        entidade_id=codigo,
+        campo=campo,
+        valor_antigo=antigo,
+        valor_novo=novo,
+        tipo_alteracao=tipo,
+        motivo=motivo,
+    )
+
+
+def _registro_publico(
+    cadastro: Cadastro, linha: Mapping[str, Any], usuario: Mapping[str, Any]
+) -> dict[str, Any]:
+    registro = dict(linha)
+    registro.pop("codigo_chave", None)
+    for campo in cadastro.campos:
+        if not _campo_visivel(campo, usuario):
+            registro.pop(campo.nome, None)
+    return registro
+
+
+def _buscar_linha(conexao: Any, cadastro: Cadastro, registro_id: Any):
+    linha = conexao.execute(
+        select(cadastro.tabela).where(cadastro.tabela.c.id == int(registro_id))
+    ).mappings().first()
+    if linha is None:
+        raise ValueError(f"Registro não encontrado em {cadastro.rotulo}.")
+    return linha
+
+
+# ---------------------------------------------------------------------------
+# Leitura
+# ---------------------------------------------------------------------------
+
+
+def listar_registros(
+    chave: str,
+    usuario: str,
+    *,
+    incluir_inativos: bool = False,
+    busca: str = "",
+    database_url: str | None = None,
+) -> list[dict[str, Any]]:
+    cadastro = obter_cadastro(chave)
+    tabela = cadastro.tabela
+    inicializar_esquema(database_url)
+    consulta = select(tabela).order_by(tabela.c.codigo)
+    if not incluir_inativos:
+        consulta = consulta.where(tabela.c.ativo.is_(True))
+    termo = " ".join(str(busca or "").split())
+    if termo:
+        padrao = f"%{termo}%"
+        consulta = consulta.where(
+            or_(tabela.c.codigo.ilike(padrao), tabela.c.descricao.ilike(padrao))
+        )
+    with obter_engine(database_url).connect() as conexao:
+        ator = exigir_permissao(conexao, usuario, PERMISSAO_VER)
+        return [
+            _registro_publico(cadastro, linha, ator)
+            for linha in conexao.execute(consulta).mappings()
+        ]
+
+
+def obter_registro(
+    chave: str,
+    registro_id: int,
+    usuario: str,
+    database_url: str | None = None,
+) -> dict[str, Any]:
+    cadastro = obter_cadastro(chave)
+    inicializar_esquema(database_url)
+    with obter_engine(database_url).connect() as conexao:
+        ator = exigir_permissao(conexao, usuario, PERMISSAO_VER)
+        return _registro_publico(
+            cadastro, _buscar_linha(conexao, cadastro, registro_id), ator
+        )
+
+
+def opcoes_referencia(
+    chave: str,
+    usuario: str,
+    *,
+    incluir_inativos: bool = False,
+    database_url: str | None = None,
+) -> dict[int, str]:
+    """``{id: "CÓDIGO — descrição"}`` para preencher listas de seleção."""
+    return {
+        registro["id"]: f"{registro['codigo']} — {registro['descricao']}"
+        for registro in listar_registros(
+            chave,
+            usuario,
+            incluir_inativos=incluir_inativos,
+            database_url=database_url,
+        )
+    }
+
+
+# ---------------------------------------------------------------------------
+# Escrita
+# ---------------------------------------------------------------------------
+
+
+def _codigo_em_uso(conexao: Any, cadastro: Cadastro, codigo: str) -> bool:
+    return (
+        conexao.execute(
+            select(cadastro.tabela.c.id).where(
+                cadastro.tabela.c.codigo_chave == normalizar_codigo(codigo)
+            )
+        ).first()
+        is not None
+    )
+
+
+def criar_registro(
+    chave: str,
+    dados: Mapping[str, Any],
+    usuario: str,
+    database_url: str | None = None,
+) -> int:
+    cadastro = obter_cadastro(chave)
+    conhecidos = {"codigo", "descricao", *(campo.nome for campo in cadastro.campos)}
+    desconhecidos = set(dados) - conhecidos
+    if desconhecidos:
+        raise ValueError(
+            f"Campos desconhecidos em {cadastro.rotulo}: "
+            f"{', '.join(sorted(desconhecidos))}."
+        )
+    codigo = normalizar_codigo_cadastro(dados.get("codigo"))
+    descricao = _validar_descricao(cadastro, dados.get("descricao"))
+    inicializar_esquema(database_url)
+    try:
+        with obter_engine(database_url).begin() as conexao:
+            ator = exigir_permissao(conexao, usuario, PERMISSAO_EDITAR)
+            valores: dict[str, Any] = {}
+            for campo in cadastro.campos:
+                if campo.nome in dados and not _vazio(dados[campo.nome]):
+                    _exigir_campo_permitido(campo, ator)
+                padrao = False if campo.tipo == "booleano" else None
+                valores[campo.nome] = _converter_valor(
+                    conexao, campo, dados.get(campo.nome, padrao)
+                )
+            _validar_regras_do_registro(cadastro, valores)
+            if _codigo_em_uso(conexao, cadastro, codigo):
+                raise ValueError(
+                    f"Já existe um registro com o código {codigo} em "
+                    f"{cadastro.rotulo} (ativo ou inativo)."
+                )
+            agora = agora_utc()
+            registro_id = conexao.execute(
+                insert(cadastro.tabela).values(
+                    codigo=codigo,
+                    codigo_chave=normalizar_codigo(codigo),
+                    descricao=descricao,
+                    ativo=True,
+                    criado_em=agora,
+                    criado_por=ator["email"],
+                    atualizado_em=agora,
+                    atualizado_por=ator["email"],
+                    **valores,
+                )
+            ).inserted_primary_key[0]
+            _auditar(
+                conexao, cadastro, ator["email"], codigo,
+                cadastro.rotulo_descricao, "", descricao, "CRIAÇÃO",
+            )
+            for campo in cadastro.campos:
+                texto = _texto_auditoria(conexao, campo, valores[campo.nome])
+                if texto and not (campo.tipo == "booleano" and not valores[campo.nome]):
+                    _auditar(
+                        conexao, cadastro, ator["email"], codigo,
+                        campo.rotulo, "", texto, "CRIAÇÃO",
+                    )
+    except IntegrityError as erro:
+        # Corrida com outro usuário criando o mesmo código.
+        raise ValueError(
+            f"Já existe um registro com o código {codigo} em {cadastro.rotulo}."
+        ) from erro
+    return int(registro_id)
+
+
+def atualizar_registro(
+    chave: str,
+    registro_id: int,
+    alteracoes: Mapping[str, Any],
+    usuario: str,
+    *,
+    motivo: str,
+    database_url: str | None = None,
+) -> int:
+    """Atualiza descrição e campos específicos. Retorna quantos campos mudaram.
+
+    Código e situação (ativo) não são alterados aqui.
+    """
+    cadastro = obter_cadastro(chave)
+    if "codigo" in alteracoes:
+        raise ValueError(
+            "O código não pode ser alterado. Cadastre um novo registro e "
+            "desative o antigo."
+        )
+    editaveis = {"descricao", *(campo.nome for campo in cadastro.campos)}
+    invalidos = set(alteracoes) - editaveis
+    if invalidos:
+        raise ValueError(
+            f"Campos não editáveis em {cadastro.rotulo}: "
+            f"{', '.join(sorted(invalidos))}."
+        )
+    inicializar_esquema(database_url)
+    with obter_engine(database_url).begin() as conexao:
+        ator = exigir_permissao(conexao, usuario, PERMISSAO_EDITAR)
+        atual = _buscar_linha(conexao, cadastro, registro_id)
+        if not atual["ativo"]:
+            raise ValueError("Reative o registro antes de editá-lo.")
+        mudancas: dict[str, Any] = {}
+        if "descricao" in alteracoes:
+            descricao = _validar_descricao(cadastro, alteracoes["descricao"])
+            if descricao != atual["descricao"]:
+                mudancas["descricao"] = descricao
+        for campo in cadastro.campos:
+            if campo.nome not in alteracoes:
+                continue
+            _exigir_campo_permitido(campo, ator)
+            antigo = atual[campo.nome]
+            if (
+                campo.tipo == "referencia"
+                and alteracoes[campo.nome] is not None
+                and str(alteracoes[campo.nome]).strip() == str(antigo)
+            ):
+                # Manter a referência atual é permitido mesmo se ela ficou inativa.
+                continue
+            novo = _converter_valor(conexao, campo, alteracoes[campo.nome])
+            if campo.tipo == "decimal" and antigo is not None:
+                antigo = Decimal(str(antigo)).quantize(Decimal("0.0001"))
+            if novo != antigo:
+                mudancas[campo.nome] = novo
+        if not mudancas:
+            return 0
+        motivo = validar_motivo(motivo)
+        _validar_regras_do_registro(cadastro, {**dict(atual), **mudancas})
+        conexao.execute(
+            update(cadastro.tabela)
+            .where(cadastro.tabela.c.id == atual["id"])
+            .values(
+                **mudancas,
+                atualizado_em=agora_utc(),
+                atualizado_por=ator["email"],
+            )
+        )
+        for nome, novo in mudancas.items():
+            campo = None if nome == "descricao" else cadastro.campo(nome)
+            _auditar(
+                conexao,
+                cadastro,
+                ator["email"],
+                atual["codigo"],
+                cadastro.rotulo_descricao if campo is None else campo.rotulo,
+                _texto_auditoria(conexao, campo, atual[nome]),
+                _texto_auditoria(conexao, campo, novo),
+                "EDIÇÃO",
+                motivo,
+            )
+    return len(mudancas)
+
+
+def _dependentes_ativos(conexao: Any, cadastro: Cadastro, registro_id: int) -> list[str]:
+    encontrados = []
+    for outro, campo in _dependentes(cadastro):
+        quantidade = conexao.execute(
+            select(func.count())
+            .select_from(outro.tabela)
+            .where(
+                outro.tabela.c[campo.nome] == registro_id,
+                outro.tabela.c.ativo.is_(True),
+            )
+        ).scalar_one()
+        if quantidade:
+            encontrados.append(f"{quantidade} em {outro.rotulo}")
+    return encontrados
+
+
+def _pais_inativos(conexao: Any, cadastro: Cadastro, linha: Mapping[str, Any]) -> list[str]:
+    inativos = []
+    for campo in cadastro.campos:
+        if campo.tipo != "referencia" or linha[campo.nome] is None:
+            continue
+        alvo = obter_cadastro(campo.referencia)
+        pai = conexao.execute(
+            select(alvo.tabela.c.codigo, alvo.tabela.c.ativo).where(
+                alvo.tabela.c.id == linha[campo.nome]
+            )
+        ).first()
+        if pai is not None and not pai.ativo:
+            inativos.append(f"{campo.rotulo} {pai.codigo}")
+    return inativos
+
+
+def desativar_registro(
+    chave: str,
+    registro_id: int,
+    usuario: str,
+    *,
+    motivo: str,
+    database_url: str | None = None,
+) -> None:
+    cadastro = obter_cadastro(chave)
+    motivo = validar_motivo(motivo)
+    inicializar_esquema(database_url)
+    with obter_engine(database_url).begin() as conexao:
+        ator = exigir_permissao(conexao, usuario, PERMISSAO_EDITAR)
+        atual = _buscar_linha(conexao, cadastro, registro_id)
+        if not atual["ativo"]:
+            raise ValueError("O registro já está inativo.")
+        dependentes = _dependentes_ativos(conexao, cadastro, atual["id"])
+        if dependentes:
+            raise ValueError(
+                f"Não é possível desativar {atual['codigo']}: há registros "
+                f"ativos que dependem dele ({'; '.join(dependentes)}). "
+                f"Desative-os primeiro."
+            )
+        agora = agora_utc()
+        conexao.execute(
+            update(cadastro.tabela)
+            .where(cadastro.tabela.c.id == atual["id"])
+            .values(
+                ativo=False,
+                desativado_em=agora,
+                desativado_por=ator["email"],
+                motivo_desativacao=motivo,
+                atualizado_em=agora,
+                atualizado_por=ator["email"],
+            )
+        )
+        _auditar(
+            conexao, cadastro, ator["email"], atual["codigo"],
+            "Situação", "Ativo", "Inativo", TIPO_DESATIVACAO, motivo,
+        )
+
+
+def reativar_registro(
+    chave: str,
+    registro_id: int,
+    usuario: str,
+    *,
+    motivo: str,
+    database_url: str | None = None,
+) -> None:
+    cadastro = obter_cadastro(chave)
+    motivo = validar_motivo(motivo)
+    inicializar_esquema(database_url)
+    with obter_engine(database_url).begin() as conexao:
+        ator = exigir_permissao(conexao, usuario, PERMISSAO_EDITAR)
+        atual = _buscar_linha(conexao, cadastro, registro_id)
+        if atual["ativo"]:
+            raise ValueError("O registro já está ativo.")
+        pais = _pais_inativos(conexao, cadastro, atual)
+        if pais:
+            raise ValueError(
+                f"Não é possível reativar {atual['codigo']}: "
+                f"{', '.join(pais)} está inativo. Reative-o primeiro."
+            )
+        conexao.execute(
+            update(cadastro.tabela)
+            .where(cadastro.tabela.c.id == atual["id"])
+            .values(
+                ativo=True,
+                desativado_em=None,
+                desativado_por=None,
+                motivo_desativacao=None,
+                atualizado_em=agora_utc(),
+                atualizado_por=ator["email"],
+            )
+        )
+        _auditar(
+            conexao, cadastro, ator["email"], atual["codigo"],
+            "Situação", "Inativo", "Ativo", TIPO_REATIVACAO, motivo,
+        )
+
+
+def cadastros_disponiveis() -> Iterable[Cadastro]:
+    return CADASTROS.values()
+
+
+__all__ = [
+    "CADASTROS",
+    "CATEGORIAS_6M",
+    "COLUNAS_DE_CONTROLE",
+    "CRITICIDADES_DEFEITO",
+    "Cadastro",
+    "Campo",
+    "FASES_PROJETO",
+    "PERMISSAO_CUSTOS",
+    "PERMISSAO_EDITAR",
+    "PERMISSAO_VER",
+    "TIPOS_POSTO",
+    "TIPO_DESATIVACAO",
+    "TIPO_REATIVACAO",
+    "atualizar_registro",
+    "cadastros_disponiveis",
+    "criar_registro",
+    "desativar_registro",
+    "listar_registros",
+    "normalizar_codigo_cadastro",
+    "obter_cadastro",
+    "obter_registro",
+    "opcoes_referencia",
+    "reativar_registro",
+]
