@@ -28,34 +28,7 @@ from core.time_utils import APPLICATION_TIMEZONE, agora_utc
 from core.pagination import validar_paginacao
 from core.text_utils import normalizar_codigo
 
-# Usuários/RBAC agora vivem em core.auth. Os nomes abaixo continuam
-# reexportados por compatibilidade com imports existentes (removidos na etapa 6).
-from core.auth import (  # noqa: F401
-    PAPEIS_AUDITORIA,
-    PERFIS_USUARIO,
-    STATUS_USUARIO,
-    administrador_configurado,
-    alterar_perfil_usuario,
-    aprovar_solicitacao,
-    autenticar_usuario,
-    criar_usuario,
-    desativar_usuario,
-    exigir_perfil,
-    exigir_permissao,
-    listar_usuarios,
-    listar_usuarios_para_responsaveis,
-    migrar_administrador_sqlite,
-    normalizar_email,
-    perfil_autorizado,
-    provisionar_administrador,
-    reativar_usuario,
-    recuperar_primeiro_administrador,
-    redefinir_senha_administrador,
-    rejeitar_solicitacao,
-    usuario_ativo,
-    usuarios,
-    validar_email,
-)
+from core.auth import exigir_permissao
 from database.audit_store import (
     ENTIDADE_EQUIPAMENTO,
     MODULO_CALIBRACAO,
@@ -65,19 +38,7 @@ from database.audit_store import (
     registrar_alteracao_conexao,
     registrar_evento_conexao,
 )
-from database.engine import (  # noqa: F401
-    DATABASE_PATH,
-    DATABASE_URL_SECRET,
-    LEGACY_DATABASE_PATH,
-    REQUIRE_SHARED_DATABASE_SECRET,
-    engine_para_url,
-    inicializar_esquema,
-    metadata,
-    migrar_banco_local,
-    obter_engine,
-    url_configurada,
-)
-
+from database.engine import inicializar_esquema, metadata, obter_engine
 
 logger = logging.getLogger(__name__)
 
@@ -137,23 +98,8 @@ Index(
     equipamentos.c.status_calibracao,
 )
 
-# Aliases mantidos por compatibilidade com imports existentes; serão
-# removidos na etapa final da unificação (imports passam a usar database.engine).
-_url_configurada = url_configurada
-_migrar_banco_local = migrar_banco_local
-_engine_para_url = engine_para_url
-_engine = obter_engine
-_agora = agora_utc
-
-
 def inicializar_banco(database_url: str | None = None) -> None:
     inicializar_esquema(database_url)
-
-
-# Aliases de compatibilidade para nomes que migraram para core.auth /
-# database.audit_store; removidos na etapa 6.
-_normalizar_email = normalizar_email
-_validar_email = validar_email
 
 
 def _registrar_evento(
@@ -193,7 +139,6 @@ def _registrar_alteracao(
         valor_novo=valor_novo,
         tipo_alteracao=tipo_alteracao,
     )
-_exigir_perfil = exigir_perfil
 
 
 def registrar_evento(
@@ -205,7 +150,7 @@ def registrar_evento(
 ) -> None:
     if not tipo_evento.strip() or not descricao.strip():
         raise ValueError("Tipo e descrição do evento são obrigatórios.")
-    with _engine(database_url).begin() as conexao:
+    with obter_engine(database_url).begin() as conexao:
         actor = exigir_permissao(conexao, usuario, "eventos.registrar")
         _registrar_evento(
             conexao,
@@ -227,7 +172,7 @@ def registrar_auditoria(
 ) -> None:
     if not campo.strip() or not equipamento.strip():
         raise ValueError("Equipamento e campo são obrigatórios na auditoria.")
-    with _engine(database_url).begin() as conexao:
+    with obter_engine(database_url).begin() as conexao:
         actor = exigir_permissao(conexao, usuario, "eventos.registrar")
         _registrar_alteracao(
             conexao,
@@ -282,7 +227,7 @@ def importar_equipamentos(dataframe: pd.DataFrame, usuario: str) -> dict[str, in
     novos = 0
     atualizados = 0
     inalterados = 0
-    with _engine().begin() as conexao:
+    with obter_engine().begin() as conexao:
         actor = exigir_permissao(conexao, usuario, "calibracao.importar")
         for registro in linhas:
             codigo = registro.pop("codigo_normalizado")
@@ -295,7 +240,7 @@ def importar_equipamentos(dataframe: pd.DataFrame, usuario: str) -> dict[str, in
                 valores = {
                     "codigo_normalizado": codigo,
                     **registro,
-                    "atualizado_em": _agora(),
+                    "atualizado_em": agora_utc(),
                 }
                 conexao.execute(insert(equipamentos).values(**valores))
                 _registrar_alteracao(
@@ -328,7 +273,7 @@ def importar_equipamentos(dataframe: pd.DataFrame, usuario: str) -> dict[str, in
             conexao.execute(
                 update(equipamentos)
                 .where(equipamentos.c.codigo_normalizado == codigo)
-                .values(**registro, atualizado_em=_agora())
+                .values(**registro, atualizado_em=agora_utc())
             )
             for campo, antigo, novo in alteracoes:
                 _registrar_alteracao(
@@ -397,7 +342,7 @@ def salvar_analise_certificado(
         "resultado_json": resultado_json,
         "medicoes_json": medicoes_json,
         "usuario": "",  # preenchido com o e-mail validado dentro da transação
-        "criado_em": _agora(),
+        "criado_em": agora_utc(),
     }
 
     def registro_inalterado(registro) -> bool:
@@ -408,7 +353,7 @@ def salvar_analise_certificado(
         )
 
     try:
-        with _engine().begin() as conexao:
+        with obter_engine().begin() as conexao:
             actor = exigir_permissao(conexao, usuario, "certificados.analisar")
             valores["usuario"] = actor["email"]
             existente = conexao.execute(
@@ -434,7 +379,7 @@ def salvar_analise_certificado(
             )
             return int(chave.inserted_primary_key[0])
     except IntegrityError:
-        with _engine().begin() as conexao:
+        with obter_engine().begin() as conexao:
             existente = conexao.execute(
                 select(certificados).where(
                     certificados.c.chave_analise == chave_analise
@@ -456,7 +401,7 @@ def listar_analises_certificados(usuario: str, limite: int = 100) -> pd.DataFram
     if limite < 1:
         raise ValueError("O limite de análises deve ser maior que zero.")
     inicializar_banco()
-    with _engine().connect() as conexao:
+    with obter_engine().connect() as conexao:
         exigir_permissao(conexao, usuario, "certificados.ver")
         return pd.read_sql(
             select(
@@ -474,7 +419,7 @@ def listar_analises_certificados(usuario: str, limite: int = 100) -> pd.DataFram
 
 def carregar_analise_certificado(analise_id: int, usuario: str) -> dict[str, Any]:
     inicializar_banco()
-    with _engine().connect() as conexao:
+    with obter_engine().connect() as conexao:
         exigir_permissao(conexao, usuario, "certificados.ver")
         registro = conexao.execute(
             select(
@@ -496,7 +441,7 @@ def carregar_analise_certificado(analise_id: int, usuario: str) -> dict[str, Any
 
 def carregar_equipamentos(usuario: str) -> pd.DataFrame:
     inicializar_banco()
-    with _engine().connect() as conexao:
+    with obter_engine().connect() as conexao:
         exigir_permissao(conexao, usuario, "calibracao.ver")
         registros = pd.read_sql(
             select(
@@ -530,7 +475,7 @@ def carregar_equipamentos(usuario: str) -> pd.DataFrame:
 
 def resumir_equipamentos() -> tuple[int, int]:
     inicializar_banco()
-    with _engine().connect() as conexao:
+    with obter_engine().connect() as conexao:
         registros = pd.read_sql(
             select(equipamentos.c.proxima_calibracao),
             conexao,
@@ -552,7 +497,7 @@ def carregar_auditoria_alteracoes(
     validar_paginacao(limite, deslocamento)
     inicializar_banco()
     consulta = consulta_auditoria(modulo=MODULO_CALIBRACAO, somente_eventos=False)
-    with _engine().connect() as conexao:
+    with obter_engine().connect() as conexao:
         exigir_permissao(conexao, usuario, "auditoria.ver")
         return pd.read_sql(
             consulta.with_only_columns(
@@ -600,7 +545,7 @@ def carregar_historico_equipamento(codigo: str, usuario: str) -> pd.DataFrame:
         )
         .order_by(auditoria.c.data_hora.desc(), auditoria.c.id.desc())
     )
-    with _engine().connect() as conexao:
+    with obter_engine().connect() as conexao:
         exigir_permissao(conexao, usuario, "calibracao.ver")
         historico = pd.read_sql(consulta, conexao)
     eventos = historico["evento"].astype(bool)
@@ -618,7 +563,7 @@ def carregar_auditoria_eventos(
     validar_paginacao(limite, deslocamento)
     inicializar_banco()
     consulta = consulta_auditoria(somente_eventos=True)
-    with _engine().connect() as conexao:
+    with obter_engine().connect() as conexao:
         exigir_permissao(conexao, usuario, "auditoria.ver")
         return pd.read_sql(
             consulta.with_only_columns(
@@ -740,33 +685,21 @@ def exportar_dataframe_csv(
 
 
 __all__ = [
-    "PAPEIS_AUDITORIA",
-    "PERFIS_USUARIO",
-    "STATUS_USUARIO",
-    "aprovar_solicitacao",
-    "autenticar_usuario",
-    "alterar_perfil_usuario",
+    "COLUNAS_EQUIPAMENTO",
     "carregar_analise_certificado",
     "carregar_auditoria_alteracoes",
     "carregar_auditoria_eventos",
     "carregar_equipamentos",
     "carregar_historico_equipamento",
-    "criar_usuario",
+    "certificados",
+    "equipamentos",
     "exportar_dataframe_csv",
     "exportar_dataframe_excel",
-    "perfil_autorizado",
     "importar_equipamentos",
     "inicializar_banco",
     "listar_analises_certificados",
-    "listar_usuarios_para_responsaveis",
-    "listar_usuarios",
-    "migrar_administrador_sqlite",
-    "normalizar_codigo",
-    "provisionar_administrador",
-    "redefinir_senha_administrador",
     "registrar_auditoria",
     "registrar_evento",
-    "rejeitar_solicitacao",
+    "resumir_equipamentos",
     "salvar_analise_certificado",
-    "usuario_ativo",
 ]

@@ -2,11 +2,9 @@ import argparse
 
 from sqlalchemy.exc import SQLAlchemyError
 
-from database.calibration_store import (
-    LEGACY_DATABASE_PATH,
-    _url_configurada,
-    migrar_administrador_sqlite,
-)
+from core.auth import migrar_administrador_sqlite
+from database.engine import url_configurada
+from database.legado import LEGACY_DATABASE_PATH
 
 
 def main() -> None:
@@ -26,7 +24,7 @@ def main() -> None:
     argumentos = parser.parse_args()
 
     try:
-        database_url = _url_configurada()
+        database_url = url_configurada()
         if not database_url.startswith("postgresql+psycopg://"):
             raise SystemExit(
                 "O banco de destino precisa ser PostgreSQL. Configure a URL "

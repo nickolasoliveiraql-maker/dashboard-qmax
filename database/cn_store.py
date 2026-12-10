@@ -23,13 +23,11 @@ from sqlalchemy import (
 )
 
 from core.observability import medir_tempo
-from core.business_rules import PERFIS_SISTEMA
 from core.business_rules import status_cn as calcular_status_cn
 from core.business_rules import status_etapa as calcular_status_etapa
 from core.business_rules import tem_valor as _tem_valor
 from core.pagination import validar_paginacao
 from core.time_utils import agora_utc as _agora
-from core.time_utils import intervalo_data_utc
 from sqlalchemy.engine import Engine
 from sqlalchemy.exc import IntegrityError
 

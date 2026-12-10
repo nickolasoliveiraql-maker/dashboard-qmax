@@ -1,6 +1,6 @@
 from getpass import getpass
 
-from database.calibration_store import provisionar_administrador
+from core.auth import provisionar_administrador
 
 
 def main() -> None:

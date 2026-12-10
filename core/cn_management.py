@@ -26,6 +26,7 @@ from core.ui_feedback import (
     STATUS_CORES,
     exibir_erro_operacao,
     formatar_status,
+    mensagem_erro_operacao,
     normalizar_status_visual,
 )
 from core.auth import (
@@ -1053,8 +1054,12 @@ def _tela_cadastro(
         try:
             criar_cn(dados, etapas, usuario["email"])
         except (ValueError, SQLAlchemyError, PermissionError) as erro:
-            logger.exception("Falha ao cadastrar CN.")
-            st.error(f"Não foi possível cadastrar a CN: {erro}")
+            exibir_erro_operacao(
+                logger,
+                "Falha ao cadastrar CN.",
+                "Não foi possível cadastrar a CN",
+                erro,
+            )
         else:
             st.success("CN criada. Uma notificação de confirmação foi enviada ao responsável.")
             st.rerun()
@@ -1083,8 +1088,12 @@ def _tela_importacao(usuario: dict[str, Any], responsaveis: pd.DataFrame) -> Non
             motivo=MOTIVO_IMPORTACAO_REFERENCIAS,
         )
     except (PermissionError, SQLAlchemyError, ValueError) as erro:
-        logger.exception("Falha ao salvar listas de referência da planilha CN.")
-        st.error(f"Não foi possível salvar as listas de Família e Descrição: {erro}")
+        exibir_erro_operacao(
+            logger,
+            "Falha ao salvar listas de referência da planilha CN.",
+            "Não foi possível salvar as listas de Família e Descrição",
+            erro,
+        )
         return
     st.success(
         "Cadastros mestres atualizados no banco e disponíveis para os usuários "
@@ -1130,8 +1139,12 @@ def _tela_importacao(usuario: dict[str, Any], responsaveis: pd.DataFrame) -> Non
                     alerta["detalhe"],
                 )
         except (ValueError, SQLAlchemyError, PermissionError) as erro:
-            logger.exception("Falha ao importar planilha de CN's.")
-            st.error(f"Não foi possível importar a planilha: {erro}")
+            exibir_erro_operacao(
+                logger,
+                "Falha ao importar planilha de CN's.",
+                "Não foi possível importar a planilha",
+                erro,
+            )
         else:
             st.success(
                 f"Importação concluída: {resultado['novas']} nova(s), "
@@ -1156,8 +1169,12 @@ def _tela_backup_cns(usuario: dict[str, Any]) -> None:
         try:
             resultado = criar_backup_cns(usuario["email"])
         except (PermissionError, SQLAlchemyError) as erro:
-            logger.exception("Falha ao gerar backup da base CN.")
-            st.error(f"Não foi possível gerar o backup: {erro}")
+            exibir_erro_operacao(
+                logger,
+                "Falha ao gerar backup da base CN.",
+                "Não foi possível gerar o backup",
+                erro,
+            )
         else:
             st.success(
                 f"Backup #{resultado['id']} criado com "
@@ -1173,8 +1190,12 @@ def _tela_backup_cns(usuario: dict[str, Any]) -> None:
     try:
         backups = listar_backups_cns(usuario["email"])
     except (PermissionError, SQLAlchemyError) as erro:
-        logger.exception("Falha ao listar backups CN.")
-        st.error(f"Não foi possível listar os backups: {erro}")
+        exibir_erro_operacao(
+            logger,
+            "Falha ao listar backups CN.",
+            "Não foi possível listar os backups",
+            erro,
+        )
         return
     if backups.empty:
         st.info("Ainda não há backups de CN.")
@@ -1190,8 +1211,12 @@ def _tela_backup_cns(usuario: dict[str, Any]) -> None:
     try:
         conteudo = baixar_backup_cns(backup_id, usuario["email"])
     except (PermissionError, SQLAlchemyError, ValueError) as erro:
-        logger.exception("Falha ao carregar backup CN para download.")
-        st.error(f"Não foi possível carregar o backup: {erro}")
+        exibir_erro_operacao(
+            logger,
+            "Falha ao carregar backup CN para download.",
+            "Não foi possível carregar o backup",
+            erro,
+        )
     else:
         st.download_button(
             "Baixar backup selecionado",
@@ -1321,10 +1346,11 @@ def _tela_reimportar_base_cns(
                     alerta["detalhe"],
                 )
         except (ValueError, SQLAlchemyError, PermissionError) as erro:
-            logger.exception("Falha ao reimportar a base CN.")
-            st.error(
-                "A reimportação falhou. A transação manteve a base CN anterior: "
-                f"{erro}"
+            exibir_erro_operacao(
+                logger,
+                "Falha ao reimportar a base CN.",
+                "A reimportação falhou e a base CN anterior foi mantida",
+                erro,
             )
         else:
             st.success(
@@ -1544,7 +1570,7 @@ def _render_detalhe_cn(
                         logger.exception(
                             "Falha ao confirmar recebimento da etapa da CN."
                         )
-                        st.error(f"Não foi possível confirmar o recebimento: {erro}")
+                        st.error(mensagem_erro_operacao("Não foi possível confirmar o recebimento", erro))
                     else:
                         st.rerun()
                 else:
@@ -1618,8 +1644,12 @@ def _render_detalhe_cn(
                         motivo=motivo_etapa,
                     )
                 except (ValueError, SQLAlchemyError, PermissionError) as erro:
-                    logger.exception("Falha ao atualizar etapa da CN.")
-                    st.error(f"Não foi possível atualizar a etapa: {erro}")
+                    exibir_erro_operacao(
+                        logger,
+                        "Falha ao atualizar etapa da CN.",
+                        "Não foi possível atualizar a etapa",
+                        erro,
+                    )
                 else:
                     st.success("Etapa atualizada.")
                     st.rerun()
@@ -1709,8 +1739,12 @@ def _render_detalhe_cn(
                         motivo=motivo_dados,
                     )
                 except (ValueError, SQLAlchemyError, PermissionError) as erro:
-                    logger.exception("Falha ao editar dados gerais da CN.")
-                    st.error(f"Não foi possível atualizar a CN: {erro}")
+                    exibir_erro_operacao(
+                        logger,
+                        "Falha ao editar dados gerais da CN.",
+                        "Não foi possível atualizar a CN",
+                        erro,
+                    )
                 else:
                     st.success("Dados da CN atualizados.")
                     st.rerun()
@@ -1966,8 +2000,12 @@ def _tela_notificacoes(usuario: dict[str, Any]) -> None:
                         usuario["email"],
                     )
                 except (SQLAlchemyError, PermissionError) as erro:
-                    logger.exception("Falha ao marcar notificação como lida.")
-                    st.error(f"Não foi possível atualizar a notificação: {erro}")
+                    exibir_erro_operacao(
+                        logger,
+                        "Falha ao marcar notificação como lida.",
+                        "Não foi possível atualizar a notificação",
+                        erro,
+                    )
                 else:
                     st.rerun()
     exibir_controles_paginacao(chave_paginacao, tem_proxima)
@@ -1979,8 +2017,12 @@ def _tela_responsaveis_administracao(usuario: dict[str, Any]) -> None:
         responsaveis = listar_responsaveis_administracao(usuario["email"])
         usuarios = listar_usuarios(usuario["email"], "ATIVO")
     except (SQLAlchemyError, PermissionError) as erro:
-        logger.exception("Falha ao carregar administração de responsáveis CN.")
-        st.error(f"Não foi possível carregar os responsáveis: {erro}")
+        exibir_erro_operacao(
+            logger,
+            "Falha ao carregar administração de responsáveis CN.",
+            "Não foi possível carregar os responsáveis",
+            erro,
+        )
         return
 
     opcoes = {"Novo responsável": None}
@@ -2037,8 +2079,12 @@ def _tela_responsaveis_administracao(usuario: dict[str, Any]) -> None:
                 motivo=motivo_responsavel,
             )
         except (ValueError, PermissionError, SQLAlchemyError) as erro:
-            logger.exception("Falha ao salvar responsável pela Administração CN's.")
-            st.error(f"Não foi possível salvar o responsável: {erro}")
+            exibir_erro_operacao(
+                logger,
+                "Falha ao salvar responsável pela Administração CN's.",
+                "Não foi possível salvar o responsável",
+                erro,
+            )
         else:
             st.success("Responsável atualizado.")
             st.rerun()
@@ -2062,8 +2108,12 @@ def _tela_cadastros_mestres(usuario: dict[str, Any]) -> None:
     try:
         referencias = carregar_referencias_cns()
     except SQLAlchemyError as erro:
-        logger.exception("Falha ao carregar os cadastros mestres de CN.")
-        st.error(f"Não foi possível carregar os cadastros mestres: {erro}")
+        exibir_erro_operacao(
+            logger,
+            "Falha ao carregar os cadastros mestres de CN.",
+            "Não foi possível carregar os cadastros mestres",
+            erro,
+        )
         return
 
     if usuario["perfil"] in PAPEIS_AUDITORIA:
@@ -2111,8 +2161,12 @@ def _tela_cadastros_mestres(usuario: dict[str, Any]) -> None:
                     motivo=motivo_cadastros,
                 )
             except (PermissionError, SQLAlchemyError, ValueError) as erro:
-                logger.exception("Falha ao salvar os cadastros mestres de CN.")
-                st.error(f"Não foi possível salvar os cadastros mestres: {erro}")
+                exibir_erro_operacao(
+                    logger,
+                    "Falha ao salvar os cadastros mestres de CN.",
+                    "Não foi possível salvar os cadastros mestres",
+                    erro,
+                )
             else:
                 st.success("Cadastros mestres salvos no banco de dados.")
                 st.rerun()
@@ -2154,8 +2208,12 @@ def render_administracao_cadastros_mestres(usuario: dict[str, Any]) -> None:
         try:
             responsaveis = carregar_responsaveis()
         except SQLAlchemyError as erro:
-            logger.exception("Falha ao consultar os responsáveis cadastrados.")
-            st.error(f"Não foi possível carregar os responsáveis: {erro}")
+            exibir_erro_operacao(
+                logger,
+                "Falha ao consultar os responsáveis cadastrados.",
+                "Não foi possível carregar os responsáveis",
+                erro,
+            )
         else:
             st.dataframe(
                 responsaveis.rename(
@@ -2181,8 +2239,12 @@ def _tela_notificacoes_administracao(usuario: dict[str, Any]) -> None:
             deslocamento=deslocamento,
         )
     except (PermissionError, SQLAlchemyError) as erro:
-        logger.exception("Falha ao carregar notificações na Administração CN's.")
-        st.error(f"Não foi possível carregar as notificações: {erro}")
+        exibir_erro_operacao(
+            logger,
+            "Falha ao carregar notificações na Administração CN's.",
+            "Não foi possível carregar as notificações",
+            erro,
+        )
         return
     notificacoes, tem_proxima = separar_pagina(notificacoes)
     if notificacoes.empty:
@@ -2429,8 +2491,12 @@ def _tela_administracao_cns(usuario: dict[str, Any]) -> None:
             else pd.DataFrame()
         )
     except SQLAlchemyError as erro:
-        logger.exception("Falha ao carregar dados da Administração CN's.")
-        st.error(f"Não foi possível carregar os dados necessários: {erro}")
+        exibir_erro_operacao(
+            logger,
+            "Falha ao carregar dados da Administração CN's.",
+            "Não foi possível carregar os dados necessários",
+            erro,
+        )
         return
 
     if menu == "Gerenciar CNs":
@@ -2464,8 +2530,12 @@ def _processar_escalonamentos_periodicamente() -> None:
     try:
         notificacoes_criadas = processar_notificacoes_cns()
     except SQLAlchemyError as erro:
-        logger.exception("Falha ao processar escalonamentos de CN.")
-        st.error(f"Não foi possível processar os lembretes das CNs: {erro}")
+        exibir_erro_operacao(
+            logger,
+            "Falha ao processar escalonamentos de CN.",
+            "Não foi possível processar os lembretes das CNs",
+            erro,
+        )
     else:
         if notificacoes_criadas:
             st.toast(
@@ -2553,8 +2623,12 @@ def render_gestao_cns(usuario: dict[str, Any]) -> None:
             else {"linhas": []}
         )
     except SQLAlchemyError as erro:
-        logger.exception("Falha ao carregar os dados da Gestão de CN's.")
-        st.error(f"Não foi possível carregar os dados necessários: {erro}")
+        exibir_erro_operacao(
+            logger,
+            "Falha ao carregar os dados da Gestão de CN's.",
+            "Não foi possível carregar os dados necessários",
+            erro,
+        )
         return
 
     if precisa_responsaveis:

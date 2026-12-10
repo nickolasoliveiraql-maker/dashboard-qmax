@@ -2,7 +2,7 @@ from getpass import getpass
 
 from sqlalchemy.exc import SQLAlchemyError
 
-from database.calibration_store import redefinir_senha_administrador
+from core.auth import redefinir_senha_administrador
 
 
 def main() -> None:

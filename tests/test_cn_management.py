@@ -25,14 +25,16 @@ from core.cn_management import (
     analisar_planilha_cns,
 )
 from core.time_utils import converter_para_horario_local
-from database.calibration_store import (
-    DATABASE_URL_SECRET,
-    REQUIRE_SHARED_DATABASE_SECRET,
-    _engine_para_url,
-    autenticar_usuario,
+from core.auth import (
     aprovar_solicitacao,
+    autenticar_usuario,
     criar_usuario,
     provisionar_administrador,
+)
+from database.engine import (
+    DATABASE_URL_SECRET,
+    REQUIRE_SHARED_DATABASE_SECRET,
+    engine_para_url as _engine_para_url,
 )
 from database.audit_store import auditoria
 from database.cn_store import (
@@ -54,7 +56,6 @@ from database.cn_store import (
     confirmar_recebimento,
     confirmar_recebimento_etapa,
     criar_cn,
-    criar_backup_cns,
     data_para_iso,
     arquivar_cn,
     arquivar_cns_importadas,
@@ -74,7 +75,7 @@ from database.cn_store import (
     resumir_cns,
     sincronizar_status_cns,
 )
-from database.calibration_store import _engine
+from database.engine import obter_engine as _engine
 
 
 def criar_planilha_cns(valor_etapa: object = datetime(2026, 10, 18)) -> bytes:

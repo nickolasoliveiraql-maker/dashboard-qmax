@@ -17,7 +17,6 @@ from functools import lru_cache
 import logging
 from pathlib import Path
 import re
-import sqlite3
 from typing import Any, Mapping
 
 import bcrypt
@@ -46,6 +45,7 @@ from database.audit_store import (
     registrar_evento_conexao,
 )
 from database.engine import inicializar_esquema, metadata, obter_engine
+from database.legado import ler_administrador
 
 
 logger = logging.getLogger(__name__)
@@ -337,33 +337,7 @@ def migrar_administrador_sqlite(
     database_url: str | None = None,
 ) -> None:
     email = validar_email(email)
-    origem = Path(caminho_origem).expanduser()
-    if not origem.is_file():
-        raise FileNotFoundError(f"Banco SQLite de origem não encontrado: {origem}")
-
-    banco_origem = sqlite3.connect(str(origem.resolve()))
-    try:
-        banco_origem.row_factory = sqlite3.Row
-        banco_origem.execute("PRAGMA query_only = ON")
-        tabela = banco_origem.execute(
-            "SELECT 1 FROM sqlite_master "
-            "WHERE type = 'table' AND name = 'cal_usuarios'"
-        ).fetchone()
-        if tabela is None:
-            raise ValueError(
-                "O banco de origem não contém usuários da Gestão de Calibração."
-            )
-        usuario_origem = banco_origem.execute(
-            "SELECT nome, email, senha_hash, perfil, status, criado_em, "
-            "aprovado_por, aprovado_em FROM cal_usuarios "
-            "WHERE email = ? COLLATE NOCASE",
-            (email,),
-        ).fetchone()
-    except sqlite3.Error as erro:
-        logger.exception("Falha ao ler o administrador do banco SQLite de origem.")
-        raise OSError("Não foi possível ler o banco SQLite de origem.") from erro
-    finally:
-        banco_origem.close()
+    usuario_origem = ler_administrador(caminho_origem, email)
 
     if usuario_origem is None:
         raise ValueError(

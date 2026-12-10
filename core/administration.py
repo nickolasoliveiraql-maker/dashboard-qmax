@@ -2,7 +2,6 @@ import logging
 from datetime import date
 from typing import Any
 
-import pandas as pd
 import streamlit as st
 from sqlalchemy.exc import SQLAlchemyError
 
@@ -88,8 +87,12 @@ def _gerar_tela_solicitacoes_acesso(usuario: dict[str, Any]) -> None:
                 st.success("Solicitação rejeitada.")
                 st.rerun()
     except (SQLAlchemyError, ValueError, PermissionError) as erro:
-        logger.exception("Falha ao administrar solicitações de acesso.")
-        st.error(f"Não foi possível concluir a operação de solicitações: {erro}")
+        exibir_erro_operacao(
+            logger,
+            "Falha ao administrar solicitações de acesso.",
+            "Não foi possível concluir a operação de solicitações",
+            erro,
+        )
 
 
 def _motivo_valido(motivo: str) -> bool:
@@ -117,8 +120,12 @@ def _gerar_tela_usuarios(usuario: dict[str, Any]) -> None:
         ativos = listar_usuarios(usuario["email"], "ATIVO")
         inativos = listar_usuarios(usuario["email"], "INATIVO")
     except (SQLAlchemyError, ValueError, PermissionError) as erro:
-        logger.exception("Falha ao consultar usuários.")
-        st.error(f"Não foi possível carregar os usuários: {erro}")
+        exibir_erro_operacao(
+            logger,
+            "Falha ao consultar usuários.",
+            "Não foi possível carregar os usuários",
+            erro,
+        )
         return
 
     if ativos.empty:
@@ -158,8 +165,12 @@ def _gerar_tela_usuarios(usuario: dict[str, Any]) -> None:
                     try:
                         desativar_usuario(opcoes[escolha], usuario["email"], motivo)
                     except (SQLAlchemyError, ValueError, PermissionError) as erro:
-                        logger.exception("Falha ao desativar usuário.")
-                        st.error(f"Não foi possível desativar o usuário: {erro}")
+                        exibir_erro_operacao(
+                            logger,
+                            "Falha ao desativar usuário.",
+                            "Não foi possível desativar o usuário",
+                            erro,
+                        )
                     else:
                         st.success("Acesso desativado.")
                         st.rerun()
@@ -196,8 +207,12 @@ def _gerar_tela_usuarios(usuario: dict[str, Any]) -> None:
                         motivo_reativar,
                     )
                 except (SQLAlchemyError, ValueError, PermissionError) as erro:
-                    logger.exception("Falha ao reativar usuário.")
-                    st.error(f"Não foi possível reativar o usuário: {erro}")
+                    exibir_erro_operacao(
+                        logger,
+                        "Falha ao reativar usuário.",
+                        "Não foi possível reativar o usuário",
+                        erro,
+                    )
                 else:
                     st.success("Acesso reativado.")
                     st.rerun()
@@ -251,8 +266,12 @@ def _gerar_tela_perfis_permissoes(usuario: dict[str, Any]) -> None:
             st.success("Perfil atualizado.")
             st.rerun()
     except (SQLAlchemyError, ValueError, PermissionError) as erro:
-        logger.exception("Falha ao alterar perfil de usuário.")
-        st.error(f"Não foi possível atualizar o perfil: {erro}")
+        exibir_erro_operacao(
+            logger,
+            "Falha ao alterar perfil de usuário.",
+            "Não foi possível atualizar o perfil",
+            erro,
+        )
 
 
 def _gerar_tela_auditoria_geral(usuario: dict[str, Any]) -> None:
@@ -385,8 +404,12 @@ def render_administracao_global(usuario: dict[str, Any]) -> None:
                 deslocamento=deslocamento,
             )
         except (SQLAlchemyError, PermissionError) as erro:
-            logger.exception("Falha ao carregar notificações globais.")
-            st.error(f"Não foi possível carregar as notificações: {erro}")
+            exibir_erro_operacao(
+                logger,
+                "Falha ao carregar notificações globais.",
+                "Não foi possível carregar as notificações",
+                erro,
+            )
         else:
             notificacoes_cns, tem_proxima = separar_pagina(notificacoes_cns)
             if notificacoes_cns.empty:

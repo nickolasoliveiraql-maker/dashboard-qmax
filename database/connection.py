@@ -1,9 +1,15 @@
-from contextlib import contextmanager
+"""Histórico compartilhado dos uploads de Ações e Custos da Qualidade.
+
+Cada upload é gravado como um registro JSON em ``qmax_historicos`` (com autor
+e impressão digital para evitar duplicidade). Todo acesso ao banco é feito
+via SQLAlchemy; a leitura de arquivos SQLite antigos fica em
+``database.legado``.
+"""
+
 from datetime import date, datetime
 import hashlib
 import json
 from pathlib import Path
-import sqlite3
 from io import StringIO
 from typing import Any
 
@@ -32,10 +38,15 @@ from database.engine import (
     migracao_aplicada,
 )
 from database.engine import obter_engine as _engine
+from database.legado import (
+    COLUNAS_INTERNAS_QUALIDADE,
+    QUALIDADE_LEGADO_PATH,
+    ler_historicos_qualidade,
+)
 
 
-DATABASE_PATH = Path(__file__).resolve().parent / "qualidade.db"
-_DEFAULT_DATABASE_PATH = DATABASE_PATH
+# Arquivo SQLite antigo importado uma única vez (substituível em testes).
+CAMINHO_HISTORICO_LEGADO: Path = QUALIDADE_LEGADO_PATH
 TABLES = {
     "acoes_qualidade": "acoes_qualidade",
     "custos_qualidade": "custos_qualidade",
@@ -45,11 +56,7 @@ PERMISSAO_POR_TABELA = {
     "acoes_qualidade": "acoes.importar",
     "custos_qualidade": "custos.importar",
 }
-_INTERNAL_COLUMNS = {
-    "__qmax_id",
-    "__qmax_data_upload",
-    "__qmax_arquivo_origem",
-}
+_INTERNAL_COLUMNS = COLUNAS_INTERNAS_QUALIDADE
 _VERSAO_MIGRACAO_HISTORICO_LEGADO = "database.quality_sqlite.v1"
 historicos = Table(
     "qmax_historicos",
@@ -79,10 +86,6 @@ def _migrar_usuario_historicos(conexao: Any) -> None:
         )
 
 
-def _identificador_sql(nome: str) -> str:
-    return '"' + nome.replace('"', '""') + '"'
-
-
 def _validar_tabela(tabela: str) -> str:
     try:
         return TABLES[tabela]
@@ -90,38 +93,9 @@ def _validar_tabela(tabela: str) -> str:
         raise ValueError(f"Tabela de histórico inválida: {tabela!r}.") from erro
 
 
-@contextmanager
-def _conectar(caminho_banco: str | Path | None = None):
-    caminho = Path(caminho_banco) if caminho_banco else DATABASE_PATH
-    caminho.parent.mkdir(parents=True, exist_ok=True)
-    conexao = sqlite3.connect(caminho, timeout=30)
-    try:
-        with conexao:
-            yield conexao
-    finally:
-        conexao.close()
-
-
-def inicializar_banco(caminho_banco: str | Path | None = None) -> None:
-    if caminho_banco is None and DATABASE_PATH == _DEFAULT_DATABASE_PATH:
-        inicializar_esquema()
-        _migrar_historicos_sqlite_legados(_engine())
-        return
-    _inicializar_banco_sqlite(caminho_banco)
-
-
-def _inicializar_banco_sqlite(caminho_banco: str | Path | None = None) -> None:
-    with _conectar(caminho_banco) as conexao:
-        for tabela in TABLES.values():
-            conexao.execute(
-                f"""
-                CREATE TABLE IF NOT EXISTS "{tabela}" (
-                    "__qmax_id" INTEGER PRIMARY KEY AUTOINCREMENT,
-                    "__qmax_data_upload" TEXT NOT NULL,
-                    "__qmax_arquivo_origem" TEXT NOT NULL
-                )
-                """
-            )
+def inicializar_banco() -> None:
+    inicializar_esquema()
+    _migrar_historicos_sqlite_legados(_engine())
 
 
 def _normalizar_valor_json(valor: Any) -> Any:
@@ -213,94 +187,42 @@ def _salvar_no_banco_compartilhado(
 
 
 def _migrar_historicos_sqlite_legados(engine: Any) -> None:
+    """Importa, uma única vez, o histórico gravado pelo SQLite antigo."""
     origem = _VERSAO_MIGRACAO_HISTORICO_LEGADO
     with engine.connect() as conexao:
-        ja_migrado = migracao_aplicada(conexao, origem)
-    if ja_migrado:
-        return
-
-    caminho = DATABASE_PATH
-    if caminho.exists():
-        legado = sqlite3.connect(caminho)
-        try:
-            tabelas_existentes = {
-                linha[0]
-                for linha in legado.execute(
-                    "SELECT name FROM sqlite_master WHERE type = 'table'"
+        if migracao_aplicada(conexao, origem):
+            return
+    legados = ler_historicos_qualidade(
+        CAMINHO_HISTORICO_LEGADO, tuple(TABLES.values())
+    )
+    with engine.begin() as conexao:
+        for tabela, dataframe in legados.items():
+            colunas_publicas = [
+                coluna for coluna in dataframe.columns if coluna not in _INTERNAL_COLUMNS
+            ]
+            for _, linha in dataframe.iterrows():
+                dados = {
+                    coluna: _normalizar_valor_json(linha[coluna])
+                    for coluna in colunas_publicas
+                }
+                conteudo_json = _json_linhas([dados])
+                data_upload = pd.to_datetime(
+                    linha.get("__qmax_data_upload"), errors="coerce"
                 )
-            }
-            with engine.begin() as conexao:
-                for tabela in TABLES.values():
-                    if tabela not in tabelas_existentes:
-                        continue
-                    dataframe = pd.read_sql_query(
-                        f'SELECT * FROM "{tabela}" ORDER BY "__qmax_id"',
-                        legado,
+                conexao.execute(
+                    insert(historicos).values(
+                        tabela=tabela,
+                        data_upload=data_upload.to_pydatetime()
+                        if pd.notna(data_upload)
+                        else datetime.now().astimezone(),
+                        arquivo_origem=str(linha.get("__qmax_arquivo_origem", "")),
+                        conteudo_json=conteudo_json,
+                        fingerprint=_fingerprint(
+                            tabela, conteudo_json, str(linha.get("__qmax_id", ""))
+                        ),
                     )
-                    colunas_publicas = [
-                        coluna
-                        for coluna in dataframe.columns
-                        if coluna not in _INTERNAL_COLUMNS
-                    ]
-                    for _, linha in dataframe.iterrows():
-                        dados = {
-                            coluna: _normalizar_valor_json(linha[coluna])
-                            for coluna in colunas_publicas
-                        }
-                        conteudo_json = _json_linhas([dados])
-                        fingerprint = _fingerprint(
-                            tabela,
-                            conteudo_json,
-                            str(linha.get("__qmax_id", "")),
-                        )
-                        conexao.execute(
-                            insert(historicos).values(
-                                tabela=tabela,
-                                data_upload=pd.to_datetime(
-                                    linha.get("__qmax_data_upload"),
-                                    errors="coerce",
-                                ).to_pydatetime()
-                                if pd.notna(linha.get("__qmax_data_upload"))
-                                else datetime.now().astimezone(),
-                                arquivo_origem=str(
-                                    linha.get("__qmax_arquivo_origem", "")
-                                ),
-                                conteudo_json=conteudo_json,
-                                fingerprint=fingerprint,
-                            )
-                        )
-                marcar_migracao_aplicada(conexao, origem)
-        finally:
-            legado.close()
-    else:
-        with engine.begin() as conexao:
-            marcar_migracao_aplicada(conexao, origem)
-
-
-def _tipo_sqlite(coluna: pd.Series) -> str:
-    if pd.api.types.is_bool_dtype(coluna.dtype) or pd.api.types.is_integer_dtype(
-        coluna.dtype
-    ):
-        return "INTEGER"
-    if pd.api.types.is_float_dtype(coluna.dtype):
-        return "REAL"
-    return "TEXT"
-
-
-def _valor_sqlite(valor: Any) -> Any:
-    if valor is None or valor is pd.NA or valor is pd.NaT:
-        return None
-    if hasattr(valor, "item"):
-        valor = valor.item()
-    if pd.isna(valor):
-        return None
-    if isinstance(valor, (pd.Timestamp, datetime, date)):
-        return valor.isoformat()
-    if isinstance(valor, (str, int, float, bytes)):
-        return valor
-    if isinstance(valor, bool):
-        return int(valor)
-    return str(valor)
+                )
+        marcar_migracao_aplicada(conexao, origem)
 
 
 def salvar_dataframe(
@@ -312,101 +234,30 @@ def salvar_dataframe(
     """Acrescenta um upload ao histórico compartilhado.
 
     Exige a permissão de importação da tabela (ADMIN/QUALIDADE) e grava o
-    autor. O ramo SQLite em arquivo abaixo só é usado quando ``DATABASE_PATH``
-    é trocado (testes legados) e será removido na etapa 6.
+    autor. Retorna o número de linhas gravadas (0 se o mesmo conteúdo já
+    havia sido enviado).
     """
     tabela = _validar_tabela(tabela)
     if dataframe.empty:
         raise ValueError("Não há registros válidos para salvar no histórico.")
-    if DATABASE_PATH == _DEFAULT_DATABASE_PATH:
-        inicializar_banco()
-        return _salvar_no_banco_compartilhado(
-            tabela, dataframe, nome_arquivo, usuario
-        )
-
-    dataframe_para_salvar = dataframe.copy()
-    dataframe_para_salvar.columns = [
-        str(coluna) for coluna in dataframe_para_salvar.columns
-    ]
-    nomes_colunas = list(dataframe_para_salvar.columns)
-    if len(nomes_colunas) != len(set(nomes_colunas)):
-        raise ValueError("O arquivo possui nomes de colunas duplicados.")
-    colunas_reservadas = _INTERNAL_COLUMNS.intersection(nomes_colunas)
-    if colunas_reservadas:
-        raise ValueError(
-            "O arquivo utiliza nomes de coluna reservados pelo banco: "
-            + ", ".join(sorted(colunas_reservadas))
-        )
-
-    dataframe_para_salvar["origem_arquivo"] = str(nome_arquivo)
-    dataframe_para_salvar["__qmax_data_upload"] = datetime.now().astimezone().isoformat(
-        timespec="seconds"
-    )
-    dataframe_para_salvar["__qmax_arquivo_origem"] = str(nome_arquivo)
-
     inicializar_banco()
-    with _conectar() as conexao:
-        colunas_existentes = {
-            linha[1]
-            for linha in conexao.execute(
-                f"PRAGMA table_info({_identificador_sql(tabela)})"
-            )
-        }
-        for nome, serie in dataframe_para_salvar.items():
-            if nome not in colunas_existentes:
-                conexao.execute(
-                    f"ALTER TABLE {_identificador_sql(tabela)} "
-                    f"ADD COLUMN {_identificador_sql(nome)} {_tipo_sqlite(serie)}"
-                )
-
-        for coluna in dataframe_para_salvar.columns:
-            dataframe_para_salvar[coluna] = dataframe_para_salvar[coluna].map(
-                _valor_sqlite
-            )
-        dataframe_para_salvar.to_sql(
-            tabela,
-            conexao,
-            if_exists="append",
-            index=False,
-        )
-    return len(dataframe_para_salvar)
+    return _salvar_no_banco_compartilhado(tabela, dataframe, nome_arquivo, usuario)
 
 
-def carregar_dataframe(
-    tabela: str,
-    caminho_banco: str | Path | None = None,
-) -> pd.DataFrame:
+def carregar_dataframe(tabela: str) -> pd.DataFrame:
     tabela = _validar_tabela(tabela)
-    if caminho_banco is None and DATABASE_PATH == _DEFAULT_DATABASE_PATH:
-        inicializar_banco()
-        with _engine().connect() as conexao:
-            historicos_tabela = conexao.execute(
-                select(historicos.c.conteudo_json)
-                .where(historicos.c.tabela == tabela)
-                .order_by(historicos.c.id)
-            ).scalars()
-            registros = [
-                registro
-                for conteudo in historicos_tabela
-                for registro in json.loads(conteudo)
-            ]
-        if not registros:
-            return pd.DataFrame()
-        return pd.read_json(StringIO(_json_linhas(registros)), orient="records")
-    inicializar_banco(caminho_banco)
-    with _conectar(caminho_banco) as conexao:
-        colunas = [
-            linha[1]
-            for linha in conexao.execute(
-                f"PRAGMA table_info({_identificador_sql(tabela)})"
-            )
-            if linha[1] not in _INTERNAL_COLUMNS
+    inicializar_banco()
+    with _engine().connect() as conexao:
+        historicos_tabela = conexao.execute(
+            select(historicos.c.conteudo_json)
+            .where(historicos.c.tabela == tabela)
+            .order_by(historicos.c.id)
+        ).scalars()
+        registros = [
+            registro
+            for conteudo in historicos_tabela
+            for registro in json.loads(conteudo)
         ]
-        if not colunas:
-            return pd.DataFrame()
-        colunas_sql = ", ".join(_identificador_sql(coluna) for coluna in colunas)
-        return pd.read_sql_query(
-            f"SELECT {colunas_sql} FROM {_identificador_sql(tabela)} "
-            f"ORDER BY {_identificador_sql('__qmax_id')}",
-            conexao,
-        )
+    if not registros:
+        return pd.DataFrame()
+    return pd.read_json(StringIO(_json_linhas(registros)), orient="records")

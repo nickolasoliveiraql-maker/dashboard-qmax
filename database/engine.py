@@ -21,8 +21,6 @@ import importlib
 import logging
 import os
 from pathlib import Path
-import sqlite3
-import tempfile
 from typing import Callable
 
 from sqlalchemy import (
@@ -43,6 +41,7 @@ import streamlit as st
 from streamlit.errors import StreamlitSecretNotFoundError
 
 from core.time_utils import agora_utc
+from database.legado import LEGACY_DATABASE_PATH, migrar_banco_local
 
 
 logger = logging.getLogger(__name__)
@@ -53,7 +52,6 @@ DATABASE_URL_SECRET = "QMAX_CALIBRACAO_DATABASE_URL"
 DATABASE_URL_SECRET_ALTERNATIVO = "QMAX_DATABASE_URL"
 REQUIRE_SHARED_DATABASE_SECRET = "QMAX_REQUIRE_SHARED_DATABASE"
 
-LEGACY_DATABASE_PATH = Path(__file__).resolve().parent / "calibracao.db"
 DATABASE_PATH = (
     Path(os.environ.get("LOCALAPPDATA", Path.home() / ".local" / "share"))
     / "QMAX"
@@ -142,51 +140,6 @@ def url_configurada() -> str:
             f"{DATABASE_URL_SECRET} não aponta para PostgreSQL."
         )
     return url
-
-
-def migrar_banco_local(origem: Path, destino: Path) -> None:
-    """Copia, uma única vez, o SQLite legado da pasta do projeto para LOCALAPPDATA.
-
-    Mantido aqui porque faz parte da resolução da URL; será movido para
-    ``database/legado.py`` na etapa de unificação da conexão.
-    """
-    if destino.exists() or not origem.exists() or origem.resolve() == destino.resolve():
-        return
-    destino.parent.mkdir(parents=True, exist_ok=True)
-    arquivo_temporario = tempfile.NamedTemporaryFile(
-        prefix="calibracao-",
-        suffix=".db",
-        dir=destino.parent,
-        delete=False,
-    )
-    caminho_temporario = Path(arquivo_temporario.name)
-    arquivo_temporario.close()
-    banco_origem: sqlite3.Connection | None = None
-    banco_destino: sqlite3.Connection | None = None
-    try:
-        banco_origem = sqlite3.connect(str(origem), timeout=30)
-        banco_destino = sqlite3.connect(str(caminho_temporario), timeout=30)
-        banco_origem.backup(banco_destino)
-        banco_destino.close()
-        banco_destino = None
-        banco_origem.close()
-        banco_origem = None
-        os.replace(caminho_temporario, destino)
-    except (OSError, sqlite3.Error) as erro:
-        logger.exception(
-            "Falha ao migrar o banco de calibração para o armazenamento local."
-        )
-        raise OSError(
-            "Não foi possível copiar o banco de calibração da unidade de rede "
-            "para o armazenamento local."
-        ) from erro
-    finally:
-        if banco_destino is not None:
-            banco_destino.close()
-        if banco_origem is not None:
-            banco_origem.close()
-        caminho_temporario.unlink(missing_ok=True)
-    logger.info("Banco de calibração migrado para armazenamento local: %s", destino)
 
 
 @lru_cache(maxsize=4)

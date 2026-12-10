@@ -10,11 +10,6 @@ import pandas as pd
 from sqlalchemy import inspect as inspect_database
 from unittest.mock import patch
 
-import database.connection as database
-from database.calibration_store import (
-    DATABASE_URL_SECRET,
-    _engine_para_url,
-)
 from core.auth import aprovar_solicitacao, criar_usuario, provisionar_administrador
 from database.connection import (
     _salvar_no_banco_compartilhado,
@@ -22,32 +17,51 @@ from database.connection import (
     inicializar_banco,
     salvar_dataframe,
 )
+from database.engine import (
+    DATABASE_URL_SECRET,
+    REQUIRE_SHARED_DATABASE_SECRET,
+    engine_para_url,
+)
 
 
 class DatabasePersistenceTests(unittest.TestCase):
     def setUp(self):
         self.temp_dir = tempfile.TemporaryDirectory()
-        self.database_path = Path(self.temp_dir.name) / "qualidade.db"
-        self.database_path_original = database.DATABASE_PATH
-        database.DATABASE_PATH = self.database_path
-        inicializar_banco(self.database_path)
+        self.database_url = (
+            "sqlite:///" + (Path(self.temp_dir.name) / "shared.db").as_posix()
+        )
+        # Nenhum teste deve ler o qualidade.db real da pasta do projeto.
+        self.legado_patch = patch(
+            "database.connection.CAMINHO_HISTORICO_LEGADO",
+            Path(self.temp_dir.name) / "inexistente.db",
+        )
+        self.env_patch = patch.dict(
+            os.environ,
+            {
+                DATABASE_URL_SECRET: self.database_url,
+                REQUIRE_SHARED_DATABASE_SECRET: "false",
+            },
+        )
+        self.legado_patch.start()
+        self.env_patch.start()
+        engine_para_url.cache_clear()
+        inicializar_banco()
+        provisionar_administrador("Admin", "admin@example.com", "SenhaSegura!123")
 
     def tearDown(self):
-        database.DATABASE_PATH = self.database_path_original
+        self.env_patch.stop()
+        self.legado_patch.stop()
+        engine_para_url(self.database_url).dispose()
+        engine_para_url.cache_clear()
         self.temp_dir.cleanup()
 
-    def test_initializes_both_history_tables(self):
-        connection = sqlite3.connect(self.database_path)
-        try:
-            tables = {
-                row[0]
-                for row in connection.execute(
-                    "SELECT name FROM sqlite_master WHERE type='table'"
-                )
-            }
-        finally:
-            connection.close()
-        self.assertTrue({"acoes_qualidade", "custos_qualidade"}.issubset(tables))
+    def test_initializes_shared_history_table(self):
+        tabelas = set(
+            inspect_database(engine_para_url(self.database_url)).get_table_names()
+        )
+        self.assertIn("qmax_historicos", tabelas)
+        # O modelo antigo (uma tabela SQLite por histórico) não é mais criado.
+        self.assertFalse({"acoes_qualidade", "custos_qualidade"} & tabelas)
 
     def test_save_function_requires_the_uploading_user(self):
         self.assertEqual(
@@ -56,13 +70,10 @@ class DatabasePersistenceTests(unittest.TestCase):
         )
 
     def test_appends_rows_and_preserves_numeric_values(self):
-        first_upload = pd.DataFrame({"Projeto": ["A"], "Valor": [12.5]})
-        second_upload = pd.DataFrame({"Projeto": ["B"], "Valor": [7.0]})
-
         self.assertEqual(
             salvar_dataframe(
                 "custos_qualidade",
-                first_upload,
+                pd.DataFrame({"Projeto": ["A"], "Valor": [12.5]}),
                 "custos.xlsx",
                 "admin@example.com",
             ),
@@ -70,7 +81,7 @@ class DatabasePersistenceTests(unittest.TestCase):
         )
         salvar_dataframe(
             "custos_qualidade",
-            second_upload,
+            pd.DataFrame({"Projeto": ["B"], "Valor": [7.0]}),
             "custos-2.xlsx",
             "admin@example.com",
         )
@@ -101,12 +112,8 @@ class DatabasePersistenceTests(unittest.TestCase):
         self.assertEqual(history["Status"].tolist(), ["Aberto", "Concluído"])
         self.assertTrue(pd.isna(history.loc[0, "Mês"]))
         self.assertEqual(history.loc[1, "Mês"], "Outubro")
-        self.assertEqual(
-            history["origem_arquivo"].tolist(),
-            ["acoes.xlsx", "acoes-outubro.xlsx"],
-        )
 
-    def test_rejects_internal_column_names(self):
+    def test_rejects_internal_column_names_and_unknown_tables(self):
         with self.assertRaisesRegex(ValueError, "reservados"):
             salvar_dataframe(
                 "acoes_qualidade",
@@ -114,134 +121,99 @@ class DatabasePersistenceTests(unittest.TestCase):
                 "acoes.xlsx",
                 "admin@example.com",
             )
+        with self.assertRaisesRegex(ValueError, "inválida"):
+            carregar_dataframe("usuarios")
 
-    def test_shared_history_is_visible_across_sessions_and_deduplicated(self):
-        database_url = (
-            "sqlite:///" + (Path(self.temp_dir.name) / "shared.db").as_posix()
+    def test_shared_history_requires_permission_and_is_deduplicated(self):
+        leitor = criar_usuario("Leitor", "leitor@example.com", "SenhaSegura!456")
+        aprovar_solicitacao(leitor, "admin@example.com", "LEITOR")
+        dados = pd.DataFrame({"Número da Ação": ["A-1"], "Status": ["Aberto"]})
+        # Upload anônimo ou de LEITOR é recusado no servidor.
+        for usuario in ("leitor@example.com", "anonimo@example.com"):
+            with self.assertRaises(PermissionError):
+                salvar_dataframe("acoes_qualidade", dados, "acoes.xlsx", usuario)
+        self.assertEqual(
+            salvar_dataframe("acoes_qualidade", dados, "acoes.xlsx", "admin@example.com"),
+            1,
         )
-        self.database_path_original = database.DATABASE_PATH
-        database.DATABASE_PATH = database._DEFAULT_DATABASE_PATH
-        with patch.dict(
-            os.environ,
-            {
-                DATABASE_URL_SECRET: database_url,
-                "QMAX_REQUIRE_SHARED_DATABASE": "false",
-            },
-        ), patch("database.connection._migrar_historicos_sqlite_legados"):
-            _engine_para_url.cache_clear()
-            try:
-                provisionar_administrador(
-                    "Admin", "admin@example.com", "SenhaSegura!123"
-                )
-                leitor = criar_usuario("Leitor", "leitor@example.com", "SenhaSegura!456")
-                aprovar_solicitacao(leitor, "admin@example.com", "LEITOR")
-                dados = pd.DataFrame(
-                    {"Número da Ação": ["A-1"], "Status": ["Aberto"]}
-                )
-                # Upload anônimo ou de LEITOR é recusado no servidor.
-                for usuario in ("leitor@example.com", "anonimo@example.com"):
-                    with self.assertRaises(PermissionError):
-                        salvar_dataframe(
-                            "acoes_qualidade", dados, "acoes.xlsx", usuario
-                        )
-                self.assertEqual(
-                    salvar_dataframe(
-                        "acoes_qualidade", dados, "acoes.xlsx", "admin@example.com"
-                    ),
-                    1,
-                )
-                self.assertEqual(
-                    salvar_dataframe(
-                        "acoes_qualidade", dados, "acoes.xlsx", "admin@example.com"
-                    ),
-                    0,
-                )
-                with _engine_para_url(database_url).connect() as conexao:
-                    autores = conexao.exec_driver_sql(
-                        "SELECT usuario FROM qmax_historicos"
-                    ).scalars().all()
-                self.assertEqual(autores, ["admin@example.com"])
-                dados_concorrentes = pd.DataFrame(
-                    {"Número da Ação": ["A-2"], "Status": ["Aberto"]}
-                )
-                with ThreadPoolExecutor(max_workers=8) as executor:
-                    resultados = list(
-                        executor.map(
-                            lambda _: _salvar_no_banco_compartilhado(
-                                "acoes_qualidade",
-                                dados_concorrentes,
-                                "acoes.xlsx",
-                                "admin@example.com",
-                            ),
-                            range(8),
-                        )
-                    )
-                self.assertEqual(sum(resultados), 1)
-                outra_sessao = carregar_dataframe("acoes_qualidade")
-                self.assertEqual(
-                    outra_sessao["Número da Ação"].tolist(),
-                    ["A-1", "A-2"],
-                )
-                self.assertEqual(
-                    outra_sessao["origem_arquivo"].tolist(),
-                    ["acoes.xlsx", "acoes.xlsx"],
-                )
-                indices = {
-                    indice["name"]
-                    for indice in inspect_database(
-                        _engine_para_url(database_url)
-                    ).get_indexes("qmax_historicos")
-                }
-                self.assertIn("ix_qmax_historicos_tabela_id", indices)
-            finally:
-                _engine_para_url(database_url).dispose()
-                _engine_para_url.cache_clear()
+        self.assertEqual(
+            salvar_dataframe("acoes_qualidade", dados, "acoes.xlsx", "admin@example.com"),
+            0,
+        )
+        with engine_para_url(self.database_url).connect() as conexao:
+            autores = conexao.exec_driver_sql(
+                "SELECT usuario FROM qmax_historicos"
+            ).scalars().all()
+        self.assertEqual(autores, ["admin@example.com"])
 
+        dados_concorrentes = pd.DataFrame(
+            {"Número da Ação": ["A-2"], "Status": ["Aberto"]}
+        )
+        with ThreadPoolExecutor(max_workers=8) as executor:
+            resultados = list(
+                executor.map(
+                    lambda _: _salvar_no_banco_compartilhado(
+                        "acoes_qualidade",
+                        dados_concorrentes,
+                        "acoes.xlsx",
+                        "admin@example.com",
+                    ),
+                    range(8),
+                )
+            )
+        self.assertEqual(sum(resultados), 1)
+        historico = carregar_dataframe("acoes_qualidade")
+        self.assertEqual(historico["Número da Ação"].tolist(), ["A-1", "A-2"])
+        indices = {
+            indice["name"]
+            for indice in inspect_database(
+                engine_para_url(self.database_url)
+            ).get_indexes("qmax_historicos")
+        }
+        self.assertIn("ix_qmax_historicos_tabela_id", indices)
+
+
+class LegacyHistoryMigrationTests(unittest.TestCase):
     def test_migrates_legacy_sqlite_history_into_shared_store_once(self):
-        legado = Path(self.temp_dir.name) / "quality-legacy.db"
-        conexao_legado = sqlite3.connect(legado)
-        try:
-            conexao_legado.execute(
-                'CREATE TABLE acoes_qualidade ('
-                '"__qmax_id" INTEGER PRIMARY KEY, '
-                '"__qmax_data_upload" TEXT NOT NULL, '
-                '"__qmax_arquivo_origem" TEXT NOT NULL, '
-                '"Ação" TEXT, "Status" TEXT)'
-            )
-            conexao_legado.execute(
-                "INSERT INTO acoes_qualidade VALUES (?, ?, ?, ?, ?)",
-                (1, "2026-10-01T10:00:00+00:00", "legado.xlsx", "Q-1", "Aberto"),
-            )
-            conexao_legado.commit()
-        finally:
-            conexao_legado.close()
-        database_url = (
-            "sqlite:///" + (Path(self.temp_dir.name) / "shared-migrated.db").as_posix()
-        )
-        self.database_path_original = database.DATABASE_PATH
-        self.database_default_original = database._DEFAULT_DATABASE_PATH
-        database.DATABASE_PATH = legado
-        database._DEFAULT_DATABASE_PATH = legado
-        with patch.dict(
-            os.environ,
-            {
-                DATABASE_URL_SECRET: database_url,
-                "QMAX_REQUIRE_SHARED_DATABASE": "false",
-            },
-        ):
-            _engine_para_url.cache_clear()
+        with tempfile.TemporaryDirectory() as pasta:
+            legado = Path(pasta) / "quality-legacy.db"
+            conexao_legado = sqlite3.connect(legado)
             try:
-                inicializar_banco()
-                inicializar_banco()
-                historico = carregar_dataframe("acoes_qualidade")
-                self.assertEqual(historico["Ação"].tolist(), ["Q-1"])
-                self.assertEqual(historico["Status"].tolist(), ["Aberto"])
-                self.assertEqual(len(historico), 1)
+                conexao_legado.execute(
+                    'CREATE TABLE acoes_qualidade ('
+                    '"__qmax_id" INTEGER PRIMARY KEY, '
+                    '"__qmax_data_upload" TEXT NOT NULL, '
+                    '"__qmax_arquivo_origem" TEXT NOT NULL, '
+                    '"Ação" TEXT, "Status" TEXT)'
+                )
+                conexao_legado.execute(
+                    "INSERT INTO acoes_qualidade VALUES (?, ?, ?, ?, ?)",
+                    (1, "2026-10-01T10:00:00+00:00", "legado.xlsx", "Q-1", "Aberto"),
+                )
+                conexao_legado.commit()
             finally:
-                database.DATABASE_PATH = self.database_path_original
-                database._DEFAULT_DATABASE_PATH = self.database_default_original
-                _engine_para_url(database_url).dispose()
-                _engine_para_url.cache_clear()
+                conexao_legado.close()
+            database_url = (
+                "sqlite:///" + (Path(pasta) / "shared-migrated.db").as_posix()
+            )
+            with patch.dict(
+                os.environ,
+                {
+                    DATABASE_URL_SECRET: database_url,
+                    REQUIRE_SHARED_DATABASE_SECRET: "false",
+                },
+            ), patch("database.connection.CAMINHO_HISTORICO_LEGADO", legado):
+                engine_para_url.cache_clear()
+                try:
+                    inicializar_banco()
+                    inicializar_banco()
+                    historico = carregar_dataframe("acoes_qualidade")
+                    self.assertEqual(historico["Ação"].tolist(), ["Q-1"])
+                    self.assertEqual(historico["Status"].tolist(), ["Aberto"])
+                    self.assertEqual(len(historico), 1)
+                finally:
+                    engine_para_url(database_url).dispose()
+                    engine_para_url.cache_clear()
 
 
 if __name__ == "__main__":

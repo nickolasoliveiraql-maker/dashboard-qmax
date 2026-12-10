@@ -3,7 +3,6 @@ import hashlib
 import logging
 import math
 import re
-import sqlite3
 import zipfile
 from difflib import get_close_matches
 
@@ -35,7 +34,6 @@ from core.home_navigation import (
     CARDS_CENTRAL,
     DESTINOS_VALIDOS,
     GRUPOS_FERRAMENTAS,
-    PAINEIS,
     PAINEIS_POR_NOME,
 )
 from core.text_utils import chave_coluna, limpar_texto, normalizar_mes
@@ -46,6 +44,7 @@ from core.dashboard_imports import (
 )
 from core.pdf_batch import analisar_lote_certificados
 from core.observability import medir_tempo
+from core.ui_feedback import mensagem_erro_operacao
 from core.import_validation import validar_duplicidade_colunas
 from core.quality_actions_dashboard import (
     exibir_dashboard_operacional,
@@ -2333,7 +2332,7 @@ def _carregar_indicadores_central():
                 f"{int(abertas.sum())} ações abertas",
                 f"{int((abertas & prazo.eq('VENCIDO')).sum())} vencidas",
             )
-    except (KeyError, ValueError, SQLAlchemyError, sqlite3.Error):
+    except (KeyError, ValueError, SQLAlchemyError):
         logger.exception("Falha ao carregar indicadores de ações da qualidade.")
         indicadores["grupo_qualidade"] = (
             "Indicadores indisponíveis",
@@ -2593,7 +2592,7 @@ def exibir_historico_certificados():
     try:
         historico_certificados = listar_analises_certificados(usuario_logado["email"])
     except PermissionError as erro:
-        st.error(f"Não foi possível carregar o histórico de certificados: {erro}")
+        st.error(mensagem_erro_operacao("Não foi possível carregar o histórico de certificados", erro))
     except SQLAlchemyError:
         logger.exception("Falha ao consultar histórico compartilhado de certificados.")
         st.error(
@@ -2637,7 +2636,7 @@ def exibir_historico_certificados():
                     "Tente novamente ou contate o suporte."
                 )
             except (ValueError, PermissionError) as erro:
-                st.error(f"Não foi possível abrir a análise: {erro}")
+                st.error(mensagem_erro_operacao("Não foi possível abrir a análise", erro))
             else:
                 st.json(analise_salva["resultado"])
                 if not analise_salva["medicoes"].empty:
@@ -2689,7 +2688,7 @@ if tipo_painel == "Certificados de Calibração":
         InvalidFileException,
         zipfile.BadZipFile,
     ) as erro:
-        st.error(f"Erro ao carregar os critérios internos de calibração: {erro}")
+        st.error(mensagem_erro_operacao("Erro ao carregar os critérios internos de calibração", erro))
 
     if not arquivo_certificado:
         if pode_enviar_planilha(tipo_painel):
@@ -2932,7 +2931,6 @@ elif tipo_painel == "Custos da não Qualidade":
         OSError,
         ImportError,
         SQLAlchemyError,
-        sqlite3.Error,
         zipfile.BadZipFile,
     ) as erro:
         if isinstance(erro, SQLAlchemyError):
@@ -2942,13 +2940,13 @@ elif tipo_painel == "Custos da não Qualidade":
                 "Tente novamente ou contate o suporte."
             )
         else:
-            st.error(f"Erro ao processar a planilha de custos: {erro}")
+            st.error(mensagem_erro_operacao("Erro ao processar a planilha de custos", erro))
 elif tipo_painel == "Organograma Semanal":
     if arquivo_usuario is not None:
         try:
             exibir_painel_organograma(arquivo_usuario)
         except (ValueError, KeyError, TypeError, OSError, ImportError, zipfile.BadZipFile) as erro:
-            st.error(f"Erro ao processar a planilha do organograma: {erro}")
+            st.error(mensagem_erro_operacao("Erro ao processar a planilha do organograma", erro))
     else:
         st.caption("Formatos aceitos: Excel (.xlsx, .xlsm, .xlsb).")
 elif tipo_painel == "Target Gerência":
@@ -2962,7 +2960,7 @@ elif tipo_painel == "Target Gerência":
             target_gerencia = ler_target_gerencia_excel(arquivo_target)
             exibir_painel_target_gerencia(target_gerencia)
     except (ValueError, KeyError, TypeError, OSError, InvalidFileException, zipfile.BadZipFile) as erro:
-        st.error(f"Erro ao processar a aba Target Gerência: {erro}")
+        st.error(mensagem_erro_operacao("Erro ao processar a aba Target Gerência", erro))
 elif tipo_painel in {
     "Dashboard Operacional",
     "Visão Executiva Q-MAX",
@@ -3062,7 +3060,7 @@ elif tipo_painel in {
                 InvalidFileException,
                 zipfile.BadZipFile,
             ) as erro:
-                st.error(f"Erro ao processar o arquivo de ações: {erro}")
+                st.error(mensagem_erro_operacao("Erro ao processar o arquivo de ações", erro))
 
         df_forms_historico = carregar_dataframe_cacheado("acoes_qualidade")
         if df_forms_historico.empty:

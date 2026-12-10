@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from datetime import date, datetime, timedelta
+from datetime import date, timedelta
 from io import BytesIO
 import os
 from pathlib import Path
@@ -15,36 +15,40 @@ import pandas as pd
 from sqlalchemy import inspect as inspect_database
 from sqlalchemy import delete
 
-from database.calibration_store import (
-    DATABASE_URL_SECRET,
-    REQUIRE_SHARED_DATABASE_SECRET,
-    _engine_para_url,
-    _url_configurada,
+from core.auth import (
     aprovar_solicitacao,
     autenticar_usuario,
+    criar_usuario,
+    listar_usuarios,
+    migrar_administrador_sqlite,
+    provisionar_administrador,
+    recuperar_primeiro_administrador,
+    redefinir_senha_administrador,
+    usuarios,
+)
+from database.calibration_store import (
     carregar_auditoria_alteracoes,
     carregar_auditoria_eventos,
     carregar_analise_certificado,
     carregar_equipamentos,
     carregar_historico_equipamento,
-    criar_usuario,
     importar_equipamentos,
     inicializar_banco,
-    listar_usuarios,
     listar_analises_certificados,
-    _migrar_banco_local,
-    metadata,
-    migrar_administrador_sqlite,
-    provisionar_administrador,
-    recuperar_primeiro_administrador,
-    redefinir_senha_administrador,
     registrar_evento,
     resumir_equipamentos,
     salvar_analise_certificado,
     exportar_dataframe_csv,
     exportar_dataframe_excel,
-    usuarios,
 )
+from database.engine import (
+    DATABASE_URL_SECRET,
+    REQUIRE_SHARED_DATABASE_SECRET,
+    engine_para_url as _engine_para_url,
+    metadata,
+    url_configurada as _url_configurada,
+)
+from database.legado import migrar_banco_local as _migrar_banco_local
 from core.time_utils import APPLICATION_TIMEZONE
 from core.calibration_management import importar_planilha_cal
 

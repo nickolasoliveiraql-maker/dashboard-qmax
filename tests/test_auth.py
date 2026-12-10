@@ -213,15 +213,6 @@ class AuthTests(unittest.TestCase):
         # O bloqueio de um e-mail não afeta os demais.
         self.assertIsNotNone(autenticar_usuario("admin@example.com", SENHA_ADMIN))
 
-    # --- Compatibilidade --------------------------------------------------
-
-    def test_calibration_store_reexports_same_auth_objects(self):
-        import database.calibration_store as calibration_store
-
-        self.assertIs(calibration_store.usuarios, auth.usuarios)
-        self.assertIs(calibration_store.autenticar_usuario, auth.autenticar_usuario)
-        self.assertIs(calibration_store._exigir_perfil, auth.exigir_perfil)
-
 
 if __name__ == "__main__":
     unittest.main()

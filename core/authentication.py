@@ -24,6 +24,7 @@ from core.auth import (
     criar_usuario,
     usuario_ativo,
 )
+from core.ui_feedback import mensagem_erro_operacao
 
 
 logger = logging.getLogger(__name__)
@@ -109,7 +110,7 @@ def _render_formulario_solicitacao() -> None:
     try:
         criar_usuario(nome, email, senha)
     except ValueError as erro:
-        st.error(f"Não foi possível solicitar acesso: {erro}")
+        st.error(mensagem_erro_operacao("Não foi possível solicitar acesso", erro))
     except SQLAlchemyError:
         logger.exception("Falha de banco ao criar solicitação de acesso.")
         st.error(_MENSAGEM_FALHA_BANCO)

@@ -887,7 +887,10 @@ def _filtrar_status_relatorio(
     return dataframe[dataframe["Status Calibração"] == status]
 
 
-def _gerar_tela_equipamentos(dataframe: pd.DataFrame) -> None:
+def _gerar_tela_equipamentos(
+    dataframe: pd.DataFrame,
+    usuario: dict[str, Any],
+) -> None:
     filtrado = _filtrar_equipamentos(dataframe, "equipamentos_cal")
     if filtrado.empty:
         st.info("Nenhum equipamento corresponde aos filtros atuais.")
@@ -1234,8 +1237,12 @@ def render_gestao_calibracao(usuario: dict[str, Any]) -> None:
                     "Tente novamente ou contate o suporte."
                 )
             except (ValueError, OSError, TypeError, KeyError, PermissionError) as erro:
-                logger.exception("Falha ao importar a planilha de calibração.")
-                st.error(f"Não foi possível importar a planilha de calibração: {erro}")
+                exibir_erro_operacao(
+                    logger,
+                    "Falha ao importar a planilha de calibração.",
+                    "Não foi possível importar a planilha de calibração",
+                    erro,
+                )
             else:
                 st.session_state["_importacao_calibracao_id"] = importacao_id
                 st.session_state["_resultado_importacao_calibracao"] = resultado_importacao
@@ -1285,7 +1292,7 @@ def render_gestao_calibracao(usuario: dict[str, Any]) -> None:
         gerar_dashboard(dataframe)
     elif menu == "Equipamentos":
         st.subheader("Equipamentos")
-        _gerar_tela_equipamentos(dataframe)
+        _gerar_tela_equipamentos(dataframe, usuario)
     elif menu == "Alertas":
         gerar_alertas(dataframe)
     elif menu == "Relatórios":
