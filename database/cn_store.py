@@ -16,6 +16,7 @@ from sqlalchemy import (
     Text,
     delete,
     insert,
+    inspect,
     or_,
     select,
     update,
@@ -32,7 +33,7 @@ from core.time_utils import intervalo_data_utc
 from sqlalchemy.engine import Engine
 from sqlalchemy.exc import IntegrityError
 
-from core.auth import exigir_permissao, usuarios
+from core.auth import exigir_permissao, usuarios, validar_motivo
 from core.auth import validar_email as _validar_email
 from database.audit_store import (
     ENTIDADE_CN,
@@ -92,8 +93,26 @@ cn_registros = Table(
     Column("data_criacao", DateTime(timezone=True), nullable=False),
     Column("data_atualizacao", DateTime(timezone=True), nullable=False),
     Column("usuario_criacao", String(320), nullable=False),
+    # Arquivamento (soft delete): CNs nunca são apagadas fisicamente.
+    Column("excluido_em", DateTime(timezone=True)),
+    Column("excluido_por", String(320)),
+    Column("motivo_exclusao", Text),
 )
 Index("ix_cn_registros_status", cn_registros.c.status)
+Index("ix_cn_registros_excluido_em", cn_registros.c.excluido_em)
+
+# Filtro padrão de todas as leituras operacionais.
+CN_ATIVA = cn_registros.c.excluido_em.is_(None)
+
+ENTIDADE_CADASTRO_MESTRE = "CADASTRO MESTRE"
+ENTIDADE_RESPONSAVEL = "RESPONSÁVEL"
+TIPO_ARQUIVAMENTO = "ARQUIVAMENTO"
+TIPO_RESTAURACAO = "RESTAURAÇÃO"
+CAMPO_IMPORTACAO = "Importação da planilha"
+MOTIVO_IMPORTACAO_REFERENCIAS = "Atualização automática pela importação da planilha CN."
+MOTIVO_RESPONSAVEL_AUTOMATICO = (
+    "Inclusão automática de usuário ADMIN/QUALIDADE como responsável."
+)
 Index("ix_cn_registros_familia", cn_registros.c.familia)
 Index(
     "ix_cn_registros_responsavel_criado",
@@ -267,6 +286,34 @@ def _migrar_coluna_solicitada_em(conexao: Any) -> None:
         )
 
 
+@migracao(
+    ordem=22,
+    versao="cn_registros_arquivamento_v1",
+    descricao="Adiciona excluido_em/excluido_por/motivo_exclusao às CNs",
+)
+def _migrar_colunas_arquivamento(conexao: Any) -> None:
+    colunas = colunas_da_tabela(conexao, "cn_registros")
+    for coluna, tipo in (
+        ("excluido_em", "TIMESTAMP WITH TIME ZONE"
+         if conexao.dialect.name == "postgresql" else "DATETIME"),
+        ("excluido_por", "VARCHAR(320)"),
+        ("motivo_exclusao", "TEXT"),
+    ):
+        if coluna not in colunas:
+            conexao.exec_driver_sql(
+                f"ALTER TABLE cn_registros ADD COLUMN {coluna} {tipo}"
+            )
+    indices = {
+        indice["name"]
+        for indice in inspect(conexao).get_indexes("cn_registros")
+    }
+    if "ix_cn_registros_excluido_em" not in indices:
+        conexao.exec_driver_sql(
+            "CREATE INDEX ix_cn_registros_excluido_em "
+            "ON cn_registros (excluido_em)"
+        )
+
+
 def _semear_referencias(
     conexao: Any,
     referencias: tuple[tuple[str, str, str], ...],
@@ -342,6 +389,8 @@ def _normalizar_linhas_referencias(
 def _salvar_linhas_referencias_em_conexao(
     conexao: Any,
     linhas: set[tuple[str, str, str]],
+    usuario: str,
+    motivo: str,
 ) -> None:
     existentes = {
         (
@@ -359,6 +408,20 @@ def _salvar_linhas_referencias_em_conexao(
     }
     if linhas == existentes:
         return
+    # Lista de referência (não é registro da qualidade): é regravada por
+    # inteiro, e cada linha incluída/removida fica na auditoria.
+    for familia, descricao, codigo_linha in sorted(existentes - linhas):
+        _auditar(
+            conexao, usuario, familia, "Família · Descrição · Código da linha",
+            f"{familia} · {descricao} · {codigo_linha}", "", "EXCLUSÃO",
+            motivo=motivo, entidade_tipo=ENTIDADE_CADASTRO_MESTRE,
+        )
+    for familia, descricao, codigo_linha in sorted(linhas - existentes):
+        _auditar(
+            conexao, usuario, familia, "Família · Descrição · Código da linha",
+            "", f"{familia} · {descricao} · {codigo_linha}", "CRIAÇÃO",
+            motivo=motivo, entidade_tipo=ENTIDADE_CADASTRO_MESTRE,
+        )
     conexao.execute(delete(cn_referencias))
     if linhas:
         conexao.execute(
@@ -378,12 +441,17 @@ def salvar_referencias_cns(
     referencias: dict[str, Any],
     usuario: str,
     database_url: str | None = None,
+    *,
+    motivo: str,
 ) -> None:
     linhas = _normalizar_linhas_referencias(referencias)
+    motivo = validar_motivo(motivo)
     inicializar_banco(database_url)
     with _engine(database_url).begin() as conexao:
-        exigir_permissao(conexao, usuario, "cn.cadastros.editar")
-        _salvar_linhas_referencias_em_conexao(conexao, linhas)
+        actor = exigir_permissao(conexao, usuario, "cn.cadastros.editar")
+        _salvar_linhas_referencias_em_conexao(
+            conexao, linhas, actor["email"], motivo
+        )
 
 
 def carregar_referencias_cns(
@@ -428,12 +496,13 @@ def _auditar(
     tipo: str = "EDIÇÃO",
     detalhe: str = "",
     motivo: str = "",
+    entidade_tipo: str = ENTIDADE_CN,
 ) -> None:
     registrar_alteracao_conexao(
         conexao,
         usuario=usuario,
         modulo=MODULO_CN,
-        entidade_tipo=ENTIDADE_CN,
+        entidade_tipo=entidade_tipo,
         entidade_id=numero_cn,
         campo=campo,
         valor_antigo=antigo,
@@ -442,6 +511,15 @@ def _auditar(
         motivo=motivo,
         detalhe=detalhe,
     )
+
+
+def _cn_ativa(conexao: Any, cn_id: int) -> Any:
+    registro = conexao.execute(
+        select(cn_registros).where(cn_registros.c.id == cn_id, CN_ATIVA)
+    ).mappings().first()
+    if registro is None:
+        raise ValueError("A CN selecionada não existe ou está arquivada.")
+    return registro
 
 
 def _notificar(
@@ -614,6 +692,16 @@ def criar_cn(
                 )
             )
         except IntegrityError as erro:
+            arquivada = conexao.execute(
+                select(cn_registros.c.id).where(
+                    cn_registros.c.numero_cn == numero, ~CN_ATIVA
+                )
+            ).first()
+            if arquivada is not None:
+                raise ValueError(
+                    "Já existe uma CN arquivada com esse número; restaure-a em "
+                    "Administração CN's › CNs arquivadas."
+                ) from erro
             raise ValueError("Já existe uma CN com esse número.") from erro
         cn_id = int(resultado.inserted_primary_key[0])
         for nome_etapa in ETAPAS_CN:
@@ -666,22 +754,144 @@ def criar_cn(
     return cn_id
 
 
+_CAMPOS_PLANILHA = (
+    "familia",
+    "descricao",
+    "codigo_linha",
+    "codigo_cn",
+    "resumo_modificacao",
+    "observacao",
+)
+
+
+def _valores_planilha(registro: dict[str, Any]) -> dict[str, str]:
+    return {
+        "familia": _validar_codigo(registro.get("familia"), "Família"),
+        "descricao": _validar_codigo(registro.get("descricao"), "Descrição"),
+        "codigo_linha": str(registro.get("codigo_linha") or ""),
+        "codigo_cn": _validar_codigo(registro.get("codigo_cn"), "Código CN"),
+        "resumo_modificacao": str(registro.get("resumo_modificacao") or ""),
+        "observacao": str(registro.get("observacao") or ""),
+    }
+
+
+def _atualizar_cn_pela_planilha(
+    conexao: Any,
+    actor: Any,
+    existente: Any,
+    registro: dict[str, Any],
+    restaurar: bool,
+) -> None:
+    """Atualiza dados e prazos de uma CN existente a partir da planilha.
+
+    Conclusões, recebimentos e responsáveis já registrados são mantidos.
+    """
+    numero = existente["numero_cn"]
+    cn_id = int(existente["id"])
+    detalhe = (
+        "Restaurada pela importação da planilha."
+        if restaurar
+        else "Atualizada pela reimportação da base."
+    )
+    if restaurar:
+        _auditar(
+            conexao, actor["email"], numero, CAMPO_IMPORTACAO,
+            "ARQUIVADA", "ATIVA", TIPO_RESTAURACAO, detalhe,
+            motivo="Reimportação de CN arquivada.",
+        )
+    valores = _valores_planilha(registro)
+    for campo, novo in valores.items():
+        if str(existente[campo] or "") != novo:
+            _auditar(
+                conexao, actor["email"], numero, campo,
+                existente[campo], novo, "IMPORTAÇÃO", detalhe,
+            )
+    conexao.execute(
+        update(cn_registros)
+        .where(cn_registros.c.id == cn_id)
+        .values(
+            **valores,
+            data_atualizacao=_agora(),
+            excluido_em=None,
+            excluido_por=None,
+            motivo_exclusao=None,
+        )
+    )
+    etapas_atuais = {
+        linha["etapa"]: linha
+        for linha in conexao.execute(
+            select(cn_etapas).where(cn_etapas.c.cn_id == cn_id)
+        ).mappings()
+    }
+    for nome_etapa in ETAPAS_CN:
+        planejada = _data_iso(
+            registro.get("etapas", {}).get(nome_etapa, "NA"),
+            f"Prazo de {nome_etapa}",
+            permitir_na=True,
+        )
+        atual = etapas_atuais.get(nome_etapa)
+        if atual is None:
+            conexao.execute(
+                insert(cn_etapas).values(
+                    cn_id=cn_id,
+                    etapa=nome_etapa,
+                    data_planejada=planejada,
+                    data_conclusao=None,
+                    responsavel_email=existente["responsavel_email"],
+                )
+            )
+            continue
+        if str(atual["data_planejada"] or "") != planejada:
+            _auditar(
+                conexao, actor["email"], numero,
+                f"{nome_etapa} — data_planejada",
+                atual["data_planejada"], planejada, "IMPORTAÇÃO", detalhe,
+            )
+            conexao.execute(
+                update(cn_etapas)
+                .where(cn_etapas.c.id == atual["id"])
+                .values(data_planejada=planejada)
+            )
+    if restaurar:
+        _notificar(
+            conexao,
+            cn_id,
+            existente["responsavel_email"],
+            "CN Restaurada",
+            f"A CN {numero} foi restaurada pela importação da planilha.",
+        )
+
+
 def _importar_cns_em_conexao(
     conexao: Any,
     registros: list[dict[str, Any]],
     actor: Any,
+    *,
+    atualizar_existentes: bool = False,
 ) -> dict[str, int]:
-    resultado = {"novas": 0, "duplicadas": 0}
+    """Importa CNs. Novas são criadas; arquivadas são restauradas e
+    atualizadas; ativas são ignoradas (ou atualizadas, na reimportação)."""
+    resultado = {"novas": 0, "atualizadas": 0, "restauradas": 0, "duplicadas": 0}
+    vistos: set[str] = set()
     for registro in registros:
         numero = _validar_codigo(registro.get("numero_cn"), "Número CN")
         codigo = _validar_codigo(registro.get("codigo_cn"), "Código CN")
-        existente = conexao.execute(
-            select(cn_registros.c.id).where(
-                cn_registros.c.numero_cn == numero
-            )
-        ).first()
-        if existente:
+        if numero in vistos:
             resultado["duplicadas"] += 1
+            continue
+        vistos.add(numero)
+        existente = conexao.execute(
+            select(cn_registros).where(cn_registros.c.numero_cn == numero)
+        ).mappings().first()
+        if existente is not None:
+            arquivada = existente["excluido_em"] is not None
+            if arquivada or atualizar_existentes:
+                _atualizar_cn_pela_planilha(
+                    conexao, actor, existente, registro, restaurar=arquivada
+                )
+                resultado["restauradas" if arquivada else "atualizadas"] += 1
+            else:
+                resultado["duplicadas"] += 1
             continue
         responsavel = _validar_codigo(
             registro.get("responsavel_email"), "Responsável"
@@ -696,12 +906,7 @@ def _importar_cns_em_conexao(
             raise ValueError("Selecione um responsável ativo cadastrado.")
         valores = {
             "numero_cn": numero,
-            "familia": _validar_codigo(registro.get("familia"), "Família"),
-            "descricao": _validar_codigo(registro.get("descricao"), "Descrição"),
-            "codigo_linha": str(registro.get("codigo_linha") or ""),
-            "codigo_cn": codigo,
-            "resumo_modificacao": str(registro.get("resumo_modificacao") or ""),
-            "observacao": str(registro.get("observacao") or ""),
+            **_valores_planilha(registro),
             "status": "PROGRAMADO",
             "responsavel_email": responsavel,
             "criticidade": "Média",
@@ -709,11 +914,7 @@ def _importar_cns_em_conexao(
             "data_atualizacao": _agora(),
             "usuario_criacao": actor["email"],
         }
-        try:
-            novo = conexao.execute(insert(cn_registros).values(**valores))
-        except IntegrityError:
-            resultado["duplicadas"] += 1
-            continue
+        novo = conexao.execute(insert(cn_registros).values(**valores))
         cn_id = int(novo.inserted_primary_key[0])
         for nome_etapa in ETAPAS_CN:
             conexao.execute(
@@ -740,7 +941,7 @@ def _importar_cns_em_conexao(
             conexao,
             actor["email"],
             numero,
-            "Importação da planilha",
+            CAMPO_IMPORTACAO,
             "",
             codigo,
             "CRIAÇÃO",
@@ -767,36 +968,46 @@ def importar_cns(
         return _importar_cns_em_conexao(conexao, registros, actor)
 
 
-def _limpar_todas_cns_em_conexao(
+def _arquivar_registro_cn(
     conexao: Any,
     usuario: str,
-    backup_id: int,
-) -> int:
-    registros = conexao.execute(
-        select(cn_registros).order_by(cn_registros.c.id)
-    ).mappings().all()
-    for registro in registros:
-        _auditar(
-            conexao,
-            usuario,
-            registro["numero_cn"],
-            "Registro CN",
-            json.dumps(dict(registro), ensure_ascii=False, default=str),
-            "",
-            "LIMPEZA TOTAL",
-            f"CN removida após criação do backup #{backup_id}.",
+    registro: Any,
+    tipo_auditoria: str,
+    motivo: str,
+    detalhe: str = "",
+) -> None:
+    """Arquiva a CN (soft delete). Etapas, confirmações e notificações são
+    mantidas e voltam a valer se a CN for restaurada."""
+    conexao.execute(
+        update(cn_registros)
+        .where(cn_registros.c.id == registro["id"])
+        .values(
+            excluido_em=_agora(),
+            excluido_por=usuario,
+            motivo_exclusao=motivo,
         )
-    conexao.execute(delete(cn_notificacoes))
-    conexao.execute(delete(cn_confirmacoes))
-    conexao.execute(delete(cn_etapas))
-    conexao.execute(delete(cn_registros))
-    return len(registros)
+    )
+    _auditar(
+        conexao,
+        usuario,
+        registro["numero_cn"],
+        "Situação",
+        "ATIVA",
+        "ARQUIVADA",
+        tipo_auditoria,
+        detalhe,
+        motivo=motivo,
+    )
 
 
-def limpar_dados_cns(
+def arquivar_todas_cns(
     usuario: str,
+    motivo: str,
     database_url: str | None = None,
 ) -> dict[str, int]:
+    """Substitui o antigo "Limpar dados CN": gera backup e arquiva todas as
+    CNs ativas, sem exclusão física."""
+    motivo = validar_motivo(motivo)
     inicializar_banco(database_url)
     with _engine(database_url).begin() as conexao:
         actor = exigir_permissao(conexao, usuario, "cn.administrar")
@@ -804,14 +1015,21 @@ def limpar_dados_cns(
             conexao,
             actor["email"],
         )
-        removidas = _limpar_todas_cns_em_conexao(
-            conexao,
-            actor["email"],
-            backup_id,
-        )
+        registros = conexao.execute(
+            select(cn_registros).where(CN_ATIVA).order_by(cn_registros.c.id)
+        ).mappings().all()
+        for registro in registros:
+            _arquivar_registro_cn(
+                conexao,
+                actor["email"],
+                registro,
+                TIPO_ARQUIVAMENTO,
+                motivo,
+                f"Arquivamento geral da base CN (backup #{backup_id}).",
+            )
     return {
         "backup_id": backup_id,
-        "cns_removidas": removidas,
+        "cns_arquivadas": len(registros),
         "cns_no_backup": quantidade_cns,
     }
 
@@ -822,6 +1040,8 @@ def reimportar_base_cns(
     database_url: str | None = None,
     referencias: dict[str, Any] | None = None,
 ) -> dict[str, int]:
+    """Sincroniza a base com a planilha, numa transação: CNs da planilha são
+    criadas, atualizadas ou restauradas; CNs ativas ausentes são arquivadas."""
     inicializar_banco(database_url)
     with _engine(database_url).begin() as conexao:
         actor = exigir_permissao(conexao, usuario, "cn.administrar")
@@ -829,21 +1049,39 @@ def reimportar_base_cns(
             conexao,
             actor["email"],
         )
-        removidas = _limpar_todas_cns_em_conexao(
-            conexao,
-            actor["email"],
-            backup_id,
-        )
         if referencias is not None:
             _salvar_linhas_referencias_em_conexao(
                 conexao,
                 _normalizar_linhas_referencias(referencias),
+                actor["email"],
+                MOTIVO_IMPORTACAO_REFERENCIAS,
             )
-        importacao = _importar_cns_em_conexao(conexao, registros, actor)
+        importacao = _importar_cns_em_conexao(
+            conexao, registros, actor, atualizar_existentes=True
+        )
+        numeros_planilha = {
+            str(registro.get("numero_cn") or "").strip() for registro in registros
+        }
+        ausentes = [
+            registro
+            for registro in conexao.execute(
+                select(cn_registros).where(CN_ATIVA)
+            ).mappings().all()
+            if registro["numero_cn"] not in numeros_planilha
+        ]
+        for registro in ausentes:
+            _arquivar_registro_cn(
+                conexao,
+                actor["email"],
+                registro,
+                TIPO_ARQUIVAMENTO,
+                "CN ausente na reimportação da base.",
+                f"Backup #{backup_id} gerado previamente.",
+            )
     return {
         "backup_id": backup_id,
         "cns_no_backup": quantidade_cns,
-        "cns_removidas": removidas,
+        "arquivadas": len(ausentes),
         **importacao,
     }
 
@@ -853,15 +1091,13 @@ def atualizar_cn(
     dados: dict[str, Any],
     usuario: str,
     database_url: str | None = None,
+    *,
+    motivo: str,
 ) -> None:
     inicializar_banco(database_url)
     with _engine(database_url).begin() as conexao:
         actor = exigir_permissao(conexao, usuario, "cn.editar")
-        atual = conexao.execute(
-            select(cn_registros).where(cn_registros.c.id == cn_id)
-        ).mappings().first()
-        if atual is None:
-            raise ValueError("A CN selecionada não existe.")
+        atual = _cn_ativa(conexao, cn_id)
         colunas = (
             "familia",
             "descricao",
@@ -884,11 +1120,20 @@ def atualizar_cn(
             )
         ).first() is None:
             raise ValueError("Selecione um responsável ativo cadastrado.")
-        for campo, novo in valores.items():
-            antigo = atual[campo]
-            if str(antigo or "") != str(novo or ""):
-                tipo = "ALTERAÇÃO DE RESPONSÁVEL" if campo == "responsavel_email" else "EDIÇÃO"
-                _auditar(conexao, actor["email"], atual["numero_cn"], campo, antigo, novo, tipo)
+        alterados = [
+            (campo, atual[campo], novo)
+            for campo, novo in valores.items()
+            if str(atual[campo] or "") != str(novo or "")
+        ]
+        if not alterados:
+            return
+        motivo = validar_motivo(motivo)
+        for campo, antigo, novo in alterados:
+            tipo = "ALTERAÇÃO DE RESPONSÁVEL" if campo == "responsavel_email" else "EDIÇÃO"
+            _auditar(
+                conexao, actor["email"], atual["numero_cn"], campo, antigo, novo,
+                tipo, motivo=motivo,
+            )
         conexao.execute(
             update(cn_registros)
             .where(cn_registros.c.id == cn_id)
@@ -918,63 +1163,111 @@ def atualizar_cn(
             )
 
 
-def excluir_cn(
+def arquivar_cn(
     cn_id: int,
     usuario: str,
+    motivo: str,
     database_url: str | None = None,
 ) -> None:
+    motivo = validar_motivo(motivo)
+    inicializar_banco(database_url)
+    with _engine(database_url).begin() as conexao:
+        actor = exigir_permissao(conexao, usuario, "cn.administrar")
+        registro = _cn_ativa(conexao, cn_id)
+        _arquivar_registro_cn(
+            conexao,
+            actor["email"],
+            registro,
+            TIPO_ARQUIVAMENTO,
+            motivo,
+            "CN arquivada pela Administração CN's.",
+        )
+
+
+def restaurar_cn(
+    cn_id: int,
+    usuario: str,
+    motivo: str,
+    database_url: str | None = None,
+) -> None:
+    motivo = validar_motivo(motivo)
     inicializar_banco(database_url)
     with _engine(database_url).begin() as conexao:
         actor = exigir_permissao(conexao, usuario, "cn.administrar")
         registro = conexao.execute(
-            select(cn_registros).where(cn_registros.c.id == cn_id)
+            select(cn_registros).where(cn_registros.c.id == cn_id, ~CN_ATIVA)
         ).mappings().first()
         if registro is None:
-            raise ValueError("A CN selecionada não existe.")
-
-        backup_id, _, _ = _criar_backup_cns_em_conexao(
+            raise ValueError("A CN selecionada não está arquivada.")
+        conexao.execute(
+            update(cn_registros)
+            .where(cn_registros.c.id == cn_id)
+            .values(
+                excluido_em=None,
+                excluido_por=None,
+                motivo_exclusao=None,
+                data_atualizacao=_agora(),
+            )
+        )
+        _auditar(
             conexao,
             actor["email"],
-        )
-        _excluir_registro_cn(
-            conexao,
-            actor["email"],
-            cn_id,
-            registro,
-            "EXCLUSÃO",
-            f"CN excluída pela Administração CN's após backup #{backup_id}.",
+            registro["numero_cn"],
+            "Situação",
+            "ARQUIVADA",
+            "ATIVA",
+            TIPO_RESTAURACAO,
+            "CN restaurada pela Administração CN's.",
+            motivo=motivo,
         )
 
 
-def limpar_cns_importadas(
+def listar_cns_arquivadas(
     usuario: str,
     database_url: str | None = None,
+) -> pd.DataFrame:
+    inicializar_banco(database_url)
+    with _engine(database_url).connect() as conexao:
+        exigir_permissao(conexao, usuario, "cn.administrar")
+        return pd.read_sql(
+            select(
+                cn_registros.c.id,
+                cn_registros.c.numero_cn.label("CN"),
+                cn_registros.c.descricao.label("Descrição"),
+                cn_registros.c.familia.label("Família"),
+                cn_registros.c.excluido_em.label("Arquivada em"),
+                cn_registros.c.excluido_por.label("Arquivada por"),
+                cn_registros.c.motivo_exclusao.label("Motivo"),
+            )
+            .where(~CN_ATIVA)
+            .order_by(cn_registros.c.excluido_em.desc()),
+            conexao,
+        )
+
+
+def arquivar_cns_importadas(
+    usuario: str,
+    motivo: str,
+    database_url: str | None = None,
 ) -> int:
+    motivo = validar_motivo(motivo)
     inicializar_banco(database_url)
     with _engine(database_url).begin() as conexao:
         actor = exigir_permissao(conexao, usuario, "cn.administrar")
         registros = conexao.execute(
             select(cn_registros).where(
-                cn_registros.c.numero_cn.in_(_consulta_numeros_cns_importadas())
+                CN_ATIVA,
+                cn_registros.c.numero_cn.in_(_consulta_numeros_cns_importadas()),
             )
         ).mappings().all()
-        backup_id = None
-        if registros:
-            backup_id, _, _ = _criar_backup_cns_em_conexao(
-                conexao,
-                actor["email"],
-            )
         for registro in registros:
-            _excluir_registro_cn(
+            _arquivar_registro_cn(
                 conexao,
                 actor["email"],
-                int(registro["id"]),
                 registro,
-                "LIMPEZA DE IMPORTAÇÃO",
-                (
-                    "CN importada removida pela opção Limpar importações da Administração CN's. "
-                    f"Backup #{backup_id} gerado previamente."
-                ),
+                TIPO_ARQUIVAMENTO,
+                motivo,
+                "CN importada arquivada pela opção Arquivar importações.",
             )
     return len(registros)
 
@@ -983,79 +1276,46 @@ def listar_numeros_cns_importadas(
     usuario: str,
     database_url: str | None = None,
 ) -> list[str]:
+    """Números das CNs *ativas* cuja entrada mais recente veio da planilha."""
     inicializar_banco(database_url)
     with _engine(database_url).connect() as conexao:
         exigir_permissao(conexao, usuario, "cn.administrar")
+        ativas = select(cn_registros.c.numero_cn).where(CN_ATIVA)
         return list(
             conexao.execute(
-                _consulta_numeros_cns_importadas().order_by(auditoria.c.entidade_id)
+                _consulta_numeros_cns_importadas()
+                .where(auditoria.c.entidade_id.in_(ativas))
+                .order_by(auditoria.c.entidade_id)
             ).scalars()
         )
 
 
+_TIPOS_ENTRADA_CN = ("CRIAÇÃO", TIPO_RESTAURACAO)
+
+
 def _consulta_numeros_cns_importadas() -> Any:
-    """CNs cuja criação mais recente veio da importação da planilha."""
+    """CNs cuja entrada mais recente (criação ou restauração) veio da
+    importação da planilha."""
     posterior = auditoria.alias("auditoria_posterior")
     return (
         select(auditoria.c.entidade_id)
         .where(
             auditoria.c.modulo == MODULO_CN,
-            auditoria.c.campo == "Importação da planilha",
-            auditoria.c.tipo_alteracao == "CRIAÇÃO",
+            auditoria.c.entidade_tipo == ENTIDADE_CN,
+            auditoria.c.campo == CAMPO_IMPORTACAO,
+            auditoria.c.tipo_alteracao.in_(_TIPOS_ENTRADA_CN),
             ~select(posterior.c.id)
             .where(
                 posterior.c.modulo == MODULO_CN,
+                posterior.c.entidade_tipo == ENTIDADE_CN,
                 posterior.c.entidade_id == auditoria.c.entidade_id,
-                posterior.c.tipo_alteracao == "CRIAÇÃO",
+                posterior.c.tipo_alteracao.in_(_TIPOS_ENTRADA_CN),
                 posterior.c.id > auditoria.c.id,
             )
             .exists(),
         )
         .distinct()
     )
-
-
-def _excluir_registro_cn(
-    conexao: Any,
-    usuario: str,
-    cn_id: int,
-    registro: Any,
-    tipo_auditoria: str,
-    detalhe: str,
-) -> None:
-    confirmacao = conexao.execute(
-        select(cn_confirmacoes).where(cn_confirmacoes.c.cn_id == cn_id)
-    ).mappings().first()
-    snapshot = {
-        "registro": dict(registro),
-        "etapas": [
-            dict(etapa)
-            for etapa in conexao.execute(
-                select(cn_etapas).where(cn_etapas.c.cn_id == cn_id)
-            ).mappings()
-        ],
-        "confirmacao": dict(confirmacao) if confirmacao is not None else None,
-        "notificacoes": [
-            dict(notificacao)
-            for notificacao in conexao.execute(
-                select(cn_notificacoes).where(cn_notificacoes.c.cn_id == cn_id)
-            ).mappings()
-        ],
-    }
-    _auditar(
-        conexao,
-        usuario,
-        registro["numero_cn"],
-        "Registro CN",
-        json.dumps(snapshot, ensure_ascii=False, default=str),
-        "",
-        tipo_auditoria,
-        detalhe,
-    )
-    conexao.execute(delete(cn_notificacoes).where(cn_notificacoes.c.cn_id == cn_id))
-    conexao.execute(delete(cn_confirmacoes).where(cn_confirmacoes.c.cn_id == cn_id))
-    conexao.execute(delete(cn_etapas).where(cn_etapas.c.cn_id == cn_id))
-    conexao.execute(delete(cn_registros).where(cn_registros.c.id == cn_id))
 
 
 def atualizar_etapa(
@@ -1066,7 +1326,11 @@ def atualizar_etapa(
     responsavel_email: str,
     usuario: str,
     database_url: str | None = None,
+    *,
+    motivo: str = "",
 ) -> None:
+    """Atualiza uma etapa. O motivo só é exigido quando um valor já
+    preenchido é alterado (preencher pela primeira vez não exige)."""
     if nome_etapa not in ETAPAS_CN:
         raise ValueError("Etapa inválida.")
     planejada = _data_iso(data_planejada, "Data planejada", permitir_na=True)
@@ -1083,11 +1347,7 @@ def atualizar_etapa(
             )
         ).first() is None:
             raise ValueError("Selecione um responsável ativo cadastrado.")
-        registro = conexao.execute(
-            select(cn_registros.c.numero_cn).where(cn_registros.c.id == cn_id)
-        ).first()
-        if registro is None:
-            raise ValueError("A CN selecionada não existe.")
+        registro = _cn_ativa(conexao, cn_id)
         atual = conexao.execute(
             select(cn_etapas).where(
                 cn_etapas.c.cn_id == cn_id, cn_etapas.c.etapa == nome_etapa
@@ -1107,24 +1367,35 @@ def atualizar_etapa(
             and responsavel_email.casefold() != actor["email"].casefold()
         ):
             raise PermissionError("O responsável da etapa só pode ser alterado por ADMIN/QUALIDADE.")
-        for campo, novo in (
-            ("data_planejada", planejada),
-            ("data_conclusao", conclusao),
-            ("responsavel_email", responsavel_email),
+        alterados = [
+            (campo, atual[campo], novo)
+            for campo, novo in (
+                ("data_planejada", planejada),
+                ("data_conclusao", conclusao),
+                ("responsavel_email", responsavel_email),
+            )
+            if str(atual[campo] or "") != str(novo or "")
+        ]
+        if any(
+            str(antigo or "").strip().upper() not in ("", "NA")
+            for _, antigo, _ in alterados
         ):
-            antigo = atual[campo]
-            if str(antigo or "") != str(novo or ""):
-                _auditar(
-                    conexao,
-                    actor["email"],
-                    registro.numero_cn,
-                    f"{nome_etapa} — {campo}",
-                    antigo,
-                    novo,
-                    "ALTERAÇÃO DE DATAS"
-                    if campo in ("data_planejada", "data_conclusao")
-                    else "ALTERAÇÃO DE RESPONSÁVEL",
-                )
+            motivo = validar_motivo(motivo)
+        else:
+            motivo = str(motivo or "").strip()
+        for campo, antigo, novo in alterados:
+            _auditar(
+                conexao,
+                actor["email"],
+                registro["numero_cn"],
+                f"{nome_etapa} — {campo}",
+                antigo,
+                novo,
+                "ALTERAÇÃO DE DATAS"
+                if campo in ("data_planejada", "data_conclusao")
+                else "ALTERAÇÃO DE RESPONSÁVEL",
+                motivo=motivo,
+            )
         conexao.execute(
             update(cn_etapas)
             .where(cn_etapas.c.id == atual["id"])
@@ -1149,11 +1420,7 @@ def confirmar_recebimento(
     inicializar_banco(database_url)
     with _engine(database_url).begin() as conexao:
         actor = exigir_permissao(conexao, usuario, "cn.confirmar")
-        cn = conexao.execute(
-            select(cn_registros).where(cn_registros.c.id == cn_id)
-        ).mappings().first()
-        if cn is None:
-            raise ValueError("A CN selecionada não existe.")
+        cn = _cn_ativa(conexao, cn_id)
         if cn["responsavel_email"].casefold() != actor["email"].casefold():
             raise PermissionError("Somente o responsável designado pode confirmar.")
         confirmacao = conexao.execute(
@@ -1189,11 +1456,7 @@ def confirmar_recebimento_etapa(
     agora = _agora()
     with _engine(database_url).begin() as conexao:
         actor = exigir_permissao(conexao, usuario, "cn.confirmar")
-        cn = conexao.execute(
-            select(cn_registros).where(cn_registros.c.id == cn_id)
-        ).mappings().first()
-        if cn is None:
-            raise ValueError("A CN selecionada não existe.")
+        cn = _cn_ativa(conexao, cn_id)
         etapa = conexao.execute(
             select(cn_etapas).where(
                 cn_etapas.c.cn_id == cn_id,
@@ -1312,7 +1575,9 @@ def resumir_cns(database_url: str | None = None) -> tuple[int, int]:
     inicializar_banco(database_url)
     engine = _engine(database_url)
     with engine.connect() as conexao:
-        registros = pd.read_sql(select(cn_registros.c.id), conexao)
+        registros = pd.read_sql(
+            select(cn_registros.c.id).where(CN_ATIVA), conexao
+        )
         etapas = pd.read_sql(
             select(
                 cn_etapas.c.cn_id,
@@ -1358,10 +1623,18 @@ def _carregar_cns_com_status_persistido(
                     cn_registros.c.responsavel_email == cn_responsaveis.c.email,
                 )
             )
+            .where(CN_ATIVA)
             .order_by(cn_registros.c.data_criacao.desc()),
             conexao,
         )
-        etapas = pd.read_sql(select(cn_etapas), conexao)
+        etapas = pd.read_sql(
+            select(cn_etapas)
+            .where(
+                cn_etapas.c.cn_id.in_(select(cn_registros.c.id).where(CN_ATIVA))
+            )
+            .order_by(cn_etapas.c.cn_id, cn_etapas.c.id),
+            conexao,
+        )
     if registros.empty:
         return registros, {}
     status_persistidos = {
@@ -1463,12 +1736,15 @@ def administrar_responsavel(
     ativo: bool,
     usuario: str,
     database_url: str | None = None,
+    *,
+    motivo: str,
 ) -> None:
     nome = str(nome or "").strip()
     email = _validar_email(str(email or ""))
     setor = str(setor or "").strip()
     if not nome or not setor:
         raise ValueError("Usuário, e-mail e setor são obrigatórios.")
+    motivo = validar_motivo(motivo)
 
     inicializar_banco(database_url)
     with _engine(database_url).begin() as conexao:
@@ -1519,11 +1795,13 @@ def administrar_responsavel(
                 _auditar(
                     conexao,
                     actor["email"],
-                    "RESPONSÁVEIS",
-                    f"{campo} · {email}",
+                    email,
+                    campo,
                     antigo,
                     novo,
                     "GESTÃO DE RESPONSÁVEL",
+                    motivo=motivo,
+                    entidade_tipo=ENTIDADE_RESPONSAVEL,
                 )
 
 
@@ -1538,25 +1816,38 @@ def salvar_responsavel(
         raise ValueError("Usuário, e-mail e setor são obrigatórios.")
     inicializar_banco(database_url)
     with _engine(database_url).begin() as conexao:
-        exigir_permissao(conexao, criado_por, "cn.responsaveis.editar")
+        actor = exigir_permissao(conexao, criado_por, "cn.responsaveis.editar")
+        email_normalizado = email.strip().casefold()
         atual = conexao.execute(
-            select(cn_responsaveis).where(cn_responsaveis.c.email == email.casefold())
+            select(cn_responsaveis).where(cn_responsaveis.c.email == email_normalizado)
         ).mappings().first()
+        novos = {"usuario": nome.strip(), "setor": setor.strip(), "ativo": 1}
         if atual is None:
             conexao.execute(
-                insert(cn_responsaveis).values(
-                    usuario=nome.strip(),
-                    email=email.strip().casefold(),
-                    setor=setor.strip(),
-                    ativo=1,
-                )
+                insert(cn_responsaveis).values(email=email_normalizado, **novos)
             )
+            antigos: dict[str, Any] = {}
         else:
+            antigos = dict(atual)
             conexao.execute(
                 update(cn_responsaveis)
                 .where(cn_responsaveis.c.id == atual["id"])
-                .values(usuario=nome.strip(), setor=setor.strip(), ativo=1)
+                .values(**novos)
             )
+        for campo, novo in novos.items():
+            antigo = antigos.get(campo, "")
+            if str(antigo or "") != str(novo or ""):
+                _auditar(
+                    conexao,
+                    actor["email"],
+                    email_normalizado,
+                    campo,
+                    antigo,
+                    novo,
+                    "GESTÃO DE RESPONSÁVEL",
+                    motivo=MOTIVO_RESPONSAVEL_AUTOMATICO,
+                    entidade_tipo=ENTIDADE_RESPONSAVEL,
+                )
 
 
 def carregar_auditoria(
@@ -1678,7 +1969,7 @@ def carregar_notificacoes(
         if actor["email"] != destinatario.casefold():
             raise PermissionError("Só é permitido consultar as próprias notificações.")
         exigir_permissao(conexao, usuario, "cn.ver")
-        filtros = [cn_notificacoes.c.destinatario == actor["email"]]
+        filtros = [cn_notificacoes.c.destinatario == actor["email"], CN_ATIVA]
         if lida is not None:
             filtros.append(cn_notificacoes.c.lida == int(lida))
         busca = busca.strip()
@@ -1737,6 +2028,7 @@ def carregar_todas_notificacoes_administracao(
                     cn_registros, cn_notificacoes.c.cn_id == cn_registros.c.id
                 )
             )
+            .where(CN_ATIVA)
             .order_by(cn_notificacoes.c.data_hora.desc(), cn_notificacoes.c.id.desc())
             .limit(limite)
             .offset(deslocamento),
@@ -1779,7 +2071,7 @@ def processar_escalonamentos(database_url: str | None = None) -> int:
                 cn_registros.c.data_criacao,
             )
             .join(cn_confirmacoes, cn_registros.c.id == cn_confirmacoes.c.cn_id)
-            .where(cn_confirmacoes.c.status == "PENDENTE")
+            .where(cn_confirmacoes.c.status == "PENDENTE", CN_ATIVA)
         ).mappings()
         for item in pendentes:
             inicio = item["solicitada_em"] or item["data_hora"] or item["data_criacao"]
@@ -1816,7 +2108,9 @@ def processar_escalonamentos(database_url: str | None = None) -> int:
                 cn_etapas.c.data_planejada,
                 cn_etapas.c.data_conclusao,
                 cn_etapas.c.data_recebimento,
-            ).join(cn_etapas, cn_registros.c.id == cn_etapas.c.cn_id)
+            )
+            .join(cn_etapas, cn_registros.c.id == cn_etapas.c.cn_id)
+            .where(CN_ATIVA)
         ).mappings()
         hoje = date.today()
         for etapa in etapa_rows:

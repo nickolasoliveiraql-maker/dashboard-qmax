@@ -30,6 +30,7 @@ from core.ui_feedback import (
 )
 from core.auth import (
     PAPEIS_AUDITORIA,
+    TAMANHO_MINIMO_MOTIVO,
     listar_usuarios,
     listar_usuarios_para_responsaveis,
 )
@@ -42,6 +43,10 @@ from database.cn_store import (
     CRITICIDADES,
     ETAPAS_CN,
     FAMILIA_REFERENCIA_GLOBAL,
+    MOTIVO_IMPORTACAO_REFERENCIAS,
+    arquivar_cn,
+    arquivar_cns_importadas,
+    arquivar_todas_cns,
     atualizar_cn,
     atualizar_etapa,
     baixar_backup_cns,
@@ -56,18 +61,17 @@ from database.cn_store import (
     criar_cn,
     criar_backup_cns,
     data_para_iso,
-    excluir_cn,
     importar_cns,
     administrar_responsavel,
     listar_numeros_cns_importadas,
     listar_responsaveis_administracao,
-    limpar_cns_importadas,
-    limpar_dados_cns,
+    listar_cns_arquivadas,
     listar_backups_cns,
     marcar_notificacao_lida,
     processar_notificacoes_cns,
     registrar_alerta_importacao,
     reimportar_base_cns,
+    restaurar_cn,
     salvar_referencias_cns,
     salvar_responsavel,
 )
@@ -90,6 +94,19 @@ _COLUNAS_IMPORTACAO = {
 
 def _valor_texto(valor: Any) -> str:
     return "" if valor is None else str(valor).strip()
+
+
+def _campo_motivo(chave: str, rotulo: str = "Motivo (obrigatório)") -> str:
+    """Campo de motivo exigido pela rastreabilidade (IATF 16949 §7.5.3)."""
+    return st.text_input(
+        rotulo,
+        key=chave,
+        placeholder=f"Mínimo de {TAMANHO_MINIMO_MOTIVO} caracteres",
+    ).strip()
+
+
+def _motivo_valido(motivo: str) -> bool:
+    return len(motivo) >= TAMANHO_MINIMO_MOTIVO
 
 
 def analisar_planilha_cns(conteudo: bytes) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
@@ -1063,8 +1080,9 @@ def _tela_importacao(usuario: dict[str, Any], responsaveis: pd.DataFrame) -> Non
         salvar_referencias_cns(
             st.session_state["_referencias_cns"],
             usuario["email"],
+            motivo=MOTIVO_IMPORTACAO_REFERENCIAS,
         )
-    except (PermissionError, SQLAlchemyError) as erro:
+    except (PermissionError, SQLAlchemyError, ValueError) as erro:
         logger.exception("Falha ao salvar listas de referência da planilha CN.")
         st.error(f"Não foi possível salvar as listas de Família e Descrição: {erro}")
         return
@@ -1117,7 +1135,8 @@ def _tela_importacao(usuario: dict[str, Any], responsaveis: pd.DataFrame) -> Non
         else:
             st.success(
                 f"Importação concluída: {resultado['novas']} nova(s), "
-                f"{resultado['duplicadas']} duplicada(s) ignorada(s). "
+                f"{resultado['restauradas']} arquivada(s) restaurada(s), "
+                f"{resultado['duplicadas']} já existente(s) ignorada(s). "
                 f"{len(alertas)} alerta(s) de célula auditado(s)."
             )
 
@@ -1183,47 +1202,51 @@ def _tela_backup_cns(usuario: dict[str, Any]) -> None:
         )
 
 
-def _tela_limpar_dados_cns(usuario: dict[str, Any]) -> None:
-    st.subheader("Limpar Dados CN")
+def _tela_arquivar_todas_cns(usuario: dict[str, Any]) -> None:
+    st.subheader("Arquivar todas as CNs")
     st.warning(
-        "A limpeza gera um backup persistido antes de excluir CNs, etapas, "
-        "confirmações e notificações. Usuários, permissões, responsáveis, "
-        "cadastros mestres e auditoria serão preservados."
+        "Gera um backup e arquiva todas as CNs ativas. Nada é apagado: as CNs "
+        "saem das telas operacionais, mas etapas, confirmações, notificações e "
+        "auditoria são preservadas, e cada CN pode ser restaurada em "
+        "\"CNs arquivadas\" ou pela reimportação da planilha."
     )
-    st.caption("Digite exatamente: LIMPAR DADOS CN")
+    motivo = _campo_motivo("motivo_arquivar_todas_cns")
+    st.caption("Digite exatamente: ARQUIVAR DADOS CN")
     confirmacao = st.text_input(
         "Confirmação",
-        key="confirmacao_limpeza_total_cns",
+        key="confirmacao_arquivamento_total_cns",
     )
     if st.button(
-        "Gerar backup e limpar dados CN",
+        "Gerar backup e arquivar todas as CNs",
         type="secondary",
-        disabled=confirmacao != "LIMPAR DADOS CN",
-        key="limpar_dados_cns",
+        disabled=confirmacao != "ARQUIVAR DADOS CN" or not _motivo_valido(motivo),
+        key="arquivar_todas_cns",
     ):
         try:
-            resultado = limpar_dados_cns(usuario["email"])
+            resultado = arquivar_todas_cns(usuario["email"], motivo)
             conteudo_backup = baixar_backup_cns(
                 resultado["backup_id"],
                 usuario["email"],
             )
         except (PermissionError, SQLAlchemyError, ValueError) as erro:
-            logger.exception("Falha ao gerar backup e limpar a base CN.")
-            st.error(f"Não foi possível concluir a limpeza: {erro}")
+            exibir_erro_operacao(
+                logger,
+                "Falha ao arquivar a base CN.",
+                "Não foi possível concluir o arquivamento",
+                erro,
+            )
         else:
             st.success(
                 f"Backup #{resultado['backup_id']} concluído. "
-                f"{resultado['cns_removidas']} CN(s) removida(s); "
-                "usuários, permissões e auditoria preservados."
+                f"{resultado['cns_arquivadas']} CN(s) arquivada(s)."
             )
             st.download_button(
-                "Baixar backup anterior à limpeza",
+                "Baixar backup anterior ao arquivamento",
                 conteudo_backup,
                 f"backup_cns_{resultado['backup_id']}.json",
                 "application/json",
-                key=f"download_backup_limpeza_cns_{resultado['backup_id']}",
+                key=f"download_backup_arquivamento_cns_{resultado['backup_id']}",
             )
-            st.rerun()
 
 
 def _tela_reimportar_base_cns(
@@ -1232,8 +1255,11 @@ def _tela_reimportar_base_cns(
 ) -> None:
     st.subheader("Reimportar Base CN")
     st.caption(
-        "Valida a planilha primeiro; em seguida, gera backup, substitui "
-        "a base CN em uma transação e recalcula os indicadores no próximo carregamento."
+        "Valida a planilha primeiro; em seguida, gera backup e sincroniza a "
+        "base numa única transação: CNs novas são criadas, as existentes têm "
+        "dados e prazos atualizados (conclusões e confirmações são mantidas), "
+        "as arquivadas que voltarem na planilha são restauradas e as CNs ativas "
+        "ausentes da planilha são arquivadas — nada é apagado."
     )
     arquivo = st.file_uploader(
         "Planilha base de CN's (.xlsm ou .xlsx)",
@@ -1303,9 +1329,11 @@ def _tela_reimportar_base_cns(
         else:
             st.success(
                 f"Backup #{resultado['backup_id']} criado; "
-                f"{resultado['cns_removidas']} CN(s) substituída(s) por "
                 f"{resultado['novas']} nova(s), "
-                f"{resultado['duplicadas']} duplicada(s) ignorada(s)."
+                f"{resultado['atualizadas']} atualizada(s), "
+                f"{resultado['restauradas']} restaurada(s), "
+                f"{resultado['arquivadas']} arquivada(s) por ausência na planilha, "
+                f"{resultado['duplicadas']} linha(s) duplicada(s) ignorada(s)."
             )
             st.rerun()
 
@@ -1573,6 +1601,10 @@ def _render_detalhe_cn(
                     ),
                     key=f"responsavel_editar_{registro['id']}_{etapa_selecionada}",
                 )
+                motivo_etapa = st.text_input(
+                    "Motivo (obrigatório ao alterar um valor já preenchido)",
+                    key=f"motivo_etapa_{registro['id']}_{etapa_selecionada}",
+                )
                 salvar_etapa = st.form_submit_button("Salvar etapa")
             if salvar_etapa:
                 try:
@@ -1583,6 +1615,7 @@ def _render_detalhe_cn(
                         conclusao_nova,
                         responsavel_novo,
                         usuario["email"],
+                        motivo=motivo_etapa,
                     )
                 except (ValueError, SQLAlchemyError, PermissionError) as erro:
                     logger.exception("Falha ao atualizar etapa da CN.")
@@ -1642,6 +1675,10 @@ def _render_detalhe_cn(
                     index=CRITICIDADES.index(registro["criticidade"]),
                     key=f"criticidade_cn_{registro['id']}",
                 )
+                motivo_dados = st.text_input(
+                    "Motivo da alteração (obrigatório)",
+                    key=f"motivo_dados_cn_{registro['id']}",
+                )
                 salvar_dados = st.form_submit_button("Salvar dados da CN")
             if salvar_dados:
                 try:
@@ -1669,6 +1706,7 @@ def _render_detalhe_cn(
                             "criticidade": criticidade,
                         },
                         usuario["email"],
+                        motivo=motivo_dados,
                     )
                 except (ValueError, SQLAlchemyError, PermissionError) as erro:
                     logger.exception("Falha ao editar dados gerais da CN.")
@@ -1982,6 +2020,10 @@ def _tela_responsaveis_administracao(usuario: dict[str, Any]) -> None:
             "Responsável ativo",
             value=bool(atual["ativo"]) if atual is not None else True,
         )
+        motivo_responsavel = st.text_input(
+            "Motivo (obrigatório)",
+            key=f"motivo_responsavel_cn_{responsavel_id or 'novo'}",
+        )
         salvar = st.form_submit_button("Salvar responsável", type="primary")
     if salvar:
         try:
@@ -1992,6 +2034,7 @@ def _tela_responsaveis_administracao(usuario: dict[str, Any]) -> None:
                 setor,
                 ativo,
                 usuario["email"],
+                motivo=motivo_responsavel,
             )
         except (ValueError, PermissionError, SQLAlchemyError) as erro:
             logger.exception("Falha ao salvar responsável pela Administração CN's.")
@@ -2052,6 +2095,10 @@ def _tela_cadastros_mestres(usuario: dict[str, Any]) -> None:
                 },
                 key=f"tabela_cadastros_mestres_cns_{chave_tabela}",
             )
+            motivo_cadastros = st.text_input(
+                "Motivo da alteração (obrigatório)",
+                key="motivo_cadastros_mestres_cns",
+            )
             salvar = st.form_submit_button(
                 "Salvar cadastros mestres",
                 type="primary",
@@ -2061,6 +2108,7 @@ def _tela_cadastros_mestres(usuario: dict[str, Any]) -> None:
                 salvar_referencias_cns(
                     {"linhas": editada.to_dict("records")},
                     usuario["email"],
+                    motivo=motivo_cadastros,
                 )
             except (PermissionError, SQLAlchemyError, ValueError) as erro:
                 logger.exception("Falha ao salvar os cadastros mestres de CN.")
@@ -2148,31 +2196,35 @@ def _tela_notificacoes_administracao(usuario: dict[str, Any]) -> None:
     exibir_controles_paginacao(chave_paginacao, tem_proxima)
 
 
-def _tela_limpeza_importacoes(
+def _tela_arquivar_importacoes(
     usuario: dict[str, Any],
     dataframe: pd.DataFrame,
 ) -> None:
-    st.subheader("Limpar CNs importadas")
+    st.subheader("Arquivar CNs importadas")
     st.warning(
-        "Esta ação remove permanentemente apenas CNs identificadas como criadas "
-        "pela importação da planilha, incluindo etapas, confirmações e notificações. "
-        "Os registros de auditoria serão preservados."
+        "Arquiva apenas as CNs cuja entrada mais recente veio da importação da "
+        "planilha. Nada é apagado: etapas, confirmações, notificações e "
+        "auditoria são preservadas e a CN pode ser restaurada."
     )
     try:
         numeros_importados = set(
             listar_numeros_cns_importadas(usuario["email"])
         )
     except (PermissionError, SQLAlchemyError) as erro:
-        logger.exception("Falha ao identificar CNs importadas para limpeza.")
-        st.error(f"Não foi possível identificar as CNs importadas: {erro}")
+        exibir_erro_operacao(
+            logger,
+            "Falha ao identificar CNs importadas para arquivamento.",
+            "Não foi possível identificar as CNs importadas",
+            erro,
+        )
         return
 
     registros_importados = dataframe[
         dataframe["numero_cn"].astype(str).isin(numeros_importados)
     ]
-    st.metric("CNs importadas que serão removidas", len(registros_importados))
+    st.metric("CNs importadas que serão arquivadas", len(registros_importados))
     if registros_importados.empty:
-        st.info("Não há CNs importadas ativas para limpar.")
+        st.info("Não há CNs importadas ativas para arquivar.")
         return
 
     st.dataframe(
@@ -2180,27 +2232,85 @@ def _tela_limpeza_importacoes(
         hide_index=True,
         use_container_width=True,
     )
-    st.caption("Para habilitar a limpeza, digite exatamente: LIMPAR IMPORTAÇÕES")
+    motivo = _campo_motivo("motivo_arquivar_importacoes_cns")
+    st.caption("Para habilitar, digite exatamente: ARQUIVAR IMPORTAÇÕES")
     confirmacao = st.text_input(
         "Confirmação",
-        key="confirmacao_limpeza_importacoes_cns",
+        key="confirmacao_arquivar_importacoes_cns",
     )
     if st.button(
-        "Limpar CNs importadas",
+        "Arquivar CNs importadas",
         type="secondary",
-        disabled=confirmacao != "LIMPAR IMPORTAÇÕES",
-        key="limpar_importacoes_cns",
+        disabled=confirmacao != "ARQUIVAR IMPORTAÇÕES" or not _motivo_valido(motivo),
+        key="arquivar_importacoes_cns",
     ):
         try:
-            quantidade = limpar_cns_importadas(usuario["email"])
+            quantidade = arquivar_cns_importadas(usuario["email"], motivo)
         except (PermissionError, SQLAlchemyError, ValueError) as erro:
-            logger.exception("Falha ao limpar CNs importadas.")
-            st.error(f"Não foi possível limpar as CNs importadas: {erro}")
+            exibir_erro_operacao(
+                logger,
+                "Falha ao arquivar CNs importadas.",
+                "Não foi possível arquivar as CNs importadas",
+                erro,
+            )
         else:
             st.session_state["_resultado_limpeza_importacoes_cns"] = (
-                f"{quantidade} CN(s) importada(s) removida(s). "
-                "A auditoria foi preservada."
+                f"{quantidade} CN(s) importada(s) arquivada(s). "
+                "Podem ser restauradas em \"CNs arquivadas\"."
             )
+            st.rerun()
+
+
+def _tela_cns_arquivadas(usuario: dict[str, Any]) -> None:
+    st.subheader("CNs arquivadas")
+    try:
+        arquivadas = listar_cns_arquivadas(usuario["email"])
+    except (PermissionError, SQLAlchemyError) as erro:
+        exibir_erro_operacao(
+            logger,
+            "Falha ao listar CNs arquivadas.",
+            "Não foi possível listar as CNs arquivadas",
+            erro,
+        )
+        return
+    if arquivadas.empty:
+        st.info("Não há CNs arquivadas.")
+        return
+    arquivadas["Arquivada em"] = arquivadas["Arquivada em"].map(
+        _formatar_data_hora_local
+    )
+    st.dataframe(
+        arquivadas.drop(columns=["id"]),
+        hide_index=True,
+        use_container_width=True,
+    )
+    opcoes = {
+        f"{linha.CN} — {linha.Descrição}": int(linha.id)
+        for linha in arquivadas.itertuples(index=False)
+    }
+    escolha = st.selectbox(
+        "CN a restaurar",
+        list(opcoes),
+        key="cn_arquivada_restaurar",
+    )
+    motivo = _campo_motivo("motivo_restaurar_cn")
+    if st.button(
+        "Restaurar CN",
+        type="primary",
+        disabled=not _motivo_valido(motivo),
+        key="restaurar_cn_arquivada",
+    ):
+        try:
+            restaurar_cn(opcoes[escolha], usuario["email"], motivo)
+        except (ValueError, PermissionError, SQLAlchemyError) as erro:
+            exibir_erro_operacao(
+                logger,
+                "Falha ao restaurar CN arquivada.",
+                "Não foi possível restaurar a CN",
+                erro,
+            )
+        else:
+            st.success("CN restaurada; a restauração foi registrada na auditoria.")
             st.rerun()
 
 
@@ -2254,29 +2364,35 @@ def _tela_registros_administracao(
 
     registro = selecionado.iloc[0]
     st.divider()
-    st.warning(
-        "A exclusão remove a CN, suas etapas, confirmações e notificações. "
-        "O evento de exclusão permanecerá na auditoria."
-    )
-    confirmar_exclusao = st.checkbox(
-        f"Confirmo a exclusão definitiva de {_formatar_identificador_cn(registro['numero_cn'])}",
-        key=f"confirmar_excluir_cn_{registro['id']}",
-    )
-    if st.button(
-        "Excluir CN",
-        type="secondary",
-        disabled=not confirmar_exclusao,
-        key=f"excluir_cn_admin_{registro['id']}",
-    ):
-        try:
-            excluir_cn(int(registro["id"]), usuario["email"])
-        except (ValueError, PermissionError, SQLAlchemyError) as erro:
-            logger.exception("Falha ao excluir CN pela administração.")
-            st.error(f"Não foi possível excluir a CN: {erro}")
-        else:
-            st.session_state.pop("_cn_admin_detalhe_id", None)
-            st.success("CN excluída; o evento foi preservado na auditoria.")
-            st.rerun()
+    with st.expander("Arquivar esta CN"):
+        st.caption(
+            "A CN sai das telas operacionais; nada é apagado e ela pode ser "
+            "restaurada em \"CNs arquivadas\"."
+        )
+        motivo = _campo_motivo(f"motivo_arquivar_cn_{registro['id']}")
+        confirmar = st.checkbox(
+            f"Confirmo o arquivamento de {_formatar_identificador_cn(registro['numero_cn'])}",
+            key=f"confirmar_arquivar_cn_{registro['id']}",
+        )
+        if st.button(
+            "Arquivar CN",
+            type="secondary",
+            disabled=not (confirmar and _motivo_valido(motivo)),
+            key=f"arquivar_cn_admin_{registro['id']}",
+        ):
+            try:
+                arquivar_cn(int(registro["id"]), usuario["email"], motivo)
+            except (ValueError, PermissionError, SQLAlchemyError) as erro:
+                exibir_erro_operacao(
+                    logger,
+                    "Falha ao arquivar CN pela administração.",
+                    "Não foi possível arquivar a CN",
+                    erro,
+                )
+            else:
+                st.session_state.pop("_cn_admin_detalhe_id", None)
+                st.success("CN arquivada; o evento foi registrado na auditoria.")
+                st.rerun()
     _render_detalhe_cn(usuario, responsaveis, registro)
 
 
@@ -2290,10 +2406,11 @@ def _tela_administracao_cns(usuario: dict[str, Any]) -> None:
         "Seção administrativa",
         [
             "Gerenciar CNs",
-            "Limpar importações",
+            "Arquivar importações",
+            "🗄 CNs arquivadas",
             "📦 Backup CN",
             "🔄 Reimportar Base",
-            "🗑 Limpar Dados CN",
+            "🗄 Arquivar todas",
             "Notificações CN",
             "Auditoria CN",
         ],
@@ -2302,7 +2419,7 @@ def _tela_administracao_cns(usuario: dict[str, Any]) -> None:
         label_visibility="collapsed",
     )
     st.caption(f"Q-MAX › Gestão de CNs › Administração › {menu}")
-    precisa_dataframe = menu in {"Gerenciar CNs", "Limpar importações"}
+    precisa_dataframe = menu in {"Gerenciar CNs", "Arquivar importações"}
     precisa_responsaveis = menu in {"Gerenciar CNs", "🔄 Reimportar Base"}
     try:
         dataframe = carregar_cns() if precisa_dataframe else pd.DataFrame()
@@ -2318,14 +2435,16 @@ def _tela_administracao_cns(usuario: dict[str, Any]) -> None:
 
     if menu == "Gerenciar CNs":
         _tela_registros_administracao(usuario, responsaveis, dataframe)
-    elif menu == "Limpar importações":
-        _tela_limpeza_importacoes(usuario, dataframe)
+    elif menu == "Arquivar importações":
+        _tela_arquivar_importacoes(usuario, dataframe)
+    elif menu == "🗄 CNs arquivadas":
+        _tela_cns_arquivadas(usuario)
     elif menu == "📦 Backup CN":
         _tela_backup_cns(usuario)
     elif menu == "🔄 Reimportar Base":
         _tela_reimportar_base_cns(usuario, responsaveis)
-    elif menu == "🗑 Limpar Dados CN":
-        _tela_limpar_dados_cns(usuario)
+    elif menu == "🗄 Arquivar todas":
+        _tela_arquivar_todas_cns(usuario)
     elif menu == "Notificações CN":
         _tela_notificacoes_administracao(usuario)
     elif menu == "Auditoria CN":
