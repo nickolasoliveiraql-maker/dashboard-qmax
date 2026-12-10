@@ -59,6 +59,12 @@ PAINEIS = [
         "Administração",
         "Mantenha os cadastros mestres compartilhados de CNs.",
     ),
+    (
+        "Cadastros Mestres",
+        "🗂️",
+        "Cadastros Mestres",
+        "Clientes, projetos, part numbers, linhas, postos, turnos e defeitos.",
+    ),
 ]
 
 PAINEIS_POR_NOME = {painel[0]: painel for painel in PAINEIS}
@@ -111,6 +117,13 @@ CARDS_CENTRAL = (
         "📏",
         GRUPOS_FERRAMENTAS["grupo_calibracao"]["descricao"],
         "grupo_calibracao",
+    ),
+    (
+        "Cadastros Mestres",
+        "🗂️",
+        "Base única de clientes, projetos, part numbers, linhas, postos, "
+        "turnos e defeitos usada por todos os módulos.",
+        "Cadastros Mestres",
     ),
     (
         "Administração",

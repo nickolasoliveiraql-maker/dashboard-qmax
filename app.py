@@ -30,6 +30,7 @@ from core.calibration_management import (
     render_gestao_calibracao,
 )
 from core.administration import render_administracao_global
+from core.master_data_management import PAINEL_CADASTROS, render_cadastros_mestres
 from core.home_navigation import (
     CARDS_CENTRAL,
     DESTINOS_VALIDOS,
@@ -2445,6 +2446,8 @@ if tipo_painel == "Home":
                     if destino in GRUPOS_FERRAMENTAS
                     else "Acessar custos →"
                     if destino == "Custos da não Qualidade"
+                    else "Abrir cadastros →"
+                    if destino == "Cadastros Mestres"
                     else "Acessar administração →"
                 )
                 if st.button(
@@ -2897,6 +2900,8 @@ elif tipo_painel == "Gestão de CN's":
         render_gestao_cns(usuario_logado)
 elif tipo_painel == "⚙ Administração":
     render_administracao_global(usuario_logado)
+elif tipo_painel == PAINEL_CADASTROS:
+    render_cadastros_mestres(usuario_logado)
 elif tipo_painel == "Custos da não Qualidade":
     try:
         colunas_adicionais = None

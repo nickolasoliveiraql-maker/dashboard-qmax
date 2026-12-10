@@ -1,0 +1,468 @@
+"""Tela genérica dos cadastros mestres (``md_*``).
+
+Uma única tela atende todos os cadastros declarados em
+``database.master_data.CADASTROS``: lista com busca e filtro de inativos,
+inclusão, edição com motivo e desativação/reativação com motivo. As regras
+de negócio e as permissões são verificadas no servidor; aqui a interface só
+esconde o que o perfil não pode fazer.
+"""
+
+from __future__ import annotations
+
+from datetime import date, datetime, time
+from decimal import Decimal
+import logging
+from typing import Any, Iterable, Mapping
+
+import pandas as pd
+import streamlit as st
+from sqlalchemy.exc import SQLAlchemyError
+
+from core.auth import TAMANHO_MINIMO_MOTIVO, tem_permissao
+from core.time_utils import converter_para_horario_local
+from core.ui_feedback import confirmar_acao_sensivel, exibir_erro_operacao
+from database.master_data import (
+    CADASTROS,
+    PERMISSAO_EDITAR,
+    Cadastro,
+    Campo,
+    atualizar_registro,
+    criar_registro,
+    desativar_registro,
+    listar_registros,
+    opcoes_referencia,
+    reativar_registro,
+)
+
+
+logger = logging.getLogger(__name__)
+
+PAINEL_CADASTROS = "Cadastros Mestres"
+_ERROS_TRATADOS = (SQLAlchemyError, ValueError, PermissionError)
+
+
+# ---------------------------------------------------------------------------
+# Formatação (funções puras, testáveis sem Streamlit)
+# ---------------------------------------------------------------------------
+
+
+def formatar_valor(campo: Campo | None, valor: Any, rotulos: Mapping[int, str]) -> str:
+    if valor is None:
+        return ""
+    if campo is not None and campo.tipo == "referencia":
+        return rotulos.get(valor, f"#{valor}")
+    if isinstance(valor, bool):
+        return "Sim" if valor else "Não"
+    if isinstance(valor, Decimal):
+        texto = format(valor.normalize(), "f")
+        return texto.replace(".", ",")
+    if isinstance(valor, datetime):
+        return converter_para_horario_local(valor).strftime("%d/%m/%Y %H:%M")
+    if isinstance(valor, date):
+        return valor.strftime("%d/%m/%Y")
+    if isinstance(valor, time):
+        return valor.strftime("%H:%M")
+    return str(valor)
+
+
+def tabela_exibicao(
+    cadastro: Cadastro,
+    registros: Iterable[Mapping[str, Any]],
+    rotulos_referencia: Mapping[str, Mapping[int, str]],
+    *,
+    incluir_inativos: bool = False,
+) -> pd.DataFrame:
+    """Converte os registros em tabela legível (referências pelo código)."""
+    linhas = []
+    for registro in registros:
+        linha = {
+            cadastro.rotulo_codigo: registro["codigo"],
+            cadastro.rotulo_descricao: registro["descricao"],
+        }
+        for campo in cadastro.campos:
+            if campo.nome not in registro:
+                continue  # campo oculto para o perfil (ex.: custo padrão)
+            linha[campo.rotulo] = formatar_valor(
+                campo,
+                registro[campo.nome],
+                rotulos_referencia.get(campo.referencia or "", {}),
+            )
+        if incluir_inativos:
+            linha["Situação"] = "Ativo" if registro["ativo"] else "Inativo"
+            linha["Motivo da desativação"] = registro.get("motivo_desativacao") or ""
+        linha["Atualizado por"] = registro["atualizado_por"]
+        linha["Atualizado em"] = formatar_valor(None, registro["atualizado_em"], {})
+        linhas.append(linha)
+    return pd.DataFrame(linhas)
+
+
+def _rotulo_registro(registro: Mapping[str, Any]) -> str:
+    return f"{registro['codigo']} — {registro['descricao']}"
+
+
+# ---------------------------------------------------------------------------
+# Componentes
+# ---------------------------------------------------------------------------
+
+
+def _motivo_valido(motivo: str) -> bool:
+    return len((motivo or "").strip()) >= TAMANHO_MINIMO_MOTIVO
+
+
+def _campo_motivo(chave: str, rotulo: str) -> str:
+    return st.text_input(
+        f"{rotulo} (obrigatório)",
+        key=chave,
+        max_chars=500,
+        help=(
+            "Registrado na trilha de auditoria. "
+            f"Mínimo de {TAMANHO_MINIMO_MOTIVO} caracteres."
+        ),
+    )
+
+
+def _widget_campo(
+    campo: Campo,
+    chave: str,
+    valor_atual: Any,
+    opcoes_ref: Mapping[int, str],
+) -> Any:
+    rotulo = f"{campo.rotulo}{' *' if campo.obrigatorio else ''}"
+    if campo.tipo == "texto":
+        return st.text_input(
+            rotulo, value=valor_atual or "", key=chave, max_chars=campo.tamanho_maximo
+        )
+    if campo.tipo == "opcao":
+        opcoes = list(campo.opcoes) if campo.obrigatorio else ["", *campo.opcoes]
+        indice = opcoes.index(valor_atual) if valor_atual in opcoes else 0
+        return st.selectbox(rotulo, opcoes, index=indice, key=chave)
+    if campo.tipo == "decimal":
+        texto = "" if valor_atual is None else formatar_valor(campo, valor_atual, {})
+        return st.text_input(
+            rotulo, value=texto, key=chave, placeholder="ex.: 98,5"
+        )
+    if campo.tipo == "data":
+        return st.date_input(rotulo, value=valor_atual, key=chave, format="DD/MM/YYYY")
+    if campo.tipo == "hora":
+        return st.time_input(rotulo, value=valor_atual, key=chave, step=60)
+    if campo.tipo == "booleano":
+        return st.checkbox(rotulo, value=bool(valor_atual), key=chave)
+    if campo.tipo == "referencia":
+        opcoes: dict[Any, str] = dict(opcoes_ref)
+        if valor_atual is not None and valor_atual not in opcoes:
+            # Referência atual ficou inativa: pode ser mantida, não escolhida.
+            opcoes = {valor_atual: f"#{valor_atual} (inativo)", **opcoes}
+        if not campo.obrigatorio or not opcoes:
+            opcoes = {None: "— não informado —", **opcoes}
+        chaves = list(opcoes)
+        indice = chaves.index(valor_atual) if valor_atual in chaves else 0
+        return st.selectbox(
+            rotulo, chaves, index=indice, key=chave, format_func=opcoes.__getitem__
+        )
+    raise ValueError(f"Tipo de campo não suportado: {campo.tipo!r}.")
+
+
+def _carregar_rotulos(
+    cadastro: Cadastro, email: str, *, incluir_inativos: bool
+) -> dict[str, dict[int, str]]:
+    return {
+        campo.referencia: opcoes_referencia(
+            campo.referencia, email, incluir_inativos=incluir_inativos
+        )
+        for campo in cadastro.campos
+        if campo.tipo == "referencia"
+    }
+
+
+def _campos_visiveis(cadastro: Cadastro, usuario: Mapping[str, Any]) -> list[Campo]:
+    return [
+        campo
+        for campo in cadastro.campos
+        if campo.permissao is None or tem_permissao(usuario, campo.permissao)
+    ]
+
+
+def _formulario_novo(cadastro: Cadastro, usuario: Mapping[str, Any]) -> None:
+    try:
+        ativos = _carregar_rotulos(cadastro, usuario["email"], incluir_inativos=False)
+    except _ERROS_TRATADOS as erro:
+        exibir_erro_operacao(
+            logger, "Falha ao carregar opções do cadastro.",
+            "Não foi possível carregar as opções", erro,
+        )
+        return
+    faltando = [
+        CADASTROS[campo.referencia].rotulo
+        for campo in cadastro.campos
+        if campo.tipo == "referencia" and campo.obrigatorio and not ativos[campo.referencia]
+    ]
+    if faltando:
+        st.info(
+            "Antes de cadastrar aqui, inclua pelo menos um registro ativo em: "
+            + ", ".join(faltando) + "."
+        )
+        return
+    prefixo = f"md_novo_{cadastro.chave}"
+    with st.form(prefixo, clear_on_submit=True):
+        dados: dict[str, Any] = {
+            "codigo": st.text_input(
+                f"{cadastro.rotulo_codigo} *", key=f"{prefixo}_codigo", max_chars=60,
+                help="Não pode ser alterado depois. Letras, números e . _ / -",
+            ),
+            "descricao": st.text_input(
+                f"{cadastro.rotulo_descricao} *", key=f"{prefixo}_descricao",
+                max_chars=300,
+            ),
+        }
+        for campo in _campos_visiveis(cadastro, usuario):
+            dados[campo.nome] = _widget_campo(
+                campo, f"{prefixo}_{campo.nome}", None,
+                ativos.get(campo.referencia or "", {}),
+            )
+        enviado = st.form_submit_button("Cadastrar")
+    if enviado:
+        try:
+            criar_registro(cadastro.chave, dados, usuario["email"])
+        except _ERROS_TRATADOS as erro:
+            exibir_erro_operacao(
+                logger, "Falha ao criar registro de cadastro mestre.",
+                "Não foi possível cadastrar", erro,
+            )
+        else:
+            st.session_state["md_mensagem"] = (
+                f"{cadastro.rotulo}: {str(dados['codigo']).strip().upper()} cadastrado."
+            )
+            st.rerun()
+
+
+def _formulario_editar(
+    cadastro: Cadastro, usuario: Mapping[str, Any], ativos: list[dict[str, Any]]
+) -> None:
+    if not ativos:
+        st.info("Não há registros ativos para editar.")
+        return
+    por_id = {registro["id"]: registro for registro in ativos}
+    registro_id = st.selectbox(
+        "Registro", list(por_id), key=f"md_editar_sel_{cadastro.chave}",
+        format_func=lambda chave: _rotulo_registro(por_id[chave]),
+    )
+    registro = por_id[registro_id]
+    try:
+        rotulos = _carregar_rotulos(cadastro, usuario["email"], incluir_inativos=False)
+    except _ERROS_TRATADOS as erro:
+        exibir_erro_operacao(
+            logger, "Falha ao carregar opções do cadastro.",
+            "Não foi possível carregar as opções", erro,
+        )
+        return
+    # A chave inclui o id: ao trocar de registro, o formulário é recarregado.
+    prefixo = f"md_editar_{cadastro.chave}_{registro_id}"
+    with st.form(prefixo):
+        st.text_input(
+            cadastro.rotulo_codigo, value=registro["codigo"], disabled=True,
+            key=f"{prefixo}_codigo",
+        )
+        alteracoes: dict[str, Any] = {
+            "descricao": st.text_input(
+                f"{cadastro.rotulo_descricao} *", value=registro["descricao"],
+                key=f"{prefixo}_descricao", max_chars=300,
+            )
+        }
+        for campo in _campos_visiveis(cadastro, usuario):
+            alteracoes[campo.nome] = _widget_campo(
+                campo, f"{prefixo}_{campo.nome}", registro.get(campo.nome),
+                rotulos.get(campo.referencia or "", {}),
+            )
+        motivo = _campo_motivo(f"{prefixo}_motivo", "Motivo da alteração")
+        enviado = st.form_submit_button("Salvar alterações")
+    if enviado:
+        try:
+            alterados = atualizar_registro(
+                cadastro.chave, registro_id, alteracoes, usuario["email"], motivo=motivo
+            )
+        except _ERROS_TRATADOS as erro:
+            exibir_erro_operacao(
+                logger, "Falha ao atualizar registro de cadastro mestre.",
+                "Não foi possível salvar", erro,
+            )
+        else:
+            if not alterados:
+                st.info("Nenhuma alteração para salvar.")
+            else:
+                st.session_state["md_mensagem"] = (
+                    f"{registro['codigo']}: {alterados} campo(s) atualizado(s)."
+                )
+                st.rerun()
+
+
+def _situacao(
+    cadastro: Cadastro,
+    usuario: Mapping[str, Any],
+    registros: list[dict[str, Any]],
+) -> None:
+    ativos = {r["id"]: r for r in registros if r["ativo"]}
+    inativos = {r["id"]: r for r in registros if not r["ativo"]}
+    coluna_desativar, coluna_reativar = st.columns(2)
+    with coluna_desativar:
+        st.markdown("**Desativar**")
+        if not ativos:
+            st.caption("Não há registros ativos.")
+        else:
+            escolha = st.selectbox(
+                "Registro a desativar", list(ativos),
+                key=f"md_desativar_sel_{cadastro.chave}",
+                format_func=lambda chave: _rotulo_registro(ativos[chave]),
+            )
+            motivo = _campo_motivo(
+                f"md_desativar_motivo_{cadastro.chave}", "Motivo da desativação"
+            )
+            confirmar = confirmar_acao_sensivel(
+                f"md_desativar_confirma_{cadastro.chave}_{escolha}",
+                f"a desativação de {ativos[escolha]['codigo']}",
+            )
+            if st.button(
+                "Desativar", key=f"md_desativar_btn_{cadastro.chave}",
+                disabled=not (confirmar and _motivo_valido(motivo)),
+            ):
+                try:
+                    desativar_registro(
+                        cadastro.chave, escolha, usuario["email"], motivo=motivo
+                    )
+                except _ERROS_TRATADOS as erro:
+                    exibir_erro_operacao(
+                        logger, "Falha ao desativar registro de cadastro mestre.",
+                        "Não foi possível desativar", erro,
+                    )
+                else:
+                    st.session_state["md_mensagem"] = (
+                        f"{ativos[escolha]['codigo']} desativado."
+                    )
+                    st.rerun()
+    with coluna_reativar:
+        st.markdown("**Reativar**")
+        if not inativos:
+            st.caption("Não há registros inativos.")
+        else:
+            escolha_inativo = st.selectbox(
+                "Registro a reativar", list(inativos),
+                key=f"md_reativar_sel_{cadastro.chave}",
+                format_func=lambda chave: _rotulo_registro(inativos[chave]),
+            )
+            motivo_reativar = _campo_motivo(
+                f"md_reativar_motivo_{cadastro.chave}", "Motivo da reativação"
+            )
+            if st.button(
+                "Reativar", key=f"md_reativar_btn_{cadastro.chave}",
+                disabled=not _motivo_valido(motivo_reativar),
+            ):
+                try:
+                    reativar_registro(
+                        cadastro.chave, escolha_inativo, usuario["email"],
+                        motivo=motivo_reativar,
+                    )
+                except _ERROS_TRATADOS as erro:
+                    exibir_erro_operacao(
+                        logger, "Falha ao reativar registro de cadastro mestre.",
+                        "Não foi possível reativar", erro,
+                    )
+                else:
+                    st.session_state["md_mensagem"] = (
+                        f"{inativos[escolha_inativo]['codigo']} reativado."
+                    )
+                    st.rerun()
+
+
+# ---------------------------------------------------------------------------
+# Tela
+# ---------------------------------------------------------------------------
+
+
+def render_cadastros_mestres(usuario: Mapping[str, Any]) -> None:
+    if not tem_permissao(usuario, "cadastros.ver"):
+        st.error("Seu perfil não tem acesso aos cadastros mestres.")
+        return
+    pode_editar = tem_permissao(usuario, PERMISSAO_EDITAR)
+
+    chave = st.selectbox(
+        "Cadastro",
+        list(CADASTROS),
+        format_func=lambda item: CADASTROS[item].rotulo,
+        key="md_cadastro_ativo",
+    )
+    cadastro = CADASTROS[chave]
+    st.caption(f"Q-MAX › Cadastros Mestres › {cadastro.rotulo}")
+    if not pode_editar:
+        st.caption("🔒 Seu perfil permite apenas consulta dos cadastros.")
+
+    mensagem = st.session_state.pop("md_mensagem", None)
+    if mensagem:
+        st.success(mensagem)
+
+    coluna_busca, coluna_inativos = st.columns([3, 1])
+    busca = coluna_busca.text_input(
+        "Buscar por código ou descrição", key=f"md_busca_{chave}"
+    )
+    incluir_inativos = coluna_inativos.checkbox(
+        "Mostrar inativos", key=f"md_inativos_{chave}"
+    )
+    try:
+        registros = listar_registros(
+            chave, usuario["email"], incluir_inativos=incluir_inativos, busca=busca
+        )
+        rotulos = _carregar_rotulos(cadastro, usuario["email"], incluir_inativos=True)
+    except _ERROS_TRATADOS as erro:
+        exibir_erro_operacao(
+            logger, "Falha ao listar cadastro mestre.",
+            "Não foi possível carregar o cadastro", erro,
+        )
+        return
+
+    if registros:
+        st.dataframe(
+            tabela_exibicao(
+                cadastro, registros, rotulos, incluir_inativos=incluir_inativos
+            ),
+            hide_index=True,
+            width="stretch",
+        )
+        st.caption(f"{len(registros)} registro(s).")
+    else:
+        st.info("Nenhum registro encontrado.")
+
+    if not pode_editar:
+        return
+
+    with st.expander("➕ Novo registro"):
+        _formulario_novo(cadastro, usuario)
+    with st.expander("✏️ Editar registro"):
+        try:
+            ativos = listar_registros(chave, usuario["email"])
+        except _ERROS_TRATADOS as erro:
+            exibir_erro_operacao(
+                logger, "Falha ao listar cadastro mestre.",
+                "Não foi possível carregar o cadastro", erro,
+            )
+        else:
+            _formulario_editar(cadastro, usuario, ativos)
+    with st.expander("🔁 Desativar ou reativar"):
+        st.caption(
+            "Registros nunca são apagados. Não é possível desativar um registro "
+            "usado por outro cadastro ativo."
+        )
+        try:
+            todos = listar_registros(chave, usuario["email"], incluir_inativos=True)
+        except _ERROS_TRATADOS as erro:
+            exibir_erro_operacao(
+                logger, "Falha ao listar cadastro mestre.",
+                "Não foi possível carregar o cadastro", erro,
+            )
+        else:
+            _situacao(cadastro, usuario, todos)
+
+
+__all__ = [
+    "PAINEL_CADASTROS",
+    "formatar_valor",
+    "render_cadastros_mestres",
+    "tabela_exibicao",
+]
