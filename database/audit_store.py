@@ -346,23 +346,59 @@ def registrar_alteracao_conexao(
     detalhe: str = "",
 ) -> None:
     """Grava uma alteração de campo na transação corrente."""
-    entidade = valor_auditoria(entidade_id)
     conexao.execute(
         insert(auditoria).values(
-            data_hora=agora_utc(),
-            usuario=str(usuario).strip(),
-            modulo=modulo,
-            entidade_tipo=entidade_tipo,
-            entidade_id=entidade,
-            entidade_chave=normalizar_codigo(entidade),
-            campo=str(campo).strip(),
-            valor_antigo=valor_auditoria(valor_antigo),
-            valor_novo=valor_auditoria(valor_novo),
-            tipo_alteracao=(tipo_alteracao.strip().upper() or "EDIÇÃO"),
-            motivo=str(motivo or "").strip(),
-            detalhe=str(detalhe or "").strip(),
+            **montar_alteracao(
+                usuario=usuario,
+                modulo=modulo,
+                entidade_tipo=entidade_tipo,
+                entidade_id=entidade_id,
+                campo=campo,
+                valor_antigo=valor_antigo,
+                valor_novo=valor_novo,
+                tipo_alteracao=tipo_alteracao,
+                motivo=motivo,
+                detalhe=detalhe,
+            )
         )
     )
+
+
+def montar_alteracao(
+    *,
+    usuario: str,
+    modulo: str,
+    entidade_tipo: str,
+    entidade_id: Any,
+    campo: str,
+    valor_antigo: Any,
+    valor_novo: Any,
+    tipo_alteracao: str = "EDIÇÃO",
+    motivo: str = "",
+    detalhe: str = "",
+) -> dict[str, Any]:
+    """Linha de auditoria pronta para inserção (usada também em lote)."""
+    entidade = valor_auditoria(entidade_id)
+    return {
+        "data_hora": agora_utc(),
+        "usuario": str(usuario).strip(),
+        "modulo": modulo,
+        "entidade_tipo": entidade_tipo,
+        "entidade_id": entidade,
+        "entidade_chave": normalizar_codigo(entidade),
+        "campo": str(campo).strip(),
+        "valor_antigo": valor_auditoria(valor_antigo),
+        "valor_novo": valor_auditoria(valor_novo),
+        "tipo_alteracao": (tipo_alteracao.strip().upper() or "EDIÇÃO"),
+        "motivo": str(motivo or "").strip(),
+        "detalhe": str(detalhe or "").strip(),
+    }
+
+
+def registrar_alteracoes_em_lote(conexao: Any, linhas: list[dict[str, Any]]) -> None:
+    """Insere várias linhas montadas por ``montar_alteracao`` de uma vez."""
+    if linhas:
+        conexao.execute(insert(auditoria), linhas)
 
 
 def registrar_evento_conexao(

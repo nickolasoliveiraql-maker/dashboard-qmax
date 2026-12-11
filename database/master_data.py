@@ -45,17 +45,25 @@ from sqlalchemy import (
     Time,
     func,
     insert,
+    inspect,
     or_,
     select,
     update,
 )
 from sqlalchemy.exc import IntegrityError
+from sqlalchemy.schema import CreateTable
 
 from core.auth import exigir_permissao, tem_permissao, validar_motivo
 from core.text_utils import normalizar_codigo
 from core.time_utils import agora_utc
 from database.audit_store import MODULO_CADASTROS, registrar_alteracao_conexao
-from database.engine import inicializar_esquema, metadata, obter_engine
+from database.engine import (
+    colunas_da_tabela,
+    inicializar_esquema,
+    metadata,
+    migracao,
+    obter_engine,
+)
 
 
 PERMISSAO_VER = "cadastros.ver"
@@ -67,9 +75,10 @@ TIPO_REATIVACAO = "REATIVAÇÃO"
 
 TAMANHO_CODIGO = 60
 TAMANHO_DESCRICAO = 300
-# Letras/números e separadores usuais de PN (ex.: 5G1.971.111.A, L01-P03).
+# Letras/números e separadores usuais de PN (ex.: 5G1.971.111.A, L01-P03) e
+# parênteses (famílias como "INSTRUMENT PANEL (IP)").
 # ":" fica de fora porque é o separador dos QR Codes (ex.: POSTO:L01-P03).
-_PADRAO_CODIGO = re.compile(r"[A-Z0-9][A-Z0-9 ._/-]*")
+_PADRAO_CODIGO = re.compile(r"[A-Z0-9][A-Z0-9 ._/()-]*")
 
 FASES_PROJETO = ("PROTÓTIPO", "PRÉ-SÉRIE", "SÉRIE", "REPOSIÇÃO")
 TIPOS_POSTO = ("MONTAGEM", "TESTE ELÉTRICO", "MESA", "POKA-YOKE", "INSPEÇÃO")
@@ -198,7 +207,7 @@ _DECLARACOES: tuple[dict[str, Any], ...] = (
         tabela="md_projetos",
         campos=(
             Campo("cliente_id", "Cliente", "referencia", True, referencia="clientes"),
-            Campo("fase", "Fase", "opcao", True, opcoes=FASES_PROJETO),
+            Campo("fase", "Fase", "opcao", opcoes=FASES_PROJETO),
             Campo("data_sop", "Data de SOP", "data"),
         ),
     ),
@@ -233,7 +242,13 @@ _DECLARACOES: tuple[dict[str, Any], ...] = (
             Campo("projeto_id", "Projeto", "referencia", True, referencia="projetos"),
             Campo("familia_id", "Família", "referencia", True, referencia="familias"),
             Campo("linha_padrao_id", "Linha padrão", "referencia", referencia="linhas"),
-            Campo("revisao", "Revisão vigente", "texto", True, tamanho_maximo=20),
+            # Vários PNs do cliente para o mesmo PN Aptiv, separados por " / ".
+            Campo("pn_cliente", "PN cliente", "texto", tamanho_maximo=300),
+            Campo("desenho_aptiv", "Desenho Aptiv", "texto", tamanho_maximo=60),
+            Campo("desenho_cliente", "Desenho cliente", "texto", tamanho_maximo=60),
+            # Revisão do desenho Aptiv vigente (último PPAP aprovado).
+            Campo("revisao", "Revisão vigente", "texto", tamanho_maximo=20),
+            Campo("peso_imds_g", "Peso IMDS (g)", "decimal", minimo=Decimal("0")),
             Campo(
                 "custo_padrao", "Custo padrão (R$)", "decimal",
                 minimo=Decimal("0"), permissao=PERMISSAO_CUSTOS,
@@ -306,6 +321,71 @@ def _montar_cadastros() -> dict[str, Cadastro]:
 CADASTROS: Mapping[str, Cadastro] = _montar_cadastros()
 
 
+# ---------------------------------------------------------------------------
+# Migrações
+# ---------------------------------------------------------------------------
+
+
+def _recriar_tabela_sqlite(conexao: Any, tabela: Table) -> None:
+    """Recria a tabela no SQLite com a definição atual, preservando os dados.
+
+    O SQLite não altera NOT NULL de uma coluna existente. A tabela nova é
+    criada com nome temporário e renomeada no fim; a antiga não é renomeada,
+    para que as referências (FK) de outras tabelas continuem apontando para
+    o nome original.
+    """
+    temporaria = f"{tabela.name}__nova"
+    ddl = str(CreateTable(tabela).compile(dialect=conexao.dialect))
+    ddl = ddl.replace(f"TABLE {tabela.name} ", f"TABLE {temporaria} ", 1)
+    conexao.exec_driver_sql(f"DROP TABLE IF EXISTS {temporaria}")
+    conexao.exec_driver_sql(ddl)
+    existentes = colunas_da_tabela(conexao, tabela.name)
+    colunas = ", ".join(c.name for c in tabela.columns if c.name in existentes)
+    conexao.exec_driver_sql(
+        f"INSERT INTO {temporaria} ({colunas}) SELECT {colunas} FROM {tabela.name}"
+    )
+    conexao.exec_driver_sql(f"DROP TABLE {tabela.name}")
+    conexao.exec_driver_sql(f"ALTER TABLE {temporaria} RENAME TO {tabela.name}")
+    for indice in tabela.indexes:
+        indice.create(conexao, checkfirst=True)
+
+
+@migracao(
+    ordem=50,
+    versao="md_cadastros_v2",
+    descricao="PN com PN cliente/desenhos/peso IMDS; revisão e fase opcionais",
+)
+def _migrar_cadastros_v2(conexao: Any) -> None:
+    # Bancos novos já nascem com a definição atual (create_all); aqui só se
+    # ajustam tabelas md_* criadas pela primeira versão.
+    for cadastro in CADASTROS.values():
+        tabela = cadastro.tabela
+        detalhes = {c["name"]: c for c in inspect(conexao).get_columns(tabela.name)}
+        faltando = [c for c in tabela.columns if c.name not in detalhes]
+        relaxar = [
+            c
+            for c in tabela.columns
+            if c.name in detalhes and c.nullable and not detalhes[c.name]["nullable"]
+        ]
+        if conexao.dialect.name == "sqlite":
+            if faltando or relaxar:
+                _recriar_tabela_sqlite(conexao, tabela)
+            continue
+        preparador = conexao.dialect.identifier_preparer
+        nome_tabela = preparador.quote(tabela.name)
+        for coluna in faltando:
+            tipo = coluna.type.compile(dialect=conexao.dialect)
+            conexao.exec_driver_sql(
+                f"ALTER TABLE {nome_tabela} ADD COLUMN "
+                f"{preparador.quote(coluna.name)} {tipo}"
+            )
+        for coluna in relaxar:
+            conexao.exec_driver_sql(
+                f"ALTER TABLE {nome_tabela} ALTER COLUMN "
+                f"{preparador.quote(coluna.name)} DROP NOT NULL"
+            )
+
+
 def obter_cadastro(chave: str) -> Cadastro:
     try:
         return CADASTROS[chave]
@@ -336,8 +416,8 @@ def normalizar_codigo_cadastro(codigo: Any) -> str:
         raise ValueError(f"O código pode ter no máximo {TAMANHO_CODIGO} caracteres.")
     if not _PADRAO_CODIGO.fullmatch(texto):
         raise ValueError(
-            "O código aceita apenas letras sem acento, números, espaço "
-            "e os separadores . _ / -"
+            "O código aceita apenas letras sem acento, números, espaço, "
+            "parênteses e os separadores . _ / -"
         )
     return texto
 

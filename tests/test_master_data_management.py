@@ -187,6 +187,13 @@ class TelaCadastrosTests(unittest.TestCase):
         self.assertIn("1 em Projetos", app.error[0].value)
         self.assertTrue(listar_registros("clientes", ADMIN)[0]["ativo"])
 
+    def test_initial_load_section_is_admin_only(self):
+        rotulo = "📥 Carga inicial por planilha (somente ADMIN)"
+        self.assertIn(rotulo, [e.label for e in self._app(ADMIN, "ADMIN").expander])
+        self.assertNotIn(
+            rotulo, [e.label for e in self._app(QUALIDADE, "QUALIDADE").expander]
+        )
+
     def test_new_record_form_waits_for_required_parent(self):
         app = self._app(ADMIN, "ADMIN")
         app.selectbox(key="md_cadastro_ativo").set_value("postos").run()

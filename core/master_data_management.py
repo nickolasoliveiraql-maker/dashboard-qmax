@@ -33,6 +33,16 @@ from database.master_data import (
     opcoes_referencia,
     reativar_registro,
 )
+from database.master_data_import import (
+    ABA_PNS,
+    ABA_PPAP,
+    AJUSTE,
+    AVISO,
+    ERRO,
+    PERMISSAO_IMPORTAR,
+    executar_carga,
+    planejar_carga,
+)
 
 
 logger = logging.getLogger(__name__)
@@ -372,6 +382,84 @@ def _situacao(
                     st.rerun()
 
 
+def _carga_inicial(usuario: Mapping[str, Any]) -> None:
+    st.caption(
+        "Importação única a partir da planilha de controle de PPAP (abas "
+        f"'{ABA_PNS}' e '{ABA_PPAP}'). Cria clientes, projetos, famílias e part "
+        "numbers; as linhas vêm das referências de CN já cadastradas. Registros "
+        "já existentes nunca são alterados, então a carga pode ser repetida."
+    )
+    arquivo = st.file_uploader(
+        "Planilha de PNs (.xlsx ou .xlsm)",
+        type=["xlsx", "xlsm"],
+        key="md_carga_arquivo",
+        max_upload_size=50,
+    )
+    plano = st.session_state.get("md_plano_carga")
+    if arquivo is None:
+        st.session_state.pop("md_plano_carga", None)
+        return
+    if plano is not None and plano.arquivo != arquivo.name:
+        plano = None
+    if st.button("Analisar planilha", key="md_carga_analisar"):
+        try:
+            with st.spinner("Lendo a planilha (pode levar até 1 minuto)..."):
+                plano = planejar_carga(arquivo.getvalue(), arquivo.name, usuario["email"])
+        except _ERROS_TRATADOS as erro:
+            exibir_erro_operacao(
+                logger, "Falha ao analisar planilha de carga inicial.",
+                "Não foi possível analisar a planilha", erro,
+            )
+            return
+        st.session_state["md_plano_carga"] = plano
+    if plano is None:
+        return
+
+    st.markdown("**Pré-visualização**")
+    st.dataframe(plano.resumo(), hide_index=True, width="stretch")
+    pendencias = plano.tabela_pendencias()
+    if pendencias.empty:
+        st.success("Nenhuma pendência encontrada.")
+    else:
+        st.caption(
+            "ERRO: não será importado · AVISO: importado, confira depois · "
+            "AJUSTE: importado com correção automática ou decidida."
+        )
+        tipos = st.multiselect(
+            "Mostrar pendências do tipo",
+            [ERRO, AVISO, AJUSTE],
+            default=[t for t in (ERRO, AVISO, AJUSTE) if t in set(pendencias["Tipo"])],
+            key="md_carga_tipos",
+        )
+        st.dataframe(
+            pendencias[pendencias["Tipo"].isin(tipos)], hide_index=True, width="stretch"
+        )
+    total = sum(len(plano.itens(chave)) for chave in
+                ("clientes", "projetos", "familias", "linhas", "part_numbers"))
+    if not total:
+        st.info("Nada novo para importar: todos os registros já existem.")
+        return
+    confirmar = confirmar_acao_sensivel(
+        "md_carga_confirma", f"a carga de {total} registro(s) nos cadastros mestres"
+    )
+    if st.button("Importar", key="md_carga_importar", disabled=not confirmar):
+        try:
+            with st.spinner("Gravando cadastros..."):
+                criados = executar_carga(plano, usuario["email"])
+        except _ERROS_TRATADOS as erro:
+            exibir_erro_operacao(
+                logger, "Falha ao executar carga inicial.",
+                "Não foi possível importar (nada foi gravado)", erro,
+            )
+            return
+        st.session_state.pop("md_plano_carga", None)
+        st.session_state["md_mensagem"] = "Carga inicial concluída: " + ", ".join(
+            f"{quantidade} {CADASTROS[chave].rotulo.lower()}"
+            for chave, quantidade in criados.items()
+        ) + "."
+        st.rerun()
+
+
 # ---------------------------------------------------------------------------
 # Tela
 # ---------------------------------------------------------------------------
@@ -458,6 +546,9 @@ def render_cadastros_mestres(usuario: Mapping[str, Any]) -> None:
             )
         else:
             _situacao(cadastro, usuario, todos)
+    if tem_permissao(usuario, PERMISSAO_IMPORTAR):
+        with st.expander("📥 Carga inicial por planilha (somente ADMIN)"):
+            _carga_inicial(usuario)
 
 
 __all__ = [
