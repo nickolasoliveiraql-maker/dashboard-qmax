@@ -21,6 +21,18 @@ from core.pagination import (
     parametros_paginacao,
     separar_pagina,
 )
+from core.business_rules import (
+    DIAS_ATRASO_CRITICO,
+    DIAS_ATRASO_CRITICO_ALTA,
+    DIAS_AVISO_PRAZO,
+    SITUACAO_A_VENCER,
+    SITUACAO_CONCLUIDA,
+    SITUACAO_CRITICA,
+    SITUACAO_NO_PRAZO,
+    SITUACAO_SEM_PRAZO,
+    SITUACAO_VENCIDA,
+    situacao_prazo_etapa,
+)
 from core.time_utils import converter_para_horario_local
 from core.ui_feedback import (
     STATUS_CORES,
@@ -1936,20 +1948,24 @@ def _tela_notificacoes(usuario: dict[str, Any]) -> None:
     filtro_colunas = st.columns([1, 2])
     filtro_leitura = filtro_colunas[0].selectbox(
         "Situação",
-        ["Todas", "Não lidas", "Lidas"],
+        ["Ativas", "Não lidas", "Lidas", "Resolvidas", "Todas"],
         key="filtro_leitura_notificacoes_cn",
+        help="Ativas: alertas ainda válidos. Um alerta é resolvido sozinho "
+        "quando a etapa é concluída, o prazo muda ou a CN é confirmada.",
     )
     busca = filtro_colunas[1].text_input(
         "Buscar",
         placeholder="Tipo, número da CN ou texto da notificação",
         key="busca_notificacoes_cn",
     ).strip()
-    lida = {
-        "Todas": None,
-        "Não lidas": False,
-        "Lidas": True,
+    lida, ativas = {
+        "Ativas": (None, True),
+        "Não lidas": (False, None),
+        "Lidas": (True, None),
+        "Resolvidas": (None, False),
+        "Todas": (None, None),
     }[filtro_leitura]
-    estado_filtros = (lida, busca)
+    estado_filtros = (lida, ativas, busca)
     chave_filtros = f"{chave_paginacao}_filtros_aplicados"
     if st.session_state.get(chave_filtros) != estado_filtros:
         st.session_state[chave_paginacao] = 1
@@ -1963,6 +1979,7 @@ def _tela_notificacoes(usuario: dict[str, Any]) -> None:
             usuario=usuario["email"],
             lida=lida,
             busca=busca,
+            ativas=ativas,
         )
     except (SQLAlchemyError, PermissionError) as erro:
         exibir_erro_operacao(
@@ -1988,9 +2005,15 @@ def _tela_notificacoes(usuario: dict[str, Any]) -> None:
             estado.markdown(
                 "**🔵 Não lida**" if not linha["Lida"] else "**✓ Lida**"
             )
-            conteudo.markdown(f"**{linha['Tipo']} · CN {linha['CN']}**")
+            icone = _ICONES_SEVERIDADE.get(linha.get("Severidade") or "", "🔵")
+            conteudo.markdown(f"**{icone} {linha['Tipo']} · CN {linha['CN']}**")
             conteudo.write(linha["Notificação"])
             horario.caption(_formatar_data_hora_local(linha["Data/Hora"]))
+            if not pd.isna(linha.get("Resolvida em")):
+                horario.caption(
+                    "✔ Resolvida em "
+                    + _formatar_data_hora_local(linha["Resolvida em"])
+                )
             if not linha["Lida"] and acao.button(
                 "Marcar lida",
                 key=f"marcar_notificacao_cn_{linha['id']}",
@@ -2574,6 +2597,110 @@ def _garantir_responsavel_usuario(
     return responsaveis
 
 
+_ORDEM_SITUACAO = {
+    SITUACAO_CRITICA: 0,
+    SITUACAO_VENCIDA: 1,
+    SITUACAO_A_VENCER: 2,
+    SITUACAO_SEM_PRAZO: 3,
+    SITUACAO_NO_PRAZO: 4,
+}
+_ICONES_SITUACAO = {
+    SITUACAO_CRITICA: "🔴 Crítica",
+    SITUACAO_VENCIDA: "🟠 Vencida",
+    SITUACAO_A_VENCER: "🟡 A vencer",
+    SITUACAO_SEM_PRAZO: "⚪ Sem prazo",
+    SITUACAO_NO_PRAZO: "🟢 No prazo",
+}
+_ICONES_SEVERIDADE = {"CRÍTICO": "🔴", "ALERTA": "🟠", "AVISO": "🟡", "INFO": "🔵"}
+
+
+def _pendencias_cns(dataframe: pd.DataFrame, hoje: date) -> pd.DataFrame:
+    """Etapas não concluídas de CNs ativas, da mais urgente à menos urgente."""
+    colunas = [
+        "Situação", "CN", "Etapa", "Responsável da etapa", "Responsável da CN",
+        "Prazo", "Dias", "Criticidade", "_ordem",
+    ]
+    linhas = []
+    for registro in dataframe.to_dict("records") if not dataframe.empty else []:
+        for etapa in registro.get("etapas") or []:
+            situacao, dias = situacao_prazo_etapa(
+                etapa.get("data_planejada"), etapa.get("data_conclusao"),
+                etapa.get("data_recebimento"), registro.get("criticidade"), hoje,
+            )
+            if situacao == SITUACAO_CONCLUIDA:
+                continue
+            linhas.append({
+                "Situação": situacao,
+                "CN": _formatar_identificador_cn(registro["numero_cn"]),
+                "Etapa": etapa["etapa"],
+                "Responsável da etapa": str(etapa.get("responsavel_email") or "").casefold(),
+                "Responsável da CN": str(registro.get("responsavel_email") or "").casefold(),
+                "Prazo": _formatar_data(etapa.get("data_planejada")),
+                "Dias": dias,
+                "Criticidade": registro.get("criticidade") or "Média",
+                "_ordem": _ORDEM_SITUACAO[situacao],
+            })
+    tabela = pd.DataFrame(linhas, columns=colunas)
+    if tabela.empty:
+        return tabela
+    return tabela.sort_values(
+        ["_ordem", "Dias", "CN"], na_position="last", kind="stable", ignore_index=True
+    )
+
+
+def _tela_minhas_pendencias(usuario: dict[str, Any], dataframe: pd.DataFrame) -> None:
+    st.subheader("Minhas pendências")
+    hoje = date.today()
+    todas = _pendencias_cns(dataframe, hoje)
+    gestor = usuario["perfil"] in PAPEIS_AUDITORIA
+    visao = "Minhas"
+    if gestor:
+        visao = st.radio(
+            "Visão", ["Minhas", "Toda a equipe"], horizontal=True,
+            key="pendencias_cns_visao",
+        )
+    email = usuario["email"].casefold()
+    if visao == "Minhas":
+        pendencias = todas[
+            (todas["Responsável da etapa"] == email) | (todas["Responsável da CN"] == email)
+        ]
+    else:
+        pendencias = todas
+    contagem = pendencias["Situação"].value_counts()
+    metricas = st.columns(4)
+    for coluna, situacao, rotulo in zip(
+        metricas,
+        (SITUACAO_CRITICA, SITUACAO_VENCIDA, SITUACAO_A_VENCER, SITUACAO_SEM_PRAZO),
+        ("Críticas", "Vencidas", f"A vencer ({DIAS_AVISO_PRAZO} dias)", "Sem prazo"),
+    ):
+        coluna.metric(rotulo, int(contagem.get(situacao, 0)))
+    st.caption(
+        f"Crítica: {DIAS_ATRASO_CRITICO} dias ou mais de atraso "
+        f"({DIAS_ATRASO_CRITICO_ALTA} se a criticidade da CN for Alta). "
+        "Os alertas são enviados ao responsável da etapa; os críticos também ao "
+        "responsável da CN e à Qualidade."
+    )
+    urgentes = pendencias[pendencias["Situação"] != SITUACAO_NO_PRAZO]
+    if urgentes.empty:
+        st.success("Nenhuma pendência vencida, a vencer ou sem prazo. 👍")
+    else:
+        exibicao = urgentes.drop(columns="_ordem").copy()
+        exibicao["Situação"] = exibicao["Situação"].map(_ICONES_SITUACAO)
+        exibicao["Dias"] = exibicao["Dias"].map(
+            lambda d: "" if pd.isna(d) else (f"{-int(d)} de atraso" if d < 0 else
+                                             "vence hoje" if d == 0 else f"faltam {int(d)}")
+        )
+        st.dataframe(exibicao, hide_index=True, width="stretch")
+    if visao == "Toda a equipe" and not pendencias.empty:
+        st.markdown("**Por responsável da etapa**")
+        resumo = pd.crosstab(
+            pendencias["Responsável da etapa"],
+            pendencias["Situação"].map(_ICONES_SITUACAO),
+        )
+        ordem = [r for r in (_ICONES_SITUACAO[s] for s in _ORDEM_SITUACAO) if r in resumo.columns]
+        st.dataframe(resumo[ordem], width="stretch")
+
+
 def render_gestao_cns(usuario: dict[str, Any]) -> None:
     st.markdown("## 📋 Gestão de CN's")
     resultado_limpeza = st.session_state.pop(
@@ -2584,6 +2711,7 @@ def render_gestao_cns(usuario: dict[str, Any]) -> None:
         st.success(resultado_limpeza)
     opcoes = [
         "Dashboard",
+        "Minhas pendências",
         "Acompanhamento",
         "Gantt anual",
         "Notificações",
@@ -2604,6 +2732,7 @@ def render_gestao_cns(usuario: dict[str, Any]) -> None:
 
     precisa_dataframe = menu in {
         "Dashboard",
+        "Minhas pendências",
         "Acompanhamento",
         "Gantt anual",
     }
@@ -2650,6 +2779,8 @@ def render_gestao_cns(usuario: dict[str, Any]) -> None:
 
     if menu == "Dashboard":
         _gerar_dashboard(dataframe)
+    elif menu == "Minhas pendências":
+        _tela_minhas_pendencias(usuario, dataframe)
     elif menu == "Acompanhamento":
         _tela_acompanhamento(usuario, responsaveis, dataframe)
     elif menu == "Gantt anual":

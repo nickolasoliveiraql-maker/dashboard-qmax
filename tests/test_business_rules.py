@@ -3,10 +3,35 @@ from datetime import date
 
 from core.audit import registro_auditoria
 from core.observability import medir_tempo
-from core.business_rules import PERFIS_SISTEMA, perfil_permitido, status_cn, status_etapa
+from core.business_rules import (
+    PERFIS_SISTEMA,
+    perfil_permitido,
+    situacao_prazo_etapa,
+    status_cn,
+    status_etapa,
+)
 
 
 class BusinessRulesTests(unittest.TestCase):
+    def test_situacao_prazo_etapa(self):
+        hoje = date(2026, 6, 10)
+        casos = [
+            (("2026-06-30", None, None, "Média"), ("NO PRAZO", 20)),
+            (("2026-06-17", None, None, "Média"), ("A VENCER", 7)),
+            (("2026-06-10", None, None, "Média"), ("A VENCER", 0)),
+            (("2026-06-09", None, None, "Média"), ("VENCIDA", -1)),
+            (("2026-06-04", None, None, "Média"), ("VENCIDA", -6)),
+            (("2026-06-03", None, None, "Média"), ("CRÍTICA", -7)),
+            (("2026-06-08", None, None, "Alta"), ("VENCIDA", -2)),
+            (("2026-06-07", None, None, "Alta"), ("CRÍTICA", -3)),
+            (("NA", None, None, "Alta"), ("SEM PRAZO", None)),
+            (("2026-06-01", "2026-06-02", None, "Alta"), ("CONCLUÍDA", None)),
+            (("2026-06-01", None, "2026-06-02", "Alta"), ("CONCLUÍDA", None)),
+        ]
+        for argumentos, esperado in casos:
+            with self.subTest(argumentos=argumentos):
+                self.assertEqual(situacao_prazo_etapa(*argumentos, hoje), esperado)
+
     def test_status_etapa_concluida_por_recebimento(self):
         self.assertEqual(
             status_etapa("2025-01-01", None, date(2026, 1, 1), "2025-12-20"),

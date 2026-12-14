@@ -14,6 +14,7 @@ from sqlalchemy import (
     String,
     Table,
     Text,
+    and_,
     delete,
     insert,
     inspect,
@@ -26,9 +27,17 @@ from core.observability import medir_tempo
 from core.business_rules import status_cn as calcular_status_cn
 from core.business_rules import status_etapa as calcular_status_etapa
 from core.business_rules import tem_valor as _tem_valor
+from core.business_rules import (
+    DIAS_ALERTA_PRAZO,
+    DIAS_AVISO_PRAZO,
+    SITUACAO_A_VENCER,
+    SITUACAO_CRITICA,
+    SITUACAO_NO_PRAZO,
+    situacao_prazo_etapa,
+)
 from core.pagination import validar_paginacao
 from core.time_utils import agora_utc as _agora
-from sqlalchemy.engine import Engine
+from core.time_utils import converter_para_horario_local
 from sqlalchemy.exc import IntegrityError
 
 from core.auth import exigir_permissao, usuarios, validar_motivo
@@ -2099,7 +2108,9 @@ def carregar_notificacoes(
     usuario: str | None = None,
     lida: bool | None = None,
     busca: str = "",
+    ativas: bool | None = None,
 ) -> pd.DataFrame:
+    """``ativas``: True = só alertas não resolvidos; False = só resolvidos."""
     validar_paginacao(limite, deslocamento)
     if not usuario:
         raise PermissionError("É necessário autenticar para consultar notificações.")
@@ -2112,6 +2123,23 @@ def carregar_notificacoes(
         filtros = [cn_notificacoes.c.destinatario == actor["email"], CN_ATIVA]
         if lida is not None:
             filtros.append(cn_notificacoes.c.lida == int(lida))
+        # Alertas (com chave) ficam ativos até serem resolvidos; avisos
+        # informativos (sem chave, ex.: "CN Criada") até serem lidos.
+        informativa = cn_notificacoes.c.chave.is_(None)
+        if ativas is True:
+            filtros.append(
+                and_(
+                    cn_notificacoes.c.resolvida_em.is_(None),
+                    or_(~informativa, cn_notificacoes.c.lida == 0),
+                )
+            )
+        elif ativas is False:
+            filtros.append(
+                or_(
+                    cn_notificacoes.c.resolvida_em.is_not(None),
+                    and_(informativa, cn_notificacoes.c.lida == 1),
+                )
+            )
         busca = busca.strip()
         if busca:
             filtros.append(
@@ -2129,6 +2157,9 @@ def carregar_notificacoes(
                 cn_notificacoes.c.data_hora.label("Data/Hora"),
                 cn_notificacoes.c.lida.label("Lida"),
                 cn_registros.c.numero_cn.label("CN"),
+                cn_notificacoes.c.severidade.label("Severidade"),
+                cn_notificacoes.c.etapa.label("Etapa"),
+                cn_notificacoes.c.resolvida_em.label("Resolvida em"),
             )
             .select_from(
                 cn_notificacoes.join(
@@ -2158,9 +2189,11 @@ def carregar_todas_notificacoes_administracao(
                 cn_notificacoes.c.id,
                 cn_notificacoes.c.destinatario.label("Destinatário"),
                 cn_notificacoes.c.tipo.label("Tipo"),
+                cn_notificacoes.c.severidade.label("Severidade"),
                 cn_notificacoes.c.mensagem.label("Notificação"),
                 cn_notificacoes.c.data_hora.label("Data/Hora"),
                 cn_notificacoes.c.lida.label("Lida"),
+                cn_notificacoes.c.resolvida_em.label("Resolvida em"),
                 cn_registros.c.numero_cn.label("CN"),
             )
             .select_from(
@@ -2194,141 +2227,185 @@ def marcar_notificacao_lida(
         )
 
 
-def processar_escalonamentos(database_url: str | None = None) -> int:
+def _alertas_desejados(
+    conexao: Any, agora: datetime, hoje: date
+) -> dict[tuple[int, str, str], dict[str, Any]]:
+    """Alertas que devem estar abertos agora, por (cn_id, destinatário, chave).
+
+    A chave inclui o prazo: se o prazo mudar, o alerta antigo é encerrado e
+    um novo pode ser emitido.
+    """
+    desejados: dict[tuple[int, str, str], dict[str, Any]] = {}
+
+    def incluir(cn_id, destinatario, chave, **dados):
+        if destinatario:
+            desejados[(int(cn_id), str(destinatario).casefold(), chave)] = dados
+
+    # Confirmação de recebimento da CN: 48 h (lembrete) e 72 h (alerta).
+    pendentes = conexao.execute(
+        select(
+            cn_registros.c.id,
+            cn_registros.c.numero_cn,
+            cn_registros.c.responsavel_email,
+            cn_confirmacoes.c.data_hora,
+            cn_confirmacoes.c.solicitada_em,
+            cn_registros.c.data_criacao,
+        )
+        .join(cn_confirmacoes, cn_registros.c.id == cn_confirmacoes.c.cn_id)
+        .where(cn_confirmacoes.c.status == "PENDENTE", CN_ATIVA)
+    ).mappings()
+    for item in pendentes:
+        inicio = item["solicitada_em"] or item["data_hora"] or item["data_criacao"]
+        if inicio.tzinfo is None:
+            inicio = inicio.replace(tzinfo=timezone.utc)
+        horas = (agora - inicio).total_seconds() / 3600
+        for limite, tipo, severidade in (
+            (48, "CN sem confirmação — lembrete", "AVISO"),
+            (72, "CN sem confirmação — alerta", "ALERTA"),
+        ):
+            if horas >= limite:
+                incluir(
+                    item["id"], item["responsavel_email"],
+                    f"cn:{item['id']}:confirmacao_{limite}",
+                    tipo=tipo, severidade=severidade, etapa=None,
+                    mensagem=(
+                        f"A CN {item['numero_cn']} aguarda confirmação de "
+                        f"recebimento há mais de {limite} horas."
+                    ),
+                )
+
+    # Prazos das etapas.
+    gestores_qualidade = list(
+        conexao.execute(
+            select(usuarios.c.email).where(
+                usuarios.c.perfil == "QUALIDADE", usuarios.c.status == "ATIVO"
+            )
+        ).scalars()
+    )
+    etapas = conexao.execute(
+        select(
+            cn_registros.c.id.label("cn_id"),
+            cn_registros.c.numero_cn,
+            cn_registros.c.responsavel_email.label("responsavel_cn"),
+            cn_registros.c.criticidade,
+            cn_etapas.c.id.label("etapa_id"),
+            cn_etapas.c.etapa,
+            cn_etapas.c.responsavel_email.label("responsavel_etapa"),
+            cn_etapas.c.data_planejada,
+            cn_etapas.c.data_conclusao,
+            cn_etapas.c.data_recebimento,
+        )
+        .join(cn_etapas, cn_registros.c.id == cn_etapas.c.cn_id)
+        .where(CN_ATIVA)
+    ).mappings()
+    for etapa in etapas:
+        situacao, dias = situacao_prazo_etapa(
+            etapa["data_planejada"], etapa["data_conclusao"],
+            etapa["data_recebimento"], etapa["criticidade"], hoje,
+        )
+        if dias is None or situacao == SITUACAO_NO_PRAZO:
+            continue
+        prazo = date.fromisoformat(str(etapa["data_planejada"]).strip())
+        prazo_texto = prazo.strftime("%d/%m/%Y")
+        base = f"etapa:{etapa['etapa_id']}"
+        descricao = f"a etapa {etapa['etapa']} da CN {etapa['numero_cn']}"
+        comum = dict(etapa=etapa["etapa"])
+        if situacao == SITUACAO_A_VENCER:
+            if dias <= DIAS_ALERTA_PRAZO:
+                quando = "vence hoje" if dias == 0 else f"vence em {dias} dia(s)"
+                incluir(
+                    etapa["cn_id"], etapa["responsavel_etapa"],
+                    f"{base}:a_vencer_{DIAS_ALERTA_PRAZO}:{prazo}",
+                    tipo="Prazo próximo", severidade="ALERTA",
+                    mensagem=f"Atenção: {descricao} {quando} ({prazo_texto}).", **comum,
+                )
+            else:
+                incluir(
+                    etapa["cn_id"], etapa["responsavel_etapa"],
+                    f"{base}:a_vencer_{DIAS_AVISO_PRAZO}:{prazo}",
+                    tipo="Prazo próximo", severidade="AVISO",
+                    mensagem=(
+                        f"{descricao.capitalize()} vence em {dias} dia(s) ({prazo_texto})."
+                    ),
+                    **comum,
+                )
+            continue
+        atraso = -dias
+        incluir(
+            etapa["cn_id"], etapa["responsavel_etapa"], f"{base}:vencida:{prazo}",
+            tipo="Etapa vencida", severidade="ALERTA",
+            mensagem=(
+                f"{descricao.capitalize()} venceu em {prazo_texto} "
+                f"({atraso} dia(s) de atraso)."
+            ),
+            **comum,
+        )
+        if situacao == SITUACAO_CRITICA:
+            for destinatario in {etapa["responsavel_cn"], *gestores_qualidade}:
+                incluir(
+                    etapa["cn_id"], destinatario, f"{base}:critico:{prazo}",
+                    tipo="Atraso crítico", severidade="CRÍTICO",
+                    mensagem=(
+                        f"Atraso crítico: {descricao} está {atraso} dia(s) atrasada "
+                        f"(prazo {prazo_texto}, responsável "
+                        f"{etapa['responsavel_etapa']}, criticidade {etapa['criticidade']})."
+                    ),
+                    **comum,
+                )
+    return desejados
+
+
+def processar_escalonamentos(
+    database_url: str | None = None,
+    *,
+    agora: datetime | None = None,
+) -> int:
+    """Emite os alertas de CN pendentes e encerra os que deixaram de valer
+    (etapa concluída, prazo alterado, CN confirmada ou arquivada).
+
+    Idempotente: pode rodar em várias sessões ao mesmo tempo sem duplicar.
+    Retorna quantos alertas novos foram emitidos.
+    """
     inicializar_banco(database_url)
-    engine: Engine = _engine(database_url)
-    agora = _agora()
+    agora = agora or _agora()
+    hoje = converter_para_horario_local(agora).date()
     criadas = 0
-    with engine.begin() as conexao:
-        pendentes = conexao.execute(
+    with _engine(database_url).begin() as conexao:
+        desejados = _alertas_desejados(conexao, agora, hoje)
+        for (cn_id, destinatario, chave), dados in desejados.items():
+            if _notificar(
+                conexao, cn_id, destinatario, dados["tipo"], dados["mensagem"],
+                etapa=dados["etapa"], severidade=dados["severidade"], chave=chave,
+            ):
+                criadas += 1
+        abertas = conexao.execute(
             select(
-                cn_registros.c.id,
-                cn_registros.c.numero_cn,
-                cn_registros.c.responsavel_email,
-                cn_confirmacoes.c.data_hora,
-                cn_confirmacoes.c.solicitada_em,
-                cn_confirmacoes.c.status,
-                cn_registros.c.data_criacao,
+                cn_notificacoes.c.id,
+                cn_notificacoes.c.cn_id,
+                cn_notificacoes.c.destinatario,
+                cn_notificacoes.c.chave,
+            ).where(
+                cn_notificacoes.c.chave.is_not(None),
+                cn_notificacoes.c.resolvida_em.is_(None),
             )
-            .join(cn_confirmacoes, cn_registros.c.id == cn_confirmacoes.c.cn_id)
-            .where(cn_confirmacoes.c.status == "PENDENTE", CN_ATIVA)
-        ).mappings()
-        for item in pendentes:
-            inicio = item["solicitada_em"] or item["data_hora"] or item["data_criacao"]
-            if inicio.tzinfo is None:
-                inicio = inicio.replace(tzinfo=timezone.utc)
-            horas = (agora - inicio).total_seconds() / 3600
-            for limite, tipo in (
-                (48, "CN sem confirmação — lembrete"),
-                (72, "CN sem confirmação — alerta"),
-            ):
-                if horas < limite:
-                    continue
-                existe = conexao.execute(
-                    select(cn_notificacoes.c.id).where(
-                        cn_notificacoes.c.cn_id == item["id"],
-                        cn_notificacoes.c.tipo == tipo,
-                    )
-                ).first()
-                if existe is None:
-                    _notificar(
-                        conexao,
-                        int(item["id"]),
-                        item["responsavel_email"],
-                        tipo,
-                        f"A CN {item['numero_cn']} aguarda confirmação de recebimento há {int(horas)} horas.",
-                    )
-                    criadas += 1
-        etapa_rows = conexao.execute(
-            select(
-                cn_registros.c.id,
-                cn_registros.c.numero_cn,
-                cn_registros.c.responsavel_email,
-                cn_etapas.c.etapa,
-                cn_etapas.c.data_planejada,
-                cn_etapas.c.data_conclusao,
-                cn_etapas.c.data_recebimento,
+        ).all()
+        encerrar = [
+            linha.id
+            for linha in abertas
+            if (linha.cn_id, linha.destinatario.casefold(), linha.chave) not in desejados
+        ]
+        if encerrar:
+            conexao.execute(
+                update(cn_notificacoes)
+                .where(cn_notificacoes.c.id.in_(encerrar))
+                .values(resolvida_em=agora)
             )
-            .join(cn_etapas, cn_registros.c.id == cn_etapas.c.cn_id)
-            .where(CN_ATIVA)
-        ).mappings()
-        hoje = date.today()
-        for etapa in etapa_rows:
-            mensagens: list[tuple[str, str]] = []
-            if _status_etapa(
-                etapa["data_planejada"],
-                etapa["data_conclusao"],
-                hoje,
-                etapa["data_recebimento"],
-            ) == "ATRASADO":
-                mensagens.append(
-                    (
-                        "Etapa vencida",
-                        f"A etapa {etapa['etapa']} da CN {etapa['numero_cn']} está atrasada.",
-                    )
-                )
-            if (
-                etapa["etapa"] == "PPAP"
-                and not etapa["data_conclusao"]
-                and not etapa["data_recebimento"]
-            ):
-                mensagens.append(
-                    ("PPAP pendente", f"O PPAP da CN {etapa['numero_cn']} está pendente.")
-                )
-            if (
-                etapa["etapa"] == "DATA BP"
-                and not etapa["data_conclusao"]
-                and not etapa["data_recebimento"]
-            ):
-                mensagens.append(
-                    (
-                        "Data BP pendente",
-                        f"A data de BP da CN {etapa['numero_cn']} está pendente.",
-                    )
-                )
-            for tipo, mensagem in mensagens:
-                chave_tipo = f"{tipo}: {etapa['etapa']}" if tipo == "Etapa vencida" else tipo
-                existe = conexao.execute(
-                    select(cn_notificacoes.c.id).where(
-                        cn_notificacoes.c.cn_id == etapa["id"],
-                        cn_notificacoes.c.tipo == chave_tipo,
-                    )
-                ).first()
-                if existe is None:
-                    _notificar(
-                        conexao,
-                        int(etapa["id"]),
-                        etapa["responsavel_email"],
-                        chave_tipo,
-                        mensagem,
-                    )
-                    criadas += 1
     return criadas
 
 
 def processar_notificacoes_cns(database_url: str | None = None) -> int:
-    inicializar_banco(database_url)
-    registros = carregar_cns(database_url)
-    notificacoes_atraso = 0
-    with _engine(database_url).begin() as conexao:
-        atrasadas = registros[registros["status"] == "ATRASADO"]
-        for registro in atrasadas.to_dict("records"):
-            existente = conexao.execute(
-                select(cn_notificacoes.c.id).where(
-                    cn_notificacoes.c.cn_id == int(registro["id"]),
-                    cn_notificacoes.c.tipo == "CN Atrasada",
-                )
-            ).first()
-            if existente is None:
-                _notificar(
-                    conexao,
-                    int(registro["id"]),
-                    registro["responsavel_email"],
-                    "CN Atrasada",
-                    f"A CN {registro['numero_cn']} possui etapa(s) vencida(s).",
-                )
-                notificacoes_atraso += 1
-    return notificacoes_atraso + processar_escalonamentos(database_url)
+    """Ponto de entrada usado pela tela (mantido por compatibilidade)."""
+    return processar_escalonamentos(database_url)
 
 
 def registrar_alerta_importacao(

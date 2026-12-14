@@ -1,4 +1,4 @@
-from datetime import date, datetime, timedelta
+from datetime import date, datetime, timedelta, timezone
 from io import BytesIO
 import json
 import os
@@ -18,6 +18,7 @@ from core.cn_management import (
     _codigo_linha_para_familia,
     _dados_gantt_cns,
     _figura_gantt_cns,
+    _pendencias_cns,
     _formatar_identificador_cn,
     _formatar_data_hora_local,
     _garantir_responsavel_usuario,
@@ -128,6 +129,14 @@ def criar_planilha_cns(valor_etapa: object = datetime(2026, 10, 18)) -> bytes:
     buffer = BytesIO()
     workbook.save(buffer)
     return buffer.getvalue()
+
+
+def _tela_pendencias_e_notificacoes(usuario):
+    from core.cn_management import _tela_minhas_pendencias, _tela_notificacoes
+    from database.cn_store import carregar_cns
+
+    _tela_minhas_pendencias(usuario, carregar_cns())
+    _tela_notificacoes(usuario)
 
 
 def _tela_gantt(dataframe):
@@ -1839,6 +1848,150 @@ class CNManagementTests(unittest.TestCase):
             app.dataframe[0].value["Etapa"].tolist(), [ETAPAS_CN[0], ETAPAS_CN[1]]
         )
 
+    def test_deadline_alerts_lifecycle(self):
+        aprovar_solicitacao(
+            criar_usuario("Qualidade", "q@example.com", "SenhaSegura!456"),
+            "admin@example.com",
+            "QUALIDADE",
+        )
+        salvar_responsavel("Qualidade", "q@example.com", "Qualidade",
+                           "admin@example.com", self.database_url)
+        prazos = {
+            ETAPAS_CN[0]: "2026-06-15",  # faltam 5 dias -> aviso de 7 dias
+            ETAPAS_CN[1]: "2026-06-11",  # falta 1 dia  -> alerta de 2 dias
+            ETAPAS_CN[2]: "2026-06-05",  # 5 dias de atraso (Média) -> vencida
+            ETAPAS_CN[3]: "2026-06-01",  # 9 dias de atraso -> vencida + crítico
+        }
+        etapas = {
+            nome: {"data_planejada": prazos.get(nome, "NA"), "responsavel_email": "q@example.com"}
+            for nome in ETAPAS_CN
+        }
+        etapas[ETAPAS_CN[4]].update(data_planejada="2026-05-01", data_conclusao="2026-05-02")
+        cn_id = criar_cn(
+            {
+                "numero_cn": "CN-PRAZOS", "codigo_cn": "C-1", "familia": "F",
+                "descricao": "D", "codigo_linha": "L", "resumo_modificacao": "",
+                "observacao": "", "responsavel_email": "admin@example.com",
+                "criticidade": "Média",
+            },
+            etapas, "admin@example.com", self.database_url,
+        )
+        agora = datetime(2026, 6, 10, 15, 0, tzinfo=timezone.utc)
+
+        self.assertEqual(processar_escalonamentos(self.database_url, agora=agora), 6)
+        self.assertEqual(processar_escalonamentos(self.database_url, agora=agora), 0)
+
+        def ativas(email):
+            tabela = carregar_notificacoes(email, self.database_url, usuario=email, ativas=True)
+            tabela = tabela[tabela["Tipo"] != "CN Criada"]  # aviso informativo, não lido
+            return sorted(zip(tabela["Tipo"], tabela["Etapa"], tabela["Severidade"]))
+
+        self.assertEqual(ativas("q@example.com"), sorted([
+            ("Prazo próximo", ETAPAS_CN[0], "AVISO"),
+            ("Prazo próximo", ETAPAS_CN[1], "ALERTA"),
+            ("Etapa vencida", ETAPAS_CN[2], "ALERTA"),
+            ("Etapa vencida", ETAPAS_CN[3], "ALERTA"),
+            ("Atraso crítico", ETAPAS_CN[3], "CRÍTICO"),
+        ]))
+        self.assertEqual(ativas("admin@example.com"), [("Atraso crítico", ETAPAS_CN[3], "CRÍTICO")])
+
+        # Etapa crítica concluída e prazo da 1ª etapa adiado: alertas encerrados.
+        with _engine_para_url(self.database_url).begin() as conexao:
+            for nome, valores in (
+                (ETAPAS_CN[3], {"data_conclusao": "2026-06-10"}),
+                (ETAPAS_CN[0], {"data_planejada": "2026-06-30"}),
+            ):
+                conexao.execute(
+                    cn_etapas.update()
+                    .where(cn_etapas.c.cn_id == cn_id, cn_etapas.c.etapa == nome)
+                    .values(**valores)
+                )
+        self.assertEqual(processar_escalonamentos(self.database_url, agora=agora), 0)
+        self.assertEqual(ativas("admin@example.com"), [])
+        self.assertEqual(
+            [etapa for _, etapa, _ in ativas("q@example.com")],
+            sorted([ETAPAS_CN[1], ETAPAS_CN[2]]),
+        )
+        resolvidas = carregar_notificacoes(
+            "q@example.com", self.database_url, usuario="q@example.com", ativas=False
+        )
+        self.assertEqual(len(resolvidas), 3)
+
+        # Novo prazo dentro da janela: novo alerta (a chave inclui o prazo).
+        with _engine_para_url(self.database_url).begin() as conexao:
+            conexao.execute(
+                cn_etapas.update()
+                .where(cn_etapas.c.cn_id == cn_id, cn_etapas.c.etapa == ETAPAS_CN[0])
+                .values(data_planejada="2026-06-16")
+            )
+        self.assertEqual(processar_escalonamentos(self.database_url, agora=agora), 1)
+        todas = carregar_notificacoes("q@example.com", self.database_url, usuario="q@example.com")
+        self.assertNotIn("PPAP pendente", todas["Tipo"].tolist())
+        self.assertNotIn("Data BP pendente", todas["Tipo"].tolist())
+
+    def test_pending_and_notification_screens_render(self):
+        hoje = date.today()
+        etapas = {
+            nome: {"data_planejada": "NA", "responsavel_email": "admin@example.com"}
+            for nome in ETAPAS_CN
+        }
+        etapas[ETAPAS_CN[0]]["data_planejada"] = (hoje - timedelta(days=10)).isoformat()
+        etapas[ETAPAS_CN[1]]["data_planejada"] = (hoje + timedelta(days=1)).isoformat()
+        criar_cn(
+            {
+                "numero_cn": "CN-TELA", "codigo_cn": "C-2", "familia": "F",
+                "descricao": "D", "codigo_linha": "L", "resumo_modificacao": "",
+                "observacao": "", "responsavel_email": "admin@example.com",
+                "criticidade": "Média",
+            },
+            etapas, "admin@example.com", self.database_url,
+        )
+        processar_escalonamentos(self.database_url)
+        usuario = {"email": "admin@example.com", "perfil": "ADMIN", "nome": "Admin"}
+        app = AppTest.from_function(
+            _tela_pendencias_e_notificacoes, args=(usuario,), default_timeout=30
+        )
+        app.run()
+        self.assertFalse(app.exception, app.exception)
+        metricas = {m.label: m.value for m in app.metric}
+        self.assertEqual(metricas["Críticas"], "1")
+        self.assertEqual(metricas["A vencer (7 dias)"], "1")
+        textos = " ".join(m.value for m in app.markdown)
+        self.assertIn("🔴 Atraso crítico", textos)
+        self.assertIn("🟠 Prazo próximo", textos)
+        app.radio(key="pendencias_cns_visao").set_value("Toda a equipe").run()
+        self.assertFalse(app.exception, app.exception)
+        self.assertEqual(len(app.dataframe), 2)
+
+    def test_pending_items_are_ordered_by_urgency(self):
+        dataframe = pd.DataFrame([{
+            "numero_cn": "CN-9", "responsavel_email": "dono@x.com", "criticidade": "Alta",
+            "etapas": [
+                {"etapa": "A", "data_planejada": "2026-06-20", "data_conclusao": None,
+                 "data_recebimento": None, "responsavel_email": "a@x.com"},
+                {"etapa": "B", "data_planejada": "2026-06-06", "data_conclusao": None,
+                 "data_recebimento": None, "responsavel_email": "b@x.com"},
+                {"etapa": "C", "data_planejada": "NA", "data_conclusao": None,
+                 "data_recebimento": None, "responsavel_email": "a@x.com"},
+                {"etapa": "D", "data_planejada": "2026-06-12", "data_conclusao": None,
+                 "data_recebimento": None, "responsavel_email": "A@X.com"},
+                {"etapa": "E", "data_planejada": "2026-06-01", "data_conclusao": "2026-06-02",
+                 "data_recebimento": None, "responsavel_email": "a@x.com"},
+            ],
+        }])
+        tabela = _pendencias_cns(dataframe, date(2026, 6, 10))
+        self.assertEqual(
+            [
+                (etapa, situacao, None if pd.isna(dias) else int(dias))
+                for etapa, situacao, dias in zip(
+                    tabela["Etapa"], tabela["Situação"], tabela["Dias"]
+                )
+            ],
+            [("B", "CRÍTICA", -4), ("D", "A VENCER", 2), ("C", "SEM PRAZO", None),
+             ("A", "NO PRAZO", 10)],
+        )
+        self.assertEqual(tabela.loc[1, "Responsável da etapa"], "a@x.com")
+
     def test_confirmation_escalation_emits_reminder_and_alert_after_72_hours(self):
         registros, _ = analisar_planilha_cns(criar_planilha_cns(None))
         registros[0]["responsavel_email"] = "admin@example.com"
@@ -1848,7 +2001,9 @@ class CNManagementTests(unittest.TestCase):
                 "UPDATE cn_confirmacoes SET solicitada_em = ?",
                 (datetime.now() - timedelta(hours=73),),
             )
-        self.assertEqual(processar_escalonamentos(self.database_url), 4)
+        # Só os 2 avisos de confirmação: etapas sem prazo não geram mais
+        # "PPAP pendente"/"Data BP pendente".
+        self.assertEqual(processar_escalonamentos(self.database_url), 2)
         notificacoes = carregar_notificacoes(
             "admin@example.com",
             self.database_url,
