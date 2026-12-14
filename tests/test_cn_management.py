@@ -65,6 +65,7 @@ from database.cn_store import (
     importar_cns,
     inicializar_banco,
     listar_cns_arquivadas,
+    listar_cns_sem_cadastro,
     listar_backups_cns,
     listar_numeros_cns_importadas,
     listar_responsaveis_administracao,
@@ -129,6 +130,16 @@ def criar_planilha_cns(valor_etapa: object = datetime(2026, 10, 18)) -> bytes:
     buffer = BytesIO()
     workbook.save(buffer)
     return buffer.getvalue()
+
+
+def _com_codigo_de_linha(linhas):
+    """Referências como passam a ser lidas: a linha vira o código do cadastro."""
+    from database.master_data import codigo_a_partir_do_nome
+
+    return [
+        {**linha, "codigo_linha": codigo_a_partir_do_nome(linha["codigo_linha"])}
+        for linha in linhas
+    ]
 
 
 def _tela_pendencias_e_notificacoes(usuario):
@@ -383,11 +394,14 @@ class CNManagementTests(unittest.TestCase):
             carregadas["descricoes"],
             ["Descrição A", "Descrição B"],
         )
+        # A linha passou a ser um registro do cadastro de Linhas: vale o código.
         self.assertEqual(
             carregadas["codigo_linha"]["descrição a"],
-            "Linha automática",
+            "LINHA AUTOMATICA",
         )
-        self.assertEqual(carregadas["linhas"], referencias["linhas"][:2])
+        self.assertEqual(
+            carregadas["linhas"], _com_codigo_de_linha(referencias["linhas"][:2])
+        )
 
     def test_initial_master_catalog_is_seeded_once_with_family_description_and_line(self):
         referencias = carregar_referencias_cns(self.database_url)
@@ -507,7 +521,7 @@ class CNManagementTests(unittest.TestCase):
 
         self.assertEqual(
             carregar_referencias_cns(self.database_url)["linhas"],
-            referencias["linhas"],
+            _com_codigo_de_linha(referencias["linhas"]),
         )
 
     def test_approved_users_share_cn_data_after_database_reconnect(self):
@@ -1202,7 +1216,7 @@ class CNManagementTests(unittest.TestCase):
         self.assertEqual(carregar_cns(self.database_url)["numero_cn"].tolist(), ["7"])
         self.assertEqual(
             carregar_referencias_cns(self.database_url)["linhas"],
-            referencias_antigas["linhas"],
+            _com_codigo_de_linha(referencias_antigas["linhas"]),
         )
         self.assertTrue(
             listar_backups_cns("admin@example.com", self.database_url).empty
@@ -1962,6 +1976,116 @@ class CNManagementTests(unittest.TestCase):
         app.radio(key="pendencias_cns_visao").set_value("Toda a equipe").run()
         self.assertFalse(app.exception, app.exception)
         self.assertEqual(len(app.dataframe), 2)
+
+    def _criar_cn_catalogo(self, numero, familia, descricao, codigo_linha):
+        etapas = {
+            nome: {"data_planejada": "NA", "responsavel_email": "admin@example.com"}
+            for nome in ETAPAS_CN
+        }
+        return criar_cn(
+            {
+                "numero_cn": numero, "codigo_cn": f"C-{numero}", "familia": familia,
+                "descricao": descricao, "codigo_linha": codigo_linha,
+                "resumo_modificacao": "", "observacao": "",
+                "responsavel_email": "admin@example.com", "criticidade": "Média",
+            },
+            etapas, "admin@example.com", self.database_url,
+        )
+
+    def _vinculo(self, cn_id):
+        from database.master_data import CADASTROS
+
+        with _engine_para_url(self.database_url).connect() as conexao:
+            cn = conexao.execute(
+                select(cn_registros.c.programa_id, cn_registros.c.produto_id,
+                       cn_registros.c.linha_id).where(cn_registros.c.id == cn_id)
+            ).one()
+            nomes = []
+            for chave, valor in zip(("programas", "produtos", "linhas"), cn):
+                tabela = CADASTROS[chave].tabela
+                nomes.append(None if valor is None else conexao.execute(
+                    select(tabela.c.codigo).where(tabela.c.id == valor)
+                ).scalar_one())
+        return tuple(nomes)
+
+    def test_cn_links_to_master_data_and_unmatched_go_to_cleanup(self):
+        ligada = self._criar_cn_catalogo("CN-L1", "GM BSUV", "BODY BSUV", "GM GEM-20M")
+        geral = self._criar_cn_catalogo(
+            "CN-L2", FAMILIA_REFERENCIA_GLOBAL, "GERAL", "afeta todas as familias"
+        )
+        solta = self._criar_cn_catalogo("CN-L3", "Família X", "Produto X", "GM GEM-20M")
+        self.assertEqual(self._vinculo(ligada), ("GM BSUV", "BODY BSUV", "GM GEM-20M"))
+        self.assertEqual(self._vinculo(geral), ("TODAS AS FAMILIAS", "GERAL", None))
+        self.assertEqual(self._vinculo(solta), (None, None, "GM GEM-20M"))
+
+        pendentes = listar_cns_sem_cadastro("admin@example.com", self.database_url)
+        self.assertEqual(pendentes["CN"].tolist(), ["CN-L3"])
+        self.assertEqual(pendentes.loc[0, "Não encontrado no cadastro"], "programa, produto")
+
+        # Cadastrar o produto liga a CN pendente automaticamente.
+        referencias = carregar_referencias_cns(self.database_url)
+        salvar_referencias_cns(
+            {"linhas": referencias["linhas"] + [
+                {"familia": "Família X", "descricao": "Produto X", "codigo_linha": "GM GEM-20M"}
+            ]},
+            "admin@example.com", self.database_url, motivo="Novo produto",
+        )
+        self.assertEqual(self._vinculo(solta), ("FAMILIA X", "PRODUTO X", "GM GEM-20M"))
+        self.assertTrue(listar_cns_sem_cadastro("admin@example.com", self.database_url).empty)
+
+    def test_reference_removed_from_list_is_deactivated_not_deleted(self):
+        from database.master_data import CADASTROS
+
+        produtos = CADASTROS["produtos"].tabela
+        with _engine_para_url(self.database_url).connect() as conexao:
+            total = conexao.execute(select(func.count()).select_from(produtos)).scalar_one()
+        salvar_referencias_cns(
+            {"linhas": [{"familia": "GM BSUV", "descricao": "BODY BSUV",
+                         "codigo_linha": "GM GEM-20M"}]},
+            "admin@example.com", self.database_url, motivo="Lista reduzida",
+        )
+        self.assertEqual(
+            [(l["familia"], l["descricao"]) for l in carregar_referencias_cns(self.database_url)["linhas"]],
+            [("GM BSUV", "BODY BSUV")],
+        )
+        with _engine_para_url(self.database_url).connect() as conexao:
+            self.assertEqual(
+                conexao.execute(select(func.count()).select_from(produtos)).scalar_one(), total
+            )
+            desativacoes = conexao.execute(
+                select(func.count()).select_from(auditoria).where(
+                    auditoria.c.modulo == "CADASTROS",
+                    auditoria.c.tipo_alteracao == "DESATIVAÇÃO",
+                    auditoria.c.motivo == "Lista reduzida",
+                )
+            ).scalar_one()
+        self.assertEqual(desativacoes, total - 1)
+        # Voltar à lista reativa o produto.
+        salvar_referencias_cns(
+            {"linhas": [
+                {"familia": "GM BSUV", "descricao": "BODY BSUV", "codigo_linha": "GM GEM-20M"},
+                {"familia": "GM PKP", "descricao": "ROOF PKP", "codigo_linha": "GM PKP-51M"},
+            ]},
+            "admin@example.com", self.database_url, motivo="Produto retomado",
+        )
+        self.assertEqual(len(carregar_referencias_cns(self.database_url)["linhas"]), 2)
+
+    def test_migration_links_existing_cns(self):
+        cn_id = self._criar_cn_catalogo("CN-M1", "VW", "YAPP", "VW YAPP-15M")
+        engine = _engine_para_url(self.database_url)
+        with engine.begin() as conexao:
+            for indice in ("ix_cn_registros_produto_id", "ix_cn_registros_linha_id"):
+                conexao.exec_driver_sql(f"DROP INDEX {indice}")
+            for coluna in ("programa_id", "produto_id", "linha_id"):
+                conexao.exec_driver_sql(f"ALTER TABLE cn_registros DROP COLUMN {coluna}")
+            conexao.execute(
+                schema_migracoes.delete().where(
+                    schema_migracoes.c.versao == "cn_registros_cadastros_v1"
+                )
+            )
+        engine_modulo._inicializar_esquema_para_url.cache_clear()
+        inicializar_banco(self.database_url)
+        self.assertEqual(self._vinculo(cn_id), ("VW", "YAPP", "VW YAPP-15M"))
 
     def test_pending_items_are_ordered_by_urgency(self):
         dataframe = pd.DataFrame([{

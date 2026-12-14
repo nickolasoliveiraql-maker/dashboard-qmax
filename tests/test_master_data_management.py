@@ -19,6 +19,7 @@ from database.engine import (
 from database.master_data import (
     CADASTROS,
     criar_registro,
+    desativar_registro,
     listar_registros,
     obter_registro,
 )
@@ -205,9 +206,17 @@ class TelaCadastrosTests(unittest.TestCase):
         )
 
     def test_new_record_form_waits_for_required_parent(self):
+        # Sem nenhum cliente ativo, não há como cadastrar projetos.
+        for chave, codigo, motivo in (
+            ("part_numbers", "PN-1", "Fim de série"),
+            ("projetos", "POLO", "Projeto encerrado"),
+            ("clientes", "VW", "Cliente encerrado"),
+        ):
+            registro = next(r for r in listar_registros(chave, ADMIN) if r["codigo"] == codigo)
+            desativar_registro(chave, registro["id"], ADMIN, motivo=motivo)
         app = self._app(ADMIN, "ADMIN")
-        app.selectbox(key="md_cadastro_ativo").set_value("postos").run()
-        self.assertIn("Linhas", " ".join(info.value for info in app.info))
+        app.selectbox(key="md_cadastro_ativo").set_value("projetos").run()
+        self.assertIn("Clientes", " ".join(info.value for info in app.info))
 
 
 if __name__ == "__main__":

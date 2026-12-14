@@ -450,9 +450,11 @@ class CalibrationStoreTests(unittest.TestCase):
         }
         self.assertIn("codigo_normalizado", columns)
         with legacy_engine.connect() as conexao:
+            # Só as linhas copiadas das tabelas antigas (origem preenchida);
+            # o banco novo também registra a criação do catálogo da CN.
             copiadas = conexao.exec_driver_sql(
                 "SELECT modulo, entidade_id, entidade_chave, campo, valor_antigo, "
-                "valor_novo, origem FROM qmax_auditoria"
+                "valor_novo, origem FROM qmax_auditoria WHERE origem <> ''"
             ).fetchall()
         self.assertEqual(
             copiadas,

@@ -31,6 +31,7 @@ from datetime import date, datetime, time
 from decimal import Decimal, InvalidOperation
 import re
 from typing import Any, Iterable, Mapping
+import unicodedata
 
 from sqlalchemy import (
     Boolean,
@@ -203,6 +204,18 @@ _DECLARACOES: tuple[dict[str, Any], ...] = (
         campos=(),
     ),
     dict(
+        # "Família" da CN: agrupamento por veículo/programa (GM BSUV, GM PKP,
+        # VW...). Não é 1:1 com Projetos (decisão do usuário, 2026-12-14).
+        chave="programas",
+        rotulo="Programas (família da CN)",
+        entidade="PROGRAMA",
+        tabela="md_programas",
+        rotulo_descricao="Nome",
+        campos=(
+            Campo("cliente_id", "Cliente", "referencia", referencia="clientes"),
+        ),
+    ),
+    dict(
         chave="projetos",
         rotulo="Projetos",
         entidade="PROJETO",
@@ -232,6 +245,20 @@ _DECLARACOES: tuple[dict[str, Any], ...] = (
                 minimo=Decimal("0"), maximo=Decimal("100"),
             ),
             Campo("meta_ppm", "Meta de PPM", "decimal", minimo=Decimal("0")),
+        ),
+    ),
+    dict(
+        # Produto/chicote montado numa linha (ex.: BODY BSUV na GM GEM-20M).
+        # É o que a CN escolhe; programa e linha vêm do produto.
+        chave="produtos",
+        rotulo="Produtos de linha",
+        entidade="PRODUTO",
+        tabela="md_produtos",
+        rotulo_descricao="Nome do produto",
+        campos=(
+            Campo("programa_id", "Programa", "referencia", True, referencia="programas"),
+            # Opcional: o produto "GERAL" afeta todas as linhas.
+            Campo("linha_id", "Linha", "referencia", referencia="linhas"),
         ),
     ),
     dict(
@@ -1018,6 +1045,132 @@ def cadastros_disponiveis() -> Iterable[Cadastro]:
     return CADASTROS.values()
 
 
+# ---------------------------------------------------------------------------
+# Primitivas por conexão (sem checagem de permissão: o chamador verifica).
+# Usadas por outros módulos que gravam cadastros dentro da própria transação
+# (ex.: catálogo de produtos da CN).
+# ---------------------------------------------------------------------------
+
+
+def codigo_a_partir_do_nome(nome: Any) -> str:
+    """Código válido derivado de um nome livre (sem acentos, maiúsculo)."""
+    texto = unicodedata.normalize("NFKD", str(nome or ""))
+    texto = "".join(ch for ch in texto if not unicodedata.combining(ch)).upper()
+    texto = re.sub(r"[^A-Z0-9 ._/()-]+", " ", texto)
+    texto = " ".join(texto.split()).lstrip(" ._/()-")
+    return normalizar_codigo_cadastro(texto[:TAMANHO_CODIGO].rstrip())
+
+
+def codigo_livre_conexao(conexao: Any, chave: str, base: str) -> str:
+    """``base`` ou ``base (2)``, ``base (3)``... — o primeiro ainda não usado."""
+    cadastro = obter_cadastro(chave)
+    candidato, numero = base, 1
+    while _codigo_em_uso(conexao, cadastro, candidato):
+        numero += 1
+        sufixo = f" ({numero})"
+        candidato = base[: TAMANHO_CODIGO - len(sufixo)] + sufixo
+    return candidato
+
+
+def inserir_registro_conexao(
+    conexao: Any,
+    chave: str,
+    codigo: str,
+    descricao: str,
+    valores: Mapping[str, Any],
+    usuario: str,
+    *,
+    motivo: str = "",
+    tipo: str = "CRIAÇÃO",
+) -> int:
+    cadastro = obter_cadastro(chave)
+    agora = agora_utc()
+    registro_id = conexao.execute(
+        insert(cadastro.tabela).values(
+            codigo=codigo,
+            codigo_chave=normalizar_codigo(codigo),
+            descricao=descricao,
+            ativo=True,
+            criado_em=agora,
+            criado_por=usuario,
+            atualizado_em=agora,
+            atualizado_por=usuario,
+            **valores,
+        )
+    ).inserted_primary_key[0]
+    _auditar(conexao, cadastro, usuario, codigo, cadastro.rotulo_descricao, "",
+             descricao, tipo, motivo)
+    for nome, valor in valores.items():
+        campo = cadastro.campo(nome)
+        texto = _texto_auditoria(conexao, campo, valor)
+        if texto:
+            _auditar(conexao, cadastro, usuario, codigo, campo.rotulo, "", texto, tipo, motivo)
+    return int(registro_id)
+
+
+def alterar_registro_conexao(
+    conexao: Any,
+    chave: str,
+    registro_id: int,
+    mudancas: Mapping[str, Any],
+    usuario: str,
+    *,
+    motivo: str,
+) -> None:
+    cadastro = obter_cadastro(chave)
+    atual = _buscar_linha(conexao, cadastro, registro_id)
+    efetivas = {nome: valor for nome, valor in mudancas.items() if atual[nome] != valor}
+    if not efetivas:
+        return
+    conexao.execute(
+        update(cadastro.tabela)
+        .where(cadastro.tabela.c.id == registro_id)
+        .values(**efetivas, atualizado_em=agora_utc(), atualizado_por=usuario)
+    )
+    for nome, novo in efetivas.items():
+        campo = None if nome == "descricao" else cadastro.campo(nome)
+        _auditar(
+            conexao, cadastro, usuario, atual["codigo"],
+            cadastro.rotulo_descricao if campo is None else campo.rotulo,
+            _texto_auditoria(conexao, campo, atual[nome]),
+            _texto_auditoria(conexao, campo, novo),
+            "EDIÇÃO", motivo,
+        )
+
+
+def alterar_situacao_conexao(
+    conexao: Any,
+    chave: str,
+    registro_id: int,
+    ativo: bool,
+    usuario: str,
+    *,
+    motivo: str,
+) -> None:
+    cadastro = obter_cadastro(chave)
+    atual = _buscar_linha(conexao, cadastro, registro_id)
+    if bool(atual["ativo"]) == ativo:
+        return
+    agora = agora_utc()
+    conexao.execute(
+        update(cadastro.tabela)
+        .where(cadastro.tabela.c.id == registro_id)
+        .values(
+            ativo=ativo,
+            desativado_em=None if ativo else agora,
+            desativado_por=None if ativo else usuario,
+            motivo_desativacao=None if ativo else motivo,
+            atualizado_em=agora,
+            atualizado_por=usuario,
+        )
+    )
+    _auditar(
+        conexao, cadastro, usuario, atual["codigo"], "Situação",
+        "Inativo" if ativo else "Ativo", "Ativo" if ativo else "Inativo",
+        TIPO_REATIVACAO if ativo else TIPO_DESATIVACAO, motivo,
+    )
+
+
 __all__ = [
     "CADASTROS",
     "CATEGORIAS_6M",
@@ -1032,8 +1185,13 @@ __all__ = [
     "TIPOS_POSTO",
     "TIPO_DESATIVACAO",
     "TIPO_REATIVACAO",
+    "alterar_registro_conexao",
+    "alterar_situacao_conexao",
     "atualizar_registro",
     "cadastros_disponiveis",
+    "codigo_a_partir_do_nome",
+    "codigo_livre_conexao",
+    "inserir_registro_conexao",
     "contar_em_cadastros",
     "criar_registro",
     "desativar_registro",

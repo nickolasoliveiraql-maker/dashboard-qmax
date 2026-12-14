@@ -115,8 +115,8 @@ class CadastrosMestresTests(unittest.TestCase):
         esperadas = {cadastro.tabela.name for cadastro in CADASTROS.values()}
         self.assertEqual(
             esperadas,
-            {"md_clientes", "md_projetos", "md_familias", "md_linhas",
-             "md_part_numbers", "md_postos", "md_turnos", "md_defeitos"},
+            {"md_clientes", "md_programas", "md_projetos", "md_familias", "md_linhas",
+             "md_produtos", "md_part_numbers", "md_postos", "md_turnos", "md_defeitos"},
         )
         self.assertTrue(esperadas <= nomes)
         colunas = {

@@ -195,7 +195,10 @@ class ExecucaoCargaTests(unittest.TestCase):
             {k: criados[k] for k in ("clientes", "projetos", "familias", "part_numbers")},
             {"clientes": 2, "projetos": 4, "familias": 3, "part_numbers": 6},
         )
-        self.assertGreater(criados["linhas"], 30)  # referências de CN do banco
+        # As linhas das referências de CN já foram criadas pela migração do
+        # catálogo da CN (ciclo 0.4): a carga as encontra como existentes.
+        self.assertEqual(criados["linhas"], 0)
+        self.assertGreater(plano.existentes["linhas"], 30)
 
         pn = next(r for r in listar_registros("part_numbers", ADMIN) if r["codigo"] == "100")
         projeto = obter_registro("projetos", pn["projeto_id"], ADMIN)
@@ -214,14 +217,17 @@ class ExecucaoCargaTests(unittest.TestCase):
         )
 
         with engine_para_url(self.database_url).connect() as conexao:
+            # Só a carga feita pelo ADMIN (a migração do catálogo da CN também
+            # registra importações, com o usuário "sistema").
             por_tipo = dict(conexao.execute(
                 select(auditoria.c.tipo_alteracao, func.count())
-                .where(auditoria.c.modulo == MODULO_CADASTROS)
+                .where(auditoria.c.modulo == MODULO_CADASTROS, auditoria.c.usuario == ADMIN)
                 .group_by(auditoria.c.tipo_alteracao)
             ).all())
             motivo = conexao.execute(
                 select(auditoria.c.motivo).where(
                     auditoria.c.modulo == MODULO_CADASTROS,
+                    auditoria.c.usuario == ADMIN,
                     auditoria.c.tipo_alteracao == "IMPORTAÇÃO",
                 ).limit(1)
             ).scalar_one()

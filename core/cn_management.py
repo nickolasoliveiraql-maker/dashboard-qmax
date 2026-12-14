@@ -79,6 +79,7 @@ from database.cn_store import (
     listar_numeros_cns_importadas,
     listar_responsaveis_administracao,
     listar_cns_arquivadas,
+    listar_cns_sem_cadastro,
     listar_backups_cns,
     marcar_notificacao_lida,
     processar_notificacoes_cns,
@@ -2224,6 +2225,12 @@ def render_administracao_cadastros_mestres(usuario: dict[str, Any]) -> None:
             ["Famílias, descrições e código da linha", "Responsáveis"]
         )
         with mestres:
+            st.info(
+                "Esta lista agora é gravada nos Cadastros Mestres (Programas, "
+                "Produtos de linha e Linhas), com auditoria. Itens retirados "
+                "daqui são desativados, não apagados. Também é possível "
+                "mantê-los pelo card Cadastros Mestres."
+            )
             _tela_cadastros_mestres(usuario)
         with responsaveis:
             _tela_responsaveis_administracao(usuario)
@@ -2483,6 +2490,30 @@ def _tela_registros_administracao(
     _render_detalhe_cn(usuario, responsaveis, registro)
 
 
+def _tela_saneamento_cadastros(usuario: dict[str, Any]) -> None:
+    st.subheader("🧹 Saneamento de cadastros")
+    st.caption(
+        "CNs ativas cuja família (programa) ou descrição (produto) não existe "
+        "nos Cadastros Mestres. Para corrigir: cadastre o produto em Cadastros "
+        "Mestres › Produtos de linha, ou edite os dados gerais da CN em "
+        "Gerenciar CNs escolhendo um produto da lista. O vínculo é refeito "
+        "automaticamente a cada gravação."
+    )
+    try:
+        pendentes = listar_cns_sem_cadastro(usuario["email"])
+    except (SQLAlchemyError, PermissionError) as erro:
+        exibir_erro_operacao(
+            logger, "Falha ao listar CNs sem cadastro.",
+            "Não foi possível carregar o saneamento", erro,
+        )
+        return
+    if pendentes.empty:
+        st.success("Todas as CNs ativas estão ligadas aos Cadastros Mestres. ✓")
+        return
+    st.warning(f"{len(pendentes)} CN(s) sem vínculo completo com os cadastros.")
+    st.dataframe(pendentes, hide_index=True, width="stretch")
+
+
 def _tela_administracao_cns(usuario: dict[str, Any]) -> None:
     if usuario["perfil"] != "ADMIN":
         st.error("Somente o perfil ADMIN pode acessar a Administração CN's.")
@@ -2500,6 +2531,7 @@ def _tela_administracao_cns(usuario: dict[str, Any]) -> None:
             "🗄 Arquivar todas",
             "Notificações CN",
             "Auditoria CN",
+            "🧹 Saneamento de cadastros",
         ],
         horizontal=True,
         key="menu_administracao_cns",
@@ -2538,6 +2570,8 @@ def _tela_administracao_cns(usuario: dict[str, Any]) -> None:
         _tela_arquivar_todas_cns(usuario)
     elif menu == "Notificações CN":
         _tela_notificacoes_administracao(usuario)
+    elif menu == "🧹 Saneamento de cadastros":
+        _tela_saneamento_cadastros(usuario)
     elif menu == "Auditoria CN":
         _tela_auditoria(usuario, somente_administrador=True)
 

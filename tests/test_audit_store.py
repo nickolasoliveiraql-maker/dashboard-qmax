@@ -59,9 +59,10 @@ class AuditoriaUnicaTests(unittest.TestCase):
 
         with engine.connect() as conexao:
             self.assertEqual(conexao.execute(select(auditoria.c.id)).all(), total)
+            # "sistema" = criação automática do catálogo da CN nos cadastros.
             self.assertEqual(
                 set(conexao.execute(select(auditoria.c.usuario)).scalars()),
-                {"admin@example.com"},
+                {"admin@example.com", "sistema"},
             )
 
     def test_global_audit_requires_admin_and_filters_by_module(self):
@@ -73,9 +74,13 @@ class AuditoriaUnicaTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "Módulo"):
             carregar_auditoria_geral("admin@example.com", modulo="INEXISTENTE")
 
-        geral = carregar_auditoria_geral("admin@example.com")
+        geral = carregar_auditoria_geral("admin@example.com", limite=500)
         self.assertIn("Motivo", geral.columns)
-        self.assertEqual(set(geral["Módulo"]), {"ACESSO"})
+        self.assertEqual(set(geral["Módulo"]), {"ACESSO", "CADASTROS"})
+        self.assertEqual(
+            set(carregar_auditoria_geral("admin@example.com", modulo="ACESSO")["Módulo"]),
+            {"ACESSO"},
+        )
         self.assertIn("Usuário aprovado", geral["Campo / Evento"].tolist())
         self.assertTrue(
             carregar_auditoria_geral("admin@example.com", modulo="CN").empty
@@ -132,7 +137,7 @@ class AuditoriaUnicaTests(unittest.TestCase):
                     auditoria.c.campo,
                     auditoria.c.tipo_alteracao,
                     auditoria.c.detalhe,
-                ).order_by(auditoria.c.id)
+                ).where(auditoria.c.origem != "").order_by(auditoria.c.id)
             ).all()
         self.assertEqual(
             [tuple(linha) for linha in linhas],

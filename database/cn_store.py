@@ -15,7 +15,6 @@ from sqlalchemy import (
     Table,
     Text,
     and_,
-    delete,
     insert,
     inspect,
     or_,
@@ -48,6 +47,11 @@ from database.audit_store import (
     auditoria,
     consulta_auditoria,
     registrar_alteracao_conexao,
+)
+from database.cn_catalogo import (
+    carregar_catalogo_conexao,
+    resolver_cadastros_cn,
+    sincronizar_catalogo_conexao,
 )
 from database.engine import (
     colunas_da_tabela,
@@ -104,9 +108,19 @@ cn_registros = Table(
     Column("excluido_em", DateTime(timezone=True)),
     Column("excluido_por", String(320)),
     Column("motivo_exclusao", Text),
+    # Vínculo com os Cadastros Mestres (ciclo 0.4), derivado dos textos
+    # familia/descricao/codigo_linha a cada gravação. Nulo = não casou
+    # (aparece no saneamento).
+    Column("programa_id", Integer),
+    Column("produto_id", Integer),
+    Column("linha_id", Integer),
 )
 Index("ix_cn_registros_status", cn_registros.c.status)
 Index("ix_cn_registros_excluido_em", cn_registros.c.excluido_em)
+INDICES_CADASTROS_CN = (
+    Index("ix_cn_registros_produto_id", cn_registros.c.produto_id),
+    Index("ix_cn_registros_linha_id", cn_registros.c.linha_id),
+)
 
 # Filtro padrão de todas as leituras operacionais.
 CN_ATIVA = cn_registros.c.excluido_em.is_(None)
@@ -504,49 +518,13 @@ def _salvar_linhas_referencias_em_conexao(
     usuario: str,
     motivo: str,
 ) -> None:
-    existentes = {
-        (
-            linha["familia"],
-            linha["descricao"],
-            linha["codigo_linha"],
-        )
-        for linha in conexao.execute(
-            select(
-                cn_referencias.c.familia,
-                cn_referencias.c.descricao,
-                cn_referencias.c.codigo_linha,
-            )
-        ).mappings()
-    }
-    if linhas == existentes:
-        return
-    # Lista de referência (não é registro da qualidade): é regravada por
-    # inteiro, e cada linha incluída/removida fica na auditoria.
-    for familia, descricao, codigo_linha in sorted(existentes - linhas):
-        _auditar(
-            conexao, usuario, familia, "Família · Descrição · Código da linha",
-            f"{familia} · {descricao} · {codigo_linha}", "", "EXCLUSÃO",
-            motivo=motivo, entidade_tipo=ENTIDADE_CADASTRO_MESTRE,
-        )
-    for familia, descricao, codigo_linha in sorted(linhas - existentes):
-        _auditar(
-            conexao, usuario, familia, "Família · Descrição · Código da linha",
-            "", f"{familia} · {descricao} · {codigo_linha}", "CRIAÇÃO",
-            motivo=motivo, entidade_tipo=ENTIDADE_CADASTRO_MESTRE,
-        )
-    conexao.execute(delete(cn_referencias))
-    if linhas:
-        conexao.execute(
-            insert(cn_referencias),
-            [
-                {
-                    "familia": familia,
-                    "descricao": descricao,
-                    "codigo_linha": codigo_linha,
-                }
-                for familia, descricao, codigo_linha in sorted(linhas)
-            ],
-        )
+    """A lista (família, descrição, linha) passa a viver nos Cadastros
+    Mestres (programas, produtos, linhas): itens novos são criados, os que
+    saíram da lista são desativados (nunca apagados), tudo auditado."""
+    sincronizar_catalogo_conexao(
+        conexao, sorted(linhas), usuario, motivo, desativar_ausentes=True
+    )
+    _vincular_cadastros(conexao)
 
 
 def salvar_referencias_cns(
@@ -566,24 +544,126 @@ def salvar_referencias_cns(
         )
 
 
+def _vincular_cadastros(conexao: Any, cn_ids: Any = None) -> int:
+    """Preenche programa_id/produto_id/linha_id das CNs a partir dos textos.
+    Retorna quantas CNs mudaram."""
+    consulta = select(
+        cn_registros.c.id,
+        cn_registros.c.familia,
+        cn_registros.c.descricao,
+        cn_registros.c.codigo_linha,
+        cn_registros.c.programa_id,
+        cn_registros.c.produto_id,
+        cn_registros.c.linha_id,
+    )
+    if cn_ids is not None:
+        consulta = consulta.where(cn_registros.c.id.in_(list(cn_ids)))
+    alteradas = 0
+    for cn in conexao.execute(consulta).mappings().all():
+        ids = resolver_cadastros_cn(
+            conexao, cn["familia"], cn["descricao"], cn["codigo_linha"]
+        )
+        if any(cn[campo] != valor for campo, valor in ids.items()):
+            conexao.execute(
+                update(cn_registros).where(cn_registros.c.id == cn["id"]).values(**ids)
+            )
+            alteradas += 1
+    return alteradas
+
+
+@migracao(
+    ordem=52,
+    versao="cn_catalogo_cadastros_mestres_v1",
+    descricao="Copia as referências de CN para Programas/Produtos/Linhas",
+)
+def _migrar_catalogo_para_cadastros(conexao: Any) -> None:
+    itens = [
+        (linha.familia, linha.descricao, linha.codigo_linha)
+        for linha in conexao.execute(
+            select(
+                cn_referencias.c.familia,
+                cn_referencias.c.descricao,
+                cn_referencias.c.codigo_linha,
+            ).order_by(cn_referencias.c.id)
+        )
+    ]
+    sincronizar_catalogo_conexao(
+        conexao, itens, "sistema",
+        "Migração das referências de CN para os Cadastros Mestres.",
+        desativar_ausentes=False, tipo="IMPORTAÇÃO",
+    )
+
+
+@migracao(
+    ordem=53,
+    versao="cn_registros_cadastros_v1",
+    descricao="Vincula as CNs a programa, produto e linha dos Cadastros Mestres",
+)
+def _migrar_vinculo_cadastros_cn(conexao: Any) -> None:
+    colunas = colunas_da_tabela(conexao, "cn_registros")
+    for coluna in ("programa_id", "produto_id", "linha_id"):
+        if coluna not in colunas:
+            conexao.exec_driver_sql(f"ALTER TABLE cn_registros ADD COLUMN {coluna} INTEGER")
+    for indice in INDICES_CADASTROS_CN:
+        indice.create(conexao, checkfirst=True)
+    _vincular_cadastros(conexao)
+
+
+def listar_cns_sem_cadastro(
+    usuario: str,
+    database_url: str | None = None,
+) -> pd.DataFrame:
+    """CNs ativas cujo programa/produto/linha não casou com os Cadastros
+    Mestres (saneamento do ciclo 0.4)."""
+    inicializar_banco(database_url)
+    with _engine(database_url).connect() as conexao:
+        exigir_permissao(conexao, usuario, "cn.editar")
+        linhas = conexao.execute(
+            select(
+                cn_registros.c.numero_cn,
+                cn_registros.c.familia,
+                cn_registros.c.descricao,
+                cn_registros.c.codigo_linha,
+                cn_registros.c.programa_id,
+                cn_registros.c.produto_id,
+                cn_registros.c.linha_id,
+            )
+            .where(
+                CN_ATIVA,
+                or_(
+                    cn_registros.c.programa_id.is_(None),
+                    cn_registros.c.produto_id.is_(None),
+                ),
+            )
+            .order_by(cn_registros.c.numero_cn)
+        ).mappings().all()
+    registros = []
+    for linha in linhas:
+        faltando = [
+            nome
+            for nome, campo in (("programa", "programa_id"), ("produto", "produto_id"))
+            if linha[campo] is None
+        ]
+        registros.append({
+            "CN": linha["numero_cn"],
+            "Família (texto)": linha["familia"],
+            "Descrição (texto)": linha["descricao"],
+            "Linha (texto)": linha["codigo_linha"],
+            "Não encontrado no cadastro": ", ".join(faltando),
+        })
+    return pd.DataFrame(
+        registros,
+        columns=["CN", "Família (texto)", "Descrição (texto)", "Linha (texto)",
+                 "Não encontrado no cadastro"],
+    )
+
+
 def carregar_referencias_cns(
     database_url: str | None = None,
 ) -> dict[str, Any]:
     inicializar_banco(database_url)
     with _engine(database_url).connect() as conexao:
-        linhas = [
-            dict(linha)
-            for linha in conexao.execute(
-                select(
-                    cn_referencias.c.familia,
-                    cn_referencias.c.descricao,
-                    cn_referencias.c.codigo_linha,
-                ).order_by(
-                    cn_referencias.c.familia,
-                    cn_referencias.c.descricao,
-                )
-            ).mappings()
-        ]
+        linhas = carregar_catalogo_conexao(conexao)
     return {
         "familias": sorted({linha["familia"] for linha in linhas if linha["familia"]}),
         "descricoes": sorted(
@@ -900,6 +980,7 @@ def criar_cn(
                 "das etapas sob sua responsabilidade."
             ),
         )
+        _vincular_cadastros(conexao, [cn_id])
     return cn_id
 
 
@@ -1103,6 +1184,7 @@ def _importar_cns_em_conexao(
             f"A CN {numero} foi importada e atribuída a você. Confirme o recebimento.",
         )
         resultado["novas"] += 1
+    _vincular_cadastros(conexao)
     return resultado
 
 
@@ -1288,6 +1370,7 @@ def atualizar_cn(
             .where(cn_registros.c.id == cn_id)
             .values(**valores, data_atualizacao=_agora())
         )
+        _vincular_cadastros(conexao, [cn_id])
         if atual["responsavel_email"] != valores["responsavel_email"]:
             confirmacao = conexao.execute(
                 select(cn_confirmacoes).where(cn_confirmacoes.c.cn_id == cn_id)
