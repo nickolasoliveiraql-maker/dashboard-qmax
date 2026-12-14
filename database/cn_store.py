@@ -168,6 +168,14 @@ cn_notificacoes = Table(
     Column("mensagem", Text, nullable=False),
     Column("data_hora", DateTime(timezone=True), nullable=False),
     Column("lida", Integer, nullable=False, default=0),
+    # Regras de alerta v2 (migração cn_notificacoes_regras_v2). Nulos nas
+    # notificações antigas.
+    Column("etapa", String(100)),
+    Column("severidade", String(20)),
+    # Identifica o alerta (regra + etapa + prazo): impede duplicados mesmo
+    # com várias sessões processando ao mesmo tempo.
+    Column("chave", String(200)),
+    Column("resolvida_em", DateTime(timezone=True)),
 )
 Index(
     "ix_cn_notificacoes_dest_data_id",
@@ -176,6 +184,15 @@ Index(
     cn_notificacoes.c.id,
 )
 Index("ix_cn_notificacoes_cn_id", cn_notificacoes.c.cn_id)
+INDICE_CHAVE_NOTIFICACAO = Index(
+    "ux_cn_notificacoes_chave",
+    cn_notificacoes.c.cn_id,
+    cn_notificacoes.c.destinatario,
+    cn_notificacoes.c.chave,
+    unique=True,
+)
+
+SEVERIDADES_NOTIFICACAO = ("INFO", "AVISO", "ALERTA", "CRÍTICO")
 
 cn_backups = Table(
     "cn_backups",
@@ -310,6 +327,94 @@ def _migrar_colunas_arquivamento(conexao: Any) -> None:
             "CREATE INDEX ix_cn_registros_excluido_em "
             "ON cn_registros (excluido_em)"
         )
+
+
+@migracao(
+    ordem=23,
+    versao="cn_notificacoes_regras_v2",
+    descricao="Notificações de CN com etapa, severidade, chave única e resolução",
+)
+def _migrar_notificacoes_regras_v2(conexao: Any) -> None:
+    colunas = colunas_da_tabela(conexao, "cn_notificacoes")
+    data_hora = (
+        "TIMESTAMP WITH TIME ZONE" if conexao.dialect.name == "postgresql" else "DATETIME"
+    )
+    for coluna, tipo in (
+        ("etapa", "VARCHAR(100)"),
+        ("severidade", "VARCHAR(20)"),
+        ("chave", "VARCHAR(200)"),
+        ("resolvida_em", data_hora),
+    ):
+        if coluna not in colunas:
+            conexao.exec_driver_sql(
+                f"ALTER TABLE cn_notificacoes ADD COLUMN {coluna} {tipo}"
+            )
+    INDICE_CHAVE_NOTIFICACAO.create(conexao, checkfirst=True)
+
+
+_FORMATOS_DATA_LEGADA = ("%d/%m/%Y", "%d-%m-%Y", "%Y-%m-%d %H:%M:%S", "%d/%m/%y")
+_CAMPOS_DATA_ETAPA = ("data_planejada", "data_conclusao", "data_recebimento")
+
+
+def _normalizar_data_legada(valor: Any, campo: str) -> Any:
+    """ISO (AAAA-MM-DD) para datas gravadas em outro formato por versões
+    antigas. Sem data reconhecível: "NA" no prazo e vazio nos demais."""
+    if valor is None:
+        return None
+    texto = str(valor).strip()
+    if not texto or texto.upper() == "NA":
+        return valor
+    try:
+        return date.fromisoformat(texto).isoformat()
+    except ValueError:
+        pass
+    for formato in _FORMATOS_DATA_LEGADA:
+        try:
+            return datetime.strptime(texto, formato).date().isoformat()
+        except ValueError:
+            continue
+    return "NA" if campo == "data_planejada" else None
+
+
+@migracao(
+    ordem=24,
+    versao="cn_etapas_datas_iso_v1",
+    descricao="Normaliza para AAAA-MM-DD as datas de etapas gravadas em outro formato",
+)
+def _migrar_datas_etapas_iso(conexao: Any) -> None:
+    linhas = conexao.execute(
+        select(
+            cn_etapas.c.id,
+            cn_etapas.c.etapa,
+            cn_registros.c.numero_cn,
+            *(cn_etapas.c[campo] for campo in _CAMPOS_DATA_ETAPA),
+        ).join(cn_registros, cn_registros.c.id == cn_etapas.c.cn_id)
+    ).mappings().all()
+    for linha in linhas:
+        mudancas = {}
+        for campo in _CAMPOS_DATA_ETAPA:
+            novo = _normalizar_data_legada(linha[campo], campo)
+            if novo != linha[campo]:
+                mudancas[campo] = novo
+        if not mudancas:
+            continue
+        conexao.execute(
+            update(cn_etapas).where(cn_etapas.c.id == linha["id"]).values(**mudancas)
+        )
+        for campo, novo in mudancas.items():
+            # O valor original fica preservado na auditoria.
+            registrar_alteracao_conexao(
+                conexao,
+                usuario="sistema",
+                modulo=MODULO_CN,
+                entidade_tipo=ENTIDADE_CN,
+                entidade_id=linha["numero_cn"],
+                campo=f"{linha['etapa']} — {campo}",
+                valor_antigo=linha[campo],
+                valor_novo=novo,
+                tipo_alteracao="SISTEMA",
+                motivo="Normalização automática de data para o formato AAAA-MM-DD.",
+            )
 
 
 def _semear_referencias(
@@ -526,17 +631,54 @@ def _notificar(
     destinatario: str,
     tipo: str,
     mensagem: str,
-) -> None:
-    conexao.execute(
-        insert(cn_notificacoes).values(
-            cn_id=cn_id,
-            destinatario=destinatario,
-            tipo=tipo,
-            mensagem=mensagem,
-            data_hora=_agora(),
-            lida=0,
-        )
+    *,
+    etapa: str | None = None,
+    severidade: str = "INFO",
+    chave: str | None = None,
+) -> bool:
+    """Grava uma notificação. Com ``chave``, a mesma notificação (CN +
+    destinatário + chave) nunca é gravada duas vezes, mesmo com várias
+    sessões processando alertas ao mesmo tempo. Retorna se gravou."""
+    if severidade not in SEVERIDADES_NOTIFICACAO:
+        raise ValueError(f"Severidade inválida: {severidade!r}.")
+    valores = dict(
+        cn_id=cn_id,
+        destinatario=destinatario,
+        tipo=tipo,
+        mensagem=mensagem,
+        data_hora=_agora(),
+        lida=0,
+        etapa=etapa,
+        severidade=severidade,
+        chave=chave,
     )
+    if chave is None:
+        conexao.execute(insert(cn_notificacoes).values(**valores))
+        return True
+    if conexao.dialect.name == "postgresql":
+        from sqlalchemy.dialects.postgresql import insert as insert_dialeto
+    else:
+        from sqlalchemy.dialects.sqlite import insert as insert_dialeto
+    resultado = conexao.execute(
+        insert_dialeto(cn_notificacoes).values(**valores).on_conflict_do_nothing()
+    )
+    return resultado.rowcount == 1
+
+
+def _resolver_notificacoes(
+    conexao: Any, cn_id: int, etapa: str | None = None
+) -> int:
+    """Marca como resolvidos os alertas ainda abertos da CN (ou de uma etapa)."""
+    filtros = [
+        cn_notificacoes.c.cn_id == cn_id,
+        cn_notificacoes.c.resolvida_em.is_(None),
+        cn_notificacoes.c.chave.is_not(None),
+    ]
+    if etapa is not None:
+        filtros.append(cn_notificacoes.c.etapa == etapa)
+    return conexao.execute(
+        update(cn_notificacoes).where(*filtros).values(resolvida_em=_agora())
+    ).rowcount
 
 
 def _criar_backup_cns_em_conexao(

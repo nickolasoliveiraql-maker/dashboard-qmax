@@ -75,8 +75,12 @@ from database.cn_store import (
     salvar_responsavel,
     resumir_cns,
     sincronizar_status_cns,
+    _notificar,
+    _resolver_notificacoes,
 )
+from database import engine as engine_modulo
 from database.engine import obter_engine as _engine
+from database.engine import schema_migracoes
 
 
 def criar_planilha_cns(valor_etapa: object = datetime(2026, 10, 18)) -> bytes:
@@ -1715,6 +1719,96 @@ class CNManagementTests(unittest.TestCase):
         self.assertTrue(any(trace.name == "Conclusão real" for trace in figura.data))
         self.assertEqual(figura.layout.xaxis.range[0], date(2026, 1, 1))
         self.assertEqual(figura.layout.xaxis.range[1], date(2027, 1, 1))
+
+    def _primeira_cn_importada(self):
+        registros, _ = analisar_planilha_cns(criar_planilha_cns())
+        registros[0]["responsavel_email"] = "admin@example.com"
+        importar_cns(registros, "admin@example.com", self.database_url)
+        with _engine_para_url(self.database_url).connect() as conexao:
+            return conexao.execute(
+                select(cn_registros.c.id, cn_registros.c.numero_cn).order_by(
+                    cn_registros.c.id
+                )
+            ).first()
+
+    def test_keyed_notification_is_written_once_and_can_be_resolved(self):
+        cn = self._primeira_cn_importada()
+        engine = _engine_para_url(self.database_url)
+        parametros = dict(etapa=ETAPAS_CN[0], severidade="AVISO", chave="a_vencer:1:2026-10-18")
+        with engine.begin() as conexao:
+            self.assertTrue(_notificar(conexao, cn.id, "a@x.com", "Prazo próximo", "m", **parametros))
+        with engine.begin() as conexao:
+            # Outra sessão processando o mesmo alerta: não duplica.
+            self.assertFalse(_notificar(conexao, cn.id, "a@x.com", "Prazo próximo", "m", **parametros))
+            self.assertTrue(_notificar(conexao, cn.id, "b@x.com", "Prazo próximo", "m", **parametros))
+            with self.assertRaisesRegex(ValueError, "Severidade"):
+                _notificar(conexao, cn.id, "a@x.com", "x", "m", severidade="URGENTE")
+        with engine.begin() as conexao:
+            self.assertEqual(_resolver_notificacoes(conexao, cn.id, ETAPAS_CN[1]), 0)
+            self.assertEqual(_resolver_notificacoes(conexao, cn.id, ETAPAS_CN[0]), 2)
+            self.assertEqual(_resolver_notificacoes(conexao, cn.id), 0)
+            chaveadas = conexao.execute(
+                select(cn_notificacoes.c.resolvida_em).where(
+                    cn_notificacoes.c.chave.is_not(None)
+                )
+            ).scalars().all()
+        self.assertEqual(len(chaveadas), 2)
+        self.assertTrue(all(chaveadas))
+
+    def test_migrations_upgrade_notifications_and_normalize_legacy_dates(self):
+        cn = self._primeira_cn_importada()
+        engine = _engine_para_url(self.database_url)
+        with engine.begin() as conexao:
+            # Simula um banco anterior a estas migrações.
+            conexao.exec_driver_sql("DROP INDEX ux_cn_notificacoes_chave")
+            for coluna in ("etapa", "severidade", "chave", "resolvida_em"):
+                conexao.exec_driver_sql(f"ALTER TABLE cn_notificacoes DROP COLUMN {coluna}")
+            conexao.execute(
+                schema_migracoes.delete().where(
+                    schema_migracoes.c.versao.in_(
+                        ["cn_notificacoes_regras_v2", "cn_etapas_datas_iso_v1"]
+                    )
+                )
+            )
+            etapas = conexao.execute(
+                select(cn_etapas.c.id).where(cn_etapas.c.cn_id == cn.id).order_by(cn_etapas.c.id)
+            ).scalars().all()
+            for etapa_id, valores in zip(etapas, (
+                {"data_planejada": "18/10/2026", "data_conclusao": "05-01-2026"},
+                {"data_planejada": "sem data"},
+                {"data_planejada": "2026-11-30 00:00:00", "data_recebimento": "???"},
+            )):
+                conexao.execute(cn_etapas.update().where(cn_etapas.c.id == etapa_id).values(**valores))
+        engine_modulo._inicializar_esquema_para_url.cache_clear()
+        inicializar_banco(self.database_url)
+
+        colunas = {c["name"] for c in inspect(engine).get_columns("cn_notificacoes")}
+        self.assertTrue({"etapa", "severidade", "chave", "resolvida_em"} <= colunas)
+        self.assertIn(
+            "ux_cn_notificacoes_chave",
+            {i["name"] for i in inspect(engine).get_indexes("cn_notificacoes")},
+        )
+        with engine.connect() as conexao:
+            datas = conexao.execute(
+                select(cn_etapas.c.data_planejada, cn_etapas.c.data_conclusao,
+                       cn_etapas.c.data_recebimento)
+                .where(cn_etapas.c.id.in_(etapas[:3])).order_by(cn_etapas.c.id)
+            ).all()
+            trilha = conexao.execute(
+                select(auditoria.c.valor_antigo, auditoria.c.valor_novo, auditoria.c.tipo_alteracao)
+                .where(auditoria.c.usuario == "sistema", auditoria.c.entidade_id == cn.numero_cn)
+                .order_by(auditoria.c.id)
+            ).all()
+        self.assertEqual(
+            [tuple(linha) for linha in datas],
+            [("2026-10-18", "2026-01-05", None), ("NA", None, None), ("2026-11-30", None, None)],
+        )
+        self.assertEqual(
+            sorted((a, n) for a, n, _ in trilha),
+            sorted([("18/10/2026", "2026-10-18"), ("05-01-2026", "2026-01-05"),
+                    ("sem data", "NA"), ("2026-11-30 00:00:00", "2026-11-30"), ("???", "")]),
+        )
+        self.assertEqual({t for *_, t in trilha}, {"SISTEMA"})
 
     def test_gantt_screen_renders_chart_and_ordered_table(self):
         ano = date.today().year
