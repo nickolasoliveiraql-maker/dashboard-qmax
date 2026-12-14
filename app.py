@@ -1909,6 +1909,15 @@ def construir_dataframe_organograma(arquivo):
     horas_encontradas = []
     for indice, valor in enumerate(valores_cabecalho):
         cabecalho = chave_coluna(valor)
+        if (
+            cabecalho == "ATIVIDADE"
+            and indice + 1 in colunas_atividade
+            and indice + 1 < len(valores_cabecalho)
+            and not chave_coluna(valores_cabecalho[indice + 1])
+        ):
+            # Cabeçalho mesclado (ex.: A7:B7): o Excel guarda o texto na
+            # primeira célula, mas a atividade continua na coluna seguinte.
+            indice += 1
         if cabecalho == "ATIVIDADE":
             atividade_encontrada.append(indice)
             if indice not in colunas_atividade:

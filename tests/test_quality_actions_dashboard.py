@@ -12,10 +12,24 @@ from core.quality_actions_dashboard import (
     calcular_meta_esperada,
     calcular_situacao_prazo,
     ler_target_gerencia_excel,
+    mes_padrao_dashboard,
 )
 
 
 class QualityActionsDashboardTests(unittest.TestCase):
+    def test_mes_padrao_usa_mes_atual_ou_o_mais_recente(self):
+        meses = ["MAIO", "JUNHO", "JULHO", "AGOSTO", "SETEMBRO", "OUTUBRO", "NOVEMBRO"]
+        # Caso real: em dezembro, sem "DEZEMBRO" na planilha, abria em MAIO.
+        self.assertEqual(mes_padrao_dashboard(meses, date(2026, 12, 14)), "NOVEMBRO")
+        self.assertEqual(mes_padrao_dashboard(meses, date(2026, 7, 1)), "JULHO")
+        self.assertEqual(
+            mes_padrao_dashboard(["MARÇO", "ABRIL"], date(2026, 6, 1)), "ABRIL"
+        )
+        # Em janeiro, só com meses do ano anterior: o mais recente deles.
+        self.assertEqual(
+            mes_padrao_dashboard(["OUTUBRO", "DEZEMBRO"], date(2027, 1, 5)), "DEZEMBRO"
+        )
+
     def test_calcular_situacao_prazo_recalcula_abertas_e_preserva_concluidas(self):
         dataframe = pd.DataFrame(
             {

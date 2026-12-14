@@ -187,6 +187,16 @@ class TelaCadastrosTests(unittest.TestCase):
         self.assertIn("1 em Projetos", app.error[0].value)
         self.assertTrue(listar_registros("clientes", ADMIN)[0]["ativo"])
 
+    def test_search_suggests_other_register_and_keeps_term(self):
+        app = self._app(LEITOR, "LEITOR")  # abre em Clientes
+        app.text_input(key="md_busca").input("pn-1").run()
+        self.assertIn("Nenhum registro encontrado.", [i.value for i in app.info])
+        self._botao(app, "Ver em Part Numbers (1)").click().run()
+        self.assertFalse(app.exception, app.exception)
+        self.assertEqual(app.selectbox(key="md_cadastro_ativo").value, "part_numbers")
+        self.assertEqual(app.text_input(key="md_busca").value, "pn-1")
+        self.assertEqual(app.dataframe[0].value["Part Number"].tolist(), ["PN-1"])
+
     def test_initial_load_section_is_admin_only(self):
         rotulo = "📥 Carga inicial por planilha (somente ADMIN)"
         self.assertIn(rotulo, [e.label for e in self._app(ADMIN, "ADMIN").expander])

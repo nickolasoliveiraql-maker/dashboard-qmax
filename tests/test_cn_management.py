@@ -10,6 +10,7 @@ from unittest.mock import patch
 import openpyxl
 import pandas as pd
 from sqlalchemy import func, inspect, insert, select
+from streamlit.testing.v1 import AppTest
 
 from core.cn_management import (
     _acoes_prioritarias,
@@ -123,6 +124,12 @@ def criar_planilha_cns(valor_etapa: object = datetime(2026, 10, 18)) -> bytes:
     buffer = BytesIO()
     workbook.save(buffer)
     return buffer.getvalue()
+
+
+def _tela_gantt(dataframe):
+    from core.cn_management import _render_gantt_anual
+
+    _render_gantt_anual(dataframe)
 
 
 class CNManagementTests(unittest.TestCase):
@@ -1708,6 +1715,35 @@ class CNManagementTests(unittest.TestCase):
         self.assertTrue(any(trace.name == "Conclusão real" for trace in figura.data))
         self.assertEqual(figura.layout.xaxis.range[0], date(2026, 1, 1))
         self.assertEqual(figura.layout.xaxis.range[1], date(2027, 1, 1))
+
+    def test_gantt_screen_renders_chart_and_ordered_table(self):
+        ano = date.today().year
+        etapa = {
+            "data_conclusao": None,
+            "data_recebimento": None,
+            "responsavel_email": "admin@example.com",
+            "status_calculado": "PENDENTE",
+        }
+        dataframe = pd.DataFrame(
+            [
+                {
+                    "numero_cn": "CN-GANTT",
+                    "data_criacao": date(ano, 1, 2),
+                    "familia": "Família A",
+                    "etapas": [
+                        {**etapa, "etapa": ETAPAS_CN[1], "data_planejada": f"{ano}-02-10"},
+                        {**etapa, "etapa": ETAPAS_CN[0], "data_planejada": f"{ano}-01-15"},
+                    ],
+                }
+            ]
+        )
+        app = AppTest.from_function(_tela_gantt, args=(dataframe,), default_timeout=30)
+        app.run()
+        self.assertFalse(app.exception, app.exception)
+        self.assertEqual(len(app.get("plotly_chart")), 1)
+        self.assertEqual(
+            app.dataframe[0].value["Etapa"].tolist(), [ETAPAS_CN[0], ETAPAS_CN[1]]
+        )
 
     def test_confirmation_escalation_emits_reminder_and_alert_after_72_hours(self):
         registros, _ = analisar_planilha_cns(criar_planilha_cns(None))

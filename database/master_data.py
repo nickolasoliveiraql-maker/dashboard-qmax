@@ -130,6 +130,8 @@ class Campo:
     tamanho_maximo: int = 200
     # Permissão necessária para ver/editar o campo (None = público).
     permissao: str | None = None
+    # Incluído na busca (além de código e descrição).
+    buscavel: bool = False
 
 
 @dataclass(frozen=True)
@@ -243,9 +245,11 @@ _DECLARACOES: tuple[dict[str, Any], ...] = (
             Campo("familia_id", "Família", "referencia", True, referencia="familias"),
             Campo("linha_padrao_id", "Linha padrão", "referencia", referencia="linhas"),
             # Vários PNs do cliente para o mesmo PN Aptiv, separados por " / ".
-            Campo("pn_cliente", "PN cliente", "texto", tamanho_maximo=300),
-            Campo("desenho_aptiv", "Desenho Aptiv", "texto", tamanho_maximo=60),
-            Campo("desenho_cliente", "Desenho cliente", "texto", tamanho_maximo=60),
+            Campo("pn_cliente", "PN cliente", "texto", tamanho_maximo=300, buscavel=True),
+            Campo("desenho_aptiv", "Desenho Aptiv", "texto", tamanho_maximo=60,
+                  buscavel=True),
+            Campo("desenho_cliente", "Desenho cliente", "texto", tamanho_maximo=60,
+                  buscavel=True),
             # Revisão do desenho Aptiv vigente (último PPAP aprovado).
             Campo("revisao", "Revisão vigente", "texto", tamanho_maximo=20),
             Campo("peso_imds_g", "Peso IMDS (g)", "decimal", minimo=Decimal("0")),
@@ -634,23 +638,66 @@ def listar_registros(
     database_url: str | None = None,
 ) -> list[dict[str, Any]]:
     cadastro = obter_cadastro(chave)
-    tabela = cadastro.tabela
     inicializar_esquema(database_url)
-    consulta = select(tabela).order_by(tabela.c.codigo)
-    if not incluir_inativos:
-        consulta = consulta.where(tabela.c.ativo.is_(True))
-    termo = " ".join(str(busca or "").split())
-    if termo:
-        padrao = f"%{termo}%"
-        consulta = consulta.where(
-            or_(tabela.c.codigo.ilike(padrao), tabela.c.descricao.ilike(padrao))
-        )
     with obter_engine(database_url).connect() as conexao:
         ator = exigir_permissao(conexao, usuario, PERMISSAO_VER)
+        consulta = _consulta_listagem(cadastro, ator, incluir_inativos, busca)
         return [
             _registro_publico(cadastro, linha, ator)
             for linha in conexao.execute(consulta).mappings()
         ]
+
+
+def _filtro_busca(cadastro: Cadastro, ator: Mapping[str, Any], busca: str):
+    termo = " ".join(str(busca or "").split())
+    if not termo:
+        return None
+    padrao = f"%{termo}%"
+    tabela = cadastro.tabela
+    colunas = [tabela.c.codigo, tabela.c.descricao] + [
+        tabela.c[campo.nome]
+        for campo in cadastro.campos
+        if campo.buscavel and _campo_visivel(campo, ator)
+    ]
+    return or_(*(coluna.ilike(padrao) for coluna in colunas))
+
+
+def _consulta_listagem(
+    cadastro: Cadastro, ator: Mapping[str, Any], incluir_inativos: bool, busca: str
+):
+    tabela = cadastro.tabela
+    consulta = select(tabela).order_by(tabela.c.codigo)
+    if not incluir_inativos:
+        consulta = consulta.where(tabela.c.ativo.is_(True))
+    filtro = _filtro_busca(cadastro, ator, busca)
+    if filtro is not None:
+        consulta = consulta.where(filtro)
+    return consulta
+
+
+def contar_em_cadastros(
+    usuario: str,
+    busca: str,
+    *,
+    incluir_inativos: bool = False,
+    database_url: str | None = None,
+) -> dict[str, int]:
+    """Quantos registros de cada cadastro correspondem à busca (só os > 0)."""
+    inicializar_esquema(database_url)
+    contagens: dict[str, int] = {}
+    with obter_engine(database_url).connect() as conexao:
+        ator = exigir_permissao(conexao, usuario, PERMISSAO_VER)
+        for chave, cadastro in CADASTROS.items():
+            filtro = _filtro_busca(cadastro, ator, busca)
+            if filtro is None:
+                return {}
+            consulta = select(func.count()).select_from(cadastro.tabela).where(filtro)
+            if not incluir_inativos:
+                consulta = consulta.where(cadastro.tabela.c.ativo.is_(True))
+            quantidade = int(conexao.execute(consulta).scalar_one())
+            if quantidade:
+                contagens[chave] = quantidade
+    return contagens
 
 
 def obter_registro(
@@ -987,6 +1034,7 @@ __all__ = [
     "TIPO_REATIVACAO",
     "atualizar_registro",
     "cadastros_disponiveis",
+    "contar_em_cadastros",
     "criar_registro",
     "desativar_registro",
     "listar_registros",

@@ -721,13 +721,15 @@ def _render_gantt_anual(dataframe: pd.DataFrame) -> None:
         return 0
 
     tabela["Dias de atraso"] = tabela.apply(calcular_dias_atraso, axis=1)
+    # Ordena antes de escolher as colunas: "Ordem etapa" não é exibida.
+    tabela = tabela.sort_values(["CN", "Ordem etapa", "Prazo"])
     st.dataframe(
         tabela[
             [
                 "CN", "Etapa", "Família", "Responsável", "Status",
                 "Início", "Prazo", "Conclusão real", "Dias de atraso",
             ]
-        ].sort_values(["CN", "Ordem etapa", "Prazo"]),
+        ],
         use_container_width=True,
         hide_index=True,
     )

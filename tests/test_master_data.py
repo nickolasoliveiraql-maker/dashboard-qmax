@@ -20,6 +20,7 @@ from database.engine import (
 from database.master_data import (
     CADASTROS,
     atualizar_registro,
+    contar_em_cadastros,
     criar_registro,
     desativar_registro,
     listar_registros,
@@ -337,6 +338,28 @@ class CadastrosMestresTests(unittest.TestCase):
             [r["codigo"] for r in listar_registros("familias", LEITOR, busca="chicote")],
             ["MOTOR", "PAINEL"],
         )
+
+    def test_search_includes_customer_pn_and_counts_across_registers(self):
+        self._cadeia_pn()
+        atualizar_registro(
+            "part_numbers",
+            listar_registros("part_numbers", ADMIN)[0]["id"],
+            {"pn_cliente": "2GJ970244N / 2GJ970244A"},
+            ADMIN,
+            motivo="Inclusão do PN cliente",
+        )
+        self.assertEqual(
+            [r["codigo"] for r in listar_registros("part_numbers", LEITOR, busca="970244a")],
+            ["5G1.971.111.A"],
+        )
+        self.assertEqual(contar_em_cadastros(LEITOR, "2GJ970244N"), {"part_numbers": 1})
+        self.assertEqual(
+            contar_em_cadastros(LEITOR, "polo"),
+            {"projetos": 1, "part_numbers": 1},
+        )
+        self.assertEqual(contar_em_cadastros(LEITOR, "   "), {})
+        with self.assertRaises(PermissionError):
+            contar_em_cadastros("anonimo@example.com", "polo")
 
     def test_audit_trail_of_master_data_is_append_only(self):
         criar_registro("familias", {"codigo": "MOTOR", "descricao": "Chicote do motor"}, ADMIN)

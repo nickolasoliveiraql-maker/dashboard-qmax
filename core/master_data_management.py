@@ -27,6 +27,7 @@ from database.master_data import (
     Cadastro,
     Campo,
     atualizar_registro,
+    contar_em_cadastros,
     criar_registro,
     desativar_registro,
     listar_registros,
@@ -460,6 +461,37 @@ def _carga_inicial(usuario: Mapping[str, Any]) -> None:
         st.rerun()
 
 
+def _ir_para_cadastro(chave: str) -> None:
+    st.session_state["md_cadastro_ativo"] = chave
+
+
+def _sugerir_outros_cadastros(
+    usuario: Mapping[str, Any], busca: str, atual: str, incluir_inativos: bool
+) -> None:
+    try:
+        encontrados = contar_em_cadastros(
+            usuario["email"], busca, incluir_inativos=incluir_inativos
+        )
+    except _ERROS_TRATADOS as erro:
+        exibir_erro_operacao(
+            logger, "Falha ao buscar em todos os cadastros.",
+            "Não foi possível buscar nos outros cadastros", erro,
+        )
+        return
+    encontrados.pop(atual, None)
+    if not encontrados:
+        return
+    st.markdown(f"**“{busca.strip()}” foi encontrado em outros cadastros:**")
+    colunas = st.columns(min(len(encontrados), 4))
+    for indice, (chave, quantidade) in enumerate(encontrados.items()):
+        colunas[indice % len(colunas)].button(
+            f"Ver em {CADASTROS[chave].rotulo} ({quantidade})",
+            key=f"md_ir_{chave}",
+            on_click=_ir_para_cadastro,
+            args=(chave,),
+        )
+
+
 # ---------------------------------------------------------------------------
 # Tela
 # ---------------------------------------------------------------------------
@@ -487,8 +519,10 @@ def render_cadastros_mestres(usuario: Mapping[str, Any]) -> None:
         st.success(mensagem)
 
     coluna_busca, coluna_inativos = st.columns([3, 1])
+    # Mesma busca para todos os cadastros: trocar de cadastro mantém o termo.
     busca = coluna_busca.text_input(
-        "Buscar por código ou descrição", key=f"md_busca_{chave}"
+        "Buscar por código ou descrição", key="md_busca",
+        help="Em Part Numbers, também busca PN cliente e desenhos.",
     )
     incluir_inativos = coluna_inativos.checkbox(
         "Mostrar inativos", key=f"md_inativos_{chave}"
@@ -516,6 +550,8 @@ def render_cadastros_mestres(usuario: Mapping[str, Any]) -> None:
         st.caption(f"{len(registros)} registro(s).")
     else:
         st.info("Nenhum registro encontrado.")
+        if busca.strip():
+            _sugerir_outros_cadastros(usuario, busca, chave, incluir_inativos)
 
     if not pode_editar:
         return

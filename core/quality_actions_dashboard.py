@@ -26,15 +26,22 @@ def normalizar_texto_dashboard(valor):
 def mes_padrao_dashboard(meses_disponiveis, hoje=None):
     if not meses_disponiveis:
         raise ValueError("Não há meses válidos para exibir no painel de ações.")
+    """Mês atual; sem dados nele, o mês mais recente até hoje (e não o
+    primeiro da lista, que mostrava um mês antigo com poucos lançamentos)."""
     hoje = hoje or date.today()
-    return next(
-        (
-            mes
-            for mes in meses_disponiveis
-            if MONTH_ORDER.get(normalizar_texto_dashboard(mes)) == hoje.month
-        ),
-        meses_disponiveis[0],
-    )
+    numerados = [
+        (MONTH_ORDER.get(normalizar_texto_dashboard(mes)), mes)
+        for mes in meses_disponiveis
+    ]
+    for numero, mes in numerados:
+        if numero == hoje.month:
+            return mes
+    anteriores = [(numero, mes) for numero, mes in numerados if numero and numero < hoje.month]
+    if anteriores:
+        return max(anteriores, key=lambda item: item[0])[1]
+    validos = [(numero, mes) for numero, mes in numerados if numero]
+    # Início do ano: só há meses do ano anterior (ex.: em janeiro, dezembro).
+    return max(validos, key=lambda item: item[0])[1] if validos else meses_disponiveis[0]
 
 
 def calcular_situacao_prazo(dataframe, coluna_status, coluna_data_prazo, hoje=None):
