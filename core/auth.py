@@ -95,6 +95,10 @@ PERMISSOES: Mapping[str, frozenset[str]] = {
     "cadastros.importar": _ADMIN,  # carga inicial única (planilha)
     # Sincronização periódica com a exportação do RH (aba MO).
     "colaboradores.sincronizar": _GESTAO,
+    # Cartões Q-MAX (Conectados com a Qualidade).
+    "cartoes.ver": _TODOS,
+    "cartoes.editar": _GESTAO,
+    "cartoes.importar": _ADMIN,  # importação única do histórico do Forms
     # Dashboards alimentados por planilha
     "acoes.importar": _GESTAO,
     "custos.importar": _GESTAO,

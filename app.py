@@ -31,6 +31,7 @@ from core.calibration_management import (
 )
 from core.administration import render_administracao_global
 from core.master_data_management import PAINEL_CADASTROS, render_cadastros_mestres
+from core.qualidade_cartoes import PAINEL_CARTOES, render_cartoes
 from core.home_navigation import (
     CARDS_CENTRAL,
     DESTINOS_VALIDOS,
@@ -2911,6 +2912,8 @@ elif tipo_painel == "⚙ Administração":
     render_administracao_global(usuario_logado)
 elif tipo_painel == PAINEL_CADASTROS:
     render_cadastros_mestres(usuario_logado)
+elif tipo_painel == PAINEL_CARTOES:
+    render_cartoes(usuario_logado)
 elif tipo_painel == "Custos da não Qualidade":
     try:
         colunas_adicionais = None

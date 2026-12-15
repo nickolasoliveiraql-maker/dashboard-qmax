@@ -65,6 +65,12 @@ PAINEIS = [
         "Cadastros Mestres",
         "Clientes, projetos, part numbers, linhas, postos, turnos e defeitos.",
     ),
+    (
+        "Cartões Q-MAX",
+        "📝",
+        "Cartões Q-MAX",
+        "Lance e acompanhe as observações de campo, ações, prazos e cobranças.",
+    ),
 ]
 
 PAINEIS_POR_NOME = {painel[0]: painel for painel in PAINEIS}
@@ -74,6 +80,7 @@ GRUPOS_FERRAMENTAS = {
         "icone": "✅",
         "descricao": "Ações, acompanhamento e melhoria contínua da qualidade.",
         "paineis": (
+            "Cartões Q-MAX",
             "Dashboard Operacional",
             "Visão Executiva Q-MAX",
             "Relatórios",
