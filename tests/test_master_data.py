@@ -116,7 +116,8 @@ class CadastrosMestresTests(unittest.TestCase):
         self.assertEqual(
             esperadas,
             {"md_clientes", "md_programas", "md_projetos", "md_familias", "md_linhas",
-             "md_produtos", "md_part_numbers", "md_postos", "md_turnos", "md_defeitos"},
+             "md_produtos", "md_part_numbers", "md_postos", "md_turnos", "md_defeitos",
+             "md_setores", "md_nao_conformidades", "md_colaboradores"},
         )
         self.assertTrue(esperadas <= nomes)
         colunas = {

@@ -93,6 +93,8 @@ PERMISSOES: Mapping[str, frozenset[str]] = {
     "cadastros.editar": _GESTAO,
     "cadastros.custos.ver": _GESTAO,
     "cadastros.importar": _ADMIN,  # carga inicial única (planilha)
+    # Sincronização periódica com a exportação do RH (aba MO).
+    "colaboradores.sincronizar": _GESTAO,
     # Dashboards alimentados por planilha
     "acoes.importar": _GESTAO,
     "custos.importar": _GESTAO,

@@ -34,6 +34,11 @@ from database.master_data import (
     opcoes_referencia,
     reativar_registro,
 )
+from database.colaboradores_sync import (
+    PERMISSAO_SINCRONIZAR,
+    executar_sincronizacao,
+    planejar_sincronizacao,
+)
 from database.master_data_import import (
     ABA_PNS,
     ABA_PPAP,
@@ -461,6 +466,69 @@ def _carga_inicial(usuario: Mapping[str, Any]) -> None:
         st.rerun()
 
 
+def _sincronizar_colaboradores(usuario: Mapping[str, Any]) -> None:
+    st.caption(
+        "Envie a exportação do RH (aba MO, com REGISTRO, NOME, TURNO, FUNÇÃO, "
+        "LÍDER, SUPERVISOR, COORDENADOR, SITUACAO). Novos são criados, mudanças "
+        "atualizadas e quem saiu da lista é desativado (nunca apagado). Cidade, "
+        "sexo e admissão não são importados."
+    )
+    arquivo = st.file_uploader(
+        "Exportação do RH (.xlsx ou .xlsm)", type=["xlsx", "xlsm"],
+        key="md_rh_arquivo", max_upload_size=50,
+    )
+    plano = st.session_state.get("md_plano_rh")
+    if arquivo is None:
+        st.session_state.pop("md_plano_rh", None)
+        return
+    if plano is not None and plano.arquivo != arquivo.name:
+        plano = None
+    if st.button("Analisar exportação", key="md_rh_analisar"):
+        try:
+            with st.spinner("Comparando com o cadastro..."):
+                plano = planejar_sincronizacao(
+                    arquivo.getvalue(), arquivo.name, usuario["email"]
+                )
+        except _ERROS_TRATADOS as erro:
+            exibir_erro_operacao(
+                logger, "Falha ao analisar exportação do RH.",
+                "Não foi possível analisar a exportação", erro,
+            )
+            return
+        st.session_state["md_plano_rh"] = plano
+    if plano is None:
+        return
+    st.markdown("**Pré-visualização**")
+    st.dataframe(plano.resumo(), hide_index=True, width="stretch")
+    pendencias = plano.tabela_pendencias()
+    if not pendencias.empty:
+        st.caption(f"{len(pendencias)} pendência(s): itens com ERRO não serão importados.")
+        st.dataframe(pendencias, hide_index=True, width="stretch")
+    if not plano.tem_mudancas:
+        st.info("O cadastro já está igual à exportação. Nada a fazer.")
+        return
+    confirmar = confirmar_acao_sensivel(
+        "md_rh_confirma", "a sincronização do cadastro de colaboradores"
+    )
+    if st.button("Sincronizar", key="md_rh_executar", disabled=not confirmar):
+        try:
+            with st.spinner("Gravando..."):
+                resultado = executar_sincronizacao(plano, usuario["email"])
+        except _ERROS_TRATADOS as erro:
+            exibir_erro_operacao(
+                logger, "Falha ao sincronizar colaboradores.",
+                "Não foi possível sincronizar (nada foi gravado)", erro,
+            )
+            return
+        st.session_state.pop("md_plano_rh", None)
+        st.session_state["md_mensagem"] = (
+            "Colaboradores sincronizados: {novos} novos, {alterados} alterados, "
+            "{hierarquias_alteradas} com hierarquia alterada, {reativados} "
+            "reativados, {desativados} desativados.".format(**resultado)
+        )
+        st.rerun()
+
+
 def _ir_para_cadastro(chave: str) -> None:
     st.session_state["md_cadastro_ativo"] = chave
 
@@ -582,6 +650,9 @@ def render_cadastros_mestres(usuario: Mapping[str, Any]) -> None:
             )
         else:
             _situacao(cadastro, usuario, todos)
+    if chave == "colaboradores" and tem_permissao(usuario, PERMISSAO_SINCRONIZAR):
+        with st.expander("🔄 Sincronizar com a exportação do RH"):
+            _sincronizar_colaboradores(usuario)
     if tem_permissao(usuario, PERMISSAO_IMPORTAR):
         with st.expander("📥 Carga inicial por planilha (somente ADMIN)"):
             _carga_inicial(usuario)

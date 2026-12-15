@@ -170,7 +170,9 @@ def _colunas_comuns() -> list[Column]:
     ]
 
 
-def _coluna_de(campo: Campo, tabelas: Mapping[str, Table]) -> Column:
+def _coluna_de(
+    campo: Campo, tabelas: Mapping[str, Table], chave: str, nome_tabela: str
+) -> Column:
     tipos = {
         "texto": String(campo.tamanho_maximo),
         "opcao": String(40),
@@ -180,11 +182,16 @@ def _coluna_de(campo: Campo, tabelas: Mapping[str, Table]) -> Column:
         "booleano": Boolean,
     }
     if campo.tipo == "referencia":
-        alvo = tabelas[campo.referencia]
+        # Referência ao próprio cadastro (ex.: líder de um colaborador).
+        alvo = (
+            f"{nome_tabela}.id"
+            if campo.referencia == chave
+            else tabelas[campo.referencia].c.id
+        )
         return Column(
             campo.nome,
             Integer,
-            ForeignKey(alvo.c.id),
+            ForeignKey(alvo),
             nullable=not campo.obrigatorio,
             index=True,
         )
@@ -322,6 +329,51 @@ _DECLARACOES: tuple[dict[str, Any], ...] = (
             Campo("aplica_reclamacao", "Usado em Reclamações", "booleano"),
         ),
     ),
+    dict(
+        # Setor responsável por ações (Manufatura, Corte, Qualidade...).
+        chave="setores",
+        rotulo="Setores",
+        entidade="SETOR",
+        tabela="md_setores",
+        rotulo_descricao="Nome",
+        campos=(
+            Campo("email_cobranca", "E-mail para cobrança", "texto",
+                  tamanho_maximo=320),
+        ),
+    ),
+    dict(
+        # Lista de não conformidades observadas em campo (cartão Q-MAX).
+        chave="nao_conformidades",
+        rotulo="Não conformidades de campo",
+        entidade="NÃO CONFORMIDADE",
+        tabela="md_nao_conformidades",
+        campos=(
+            Campo("exige_descricao", "Exige descrição detalhada (ex.: Outro)",
+                  "booleano"),
+        ),
+    ),
+    dict(
+        # Sincronizado com a exportação do RH (aba MO). Só os dados que os
+        # indicadores usam (minimização de dados pessoais).
+        chave="colaboradores",
+        rotulo="Colaboradores",
+        entidade="COLABORADOR",
+        tabela="md_colaboradores",
+        rotulo_codigo="Matrícula",
+        rotulo_descricao="Nome",
+        campos=(
+            Campo("situacao", "Situação no RH", "texto", tamanho_maximo=80),
+            Campo("turno", "Turno", "texto", tamanho_maximo=40),
+            Campo("funcao", "Função", "texto", tamanho_maximo=120, buscavel=True),
+            Campo("area", "Área / time", "texto", tamanho_maximo=120, buscavel=True),
+            Campo("tipo_mao_obra", "Tipo de M.O", "texto", tamanho_maximo=30),
+            Campo("lider_id", "Líder", "referencia", referencia="colaboradores"),
+            Campo("supervisor_id", "Supervisor / gerente", "referencia",
+                  referencia="colaboradores"),
+            Campo("coordenador_id", "Coordenador", "referencia",
+                  referencia="colaboradores"),
+        ),
+    ),
 )
 
 
@@ -334,7 +386,10 @@ def _montar_cadastros() -> dict[str, Cadastro]:
             declaracao["tabela"],
             metadata,
             *_colunas_comuns(),
-            *(_coluna_de(campo, tabelas) for campo in campos),
+            *(
+                _coluna_de(campo, tabelas, declaracao["chave"], declaracao["tabela"])
+                for campo in campos
+            ),
         )
         tabelas[declaracao["chave"]] = tabela
         cadastros[declaracao["chave"]] = Cadastro(
