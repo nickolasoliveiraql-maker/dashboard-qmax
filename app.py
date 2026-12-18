@@ -34,8 +34,10 @@ from core.master_data_management import PAINEL_CADASTROS, render_cadastros_mestr
 from core.qualidade_cartoes import PAINEL_CARTOES, render_cartoes
 from core.ftq import PAINEL_FTQ, render_ftq
 from core.ui_kit import CSS_GLOBAL, css_entrada_painel
+from core.central_visual import Indicador, render_central
+from core.marca import css_logo_cabecalho
+from core.time_utils import agora_utc, converter_para_horario_local
 from core.home_navigation import (
-    CARDS_CENTRAL,
     DESTINOS_VALIDOS,
     GRUPOS_FERRAMENTAS,
     PAINEIS_POR_NOME,
@@ -336,7 +338,7 @@ st.markdown(
     """,
     unsafe_allow_html=True,
 )
-st.markdown(CSS_GLOBAL, unsafe_allow_html=True)
+st.markdown(CSS_GLOBAL + css_logo_cabecalho(), unsafe_allow_html=True)
 
 # Portão único de login: sem sessão válida, a tela de login é exibida e a
 # execução para aqui — nenhuma tela, indicador ou upload abaixo é alcançado.
@@ -2327,80 +2329,60 @@ def exibir_painel_organograma(arquivo):
 @medir_tempo("indicadores_central")
 @st.cache_data(ttl=15, show_spinner=False)
 def _carregar_indicadores_central():
-    indicadores = {
-        "grupo_qualidade": ("— ações abertas", "— vencidas"),
-        "grupo_confiabilidade": ("— CNs", "— atrasadas"),
-        "grupo_calibracao": ("— equipamentos", "— vencidos"),
-    }
+    """Números da Central por destino (valor principal + alerta). Uma falha
+    num módulo deixa só o card dele sem número ("—"), sem derrubar a tela."""
+    indicadores = {}
 
     try:
         historico_acoes = carregar_dataframe_cacheado("acoes_qualidade")
         if historico_acoes.empty:
-            indicadores["grupo_qualidade"] = ("0 ações abertas", "0 vencidas")
+            indicadores["grupo_qualidade"] = Indicador(0, "ações abertas", 0, "vencidas")
         else:
             acoes, colunas = construir_dataframe_forms(historico_acoes)
             status = acoes[colunas["status"]].astype(str).str.upper().str.strip()
             prazo = acoes[colunas["prazo"]].astype(str).str.upper().str.strip()
             abertas = status.eq("ABERTO")
-            indicadores["grupo_qualidade"] = (
-                f"{int(abertas.sum())} ações abertas",
-                f"{int((abertas & prazo.eq('VENCIDO')).sum())} vencidas",
+            indicadores["grupo_qualidade"] = Indicador(
+                int(abertas.sum()), "ações abertas",
+                int((abertas & prazo.eq("VENCIDO")).sum()), "ações vencidas",
             )
     except (KeyError, ValueError, SQLAlchemyError):
         logger.exception("Falha ao carregar indicadores de ações da qualidade.")
-        indicadores["grupo_qualidade"] = (
-            "Indicadores indisponíveis",
-            "Verifique o histórico de ações",
-        )
+        indicadores["grupo_qualidade"] = Indicador(None, "indicador indisponível")
 
     try:
-        from database import cn_store
+        from database.cn_store import resumir_cns
 
-        resumir_cns = getattr(cn_store, "resumir_cns", None)
-        if not callable(resumir_cns):
-            logger.error(
-                "O database/cn_store.py publicado não contém resumir_cns; "
-                "publique a versão atualizada do módulo."
-            )
-            indicadores["grupo_confiabilidade"] = (
-                "Indicadores indisponíveis",
-                "Atualize database/cn_store.py",
-            )
-        else:
-            total_cns, cns_atrasadas = resumir_cns()
-            indicadores["grupo_confiabilidade"] = (
-                f"{total_cns} CNs",
-                f"{cns_atrasadas} atrasadas",
-            )
-    except ModuleNotFoundError as erro:
-        if erro.name not in {"database.cn_store", "core.cn_management"}:
-            raise
-        logger.warning("Módulo de Gestão de CN's não disponível para o resumo da Home.")
-        indicadores["grupo_confiabilidade"] = (
-            "Indicadores indisponíveis",
-            "Módulo de CN's não publicado",
+        total_cns, cns_atrasadas = resumir_cns()
+        indicadores["grupo_confiabilidade"] = Indicador(
+            int(total_cns), "CNs ativas", int(cns_atrasadas), "CNs atrasadas"
         )
-    except (KeyError, SQLAlchemyError, pd.errors.DatabaseError):
+    except (ImportError, KeyError, SQLAlchemyError, pd.errors.DatabaseError):
         logger.exception("Falha ao carregar indicadores das CNs.")
-        indicadores["grupo_confiabilidade"] = (
-            "Indicadores indisponíveis",
-            "Verifique a Gestão de CN's",
-        )
+        indicadores["grupo_confiabilidade"] = Indicador(None, "indicador indisponível")
 
     try:
         from database.calibration_store import resumir_equipamentos
 
         total_equipamentos, vencidos = resumir_equipamentos()
-        indicadores["grupo_calibracao"] = (
-            f"{total_equipamentos} equipamentos",
-            f"{vencidos} vencidos",
+        indicadores["grupo_calibracao"] = Indicador(
+            int(total_equipamentos), "equipamentos", int(vencidos), "calibrações vencidas"
         )
     except (KeyError, SQLAlchemyError, pd.errors.DatabaseError):
         logger.exception("Falha ao carregar indicadores de calibração.")
-        indicadores["grupo_calibracao"] = (
-            "Indicadores indisponíveis",
-            "Verifique a Gestão de Calibração",
+        indicadores["grupo_calibracao"] = Indicador(None, "indicador indisponível")
+
+    try:
+        from database.ftq_store import resumir_ftq
+
+        defeitos, mes, pendentes = resumir_ftq()
+        indicadores[PAINEL_FTQ] = Indicador(
+            defeitos, f"defeitos em {mes}" if mes else "defeitos importados",
+            pendentes, "pendentes de saneamento",
         )
+    except (KeyError, SQLAlchemyError, pd.errors.DatabaseError):
+        logger.exception("Falha ao carregar indicadores do FTQ.")
+        indicadores[PAINEL_FTQ] = Indicador(None, "indicador indisponível")
 
     return indicadores
 
@@ -2413,66 +2395,17 @@ elif st.session_state.get("painel_ativo") not in DESTINOS_VALIDOS:
 tipo_painel = st.session_state.painel_ativo
 st.markdown(css_entrada_painel(tipo_painel), unsafe_allow_html=True)
 if tipo_painel == "Home":
-    with st.container(border=True):
-        st.markdown(
-            """
-            <div class="welcome-hero">
-                <div class="welcome-kicker">Central de indicadores</div>
-                <div class="welcome-title">Gestão avançada de indicadores da qualidade</div>
-                <div class="welcome-accent"></div>
-                <div class="welcome-copy">Acompanhe indicadores, ações e resultados em um só lugar.</div>
-            </div>
-            """,
-            unsafe_allow_html=True,
-        )
-    st.subheader("Central de ferramentas")
-    indicadores = _carregar_indicadores_central()
-    cards_visiveis = [
-        card
-        for card in CARDS_CENTRAL
-        if card[3] != "⚙ Administração"
-        or tem_permissao(usuario_logado, "usuarios.administrar")
-    ]
-    for inicio in range(0, len(cards_visiveis), 2):
-        colunas_cards = st.columns(2)
-        for coluna, (titulo, icone, descricao, destino) in zip(
-            colunas_cards, cards_visiveis[inicio : inicio + 2]
-        ):
-            with coluna:
-                metricas = indicadores.get(destino)
-                metricas_html = ""
-                if metricas:
-                    metricas_html = (
-                        "<div class='hub-metrics'>"
-                        f"<span class='hub-metric'>{metricas[0]}</span>"
-                        f"<span class='hub-metric'>{metricas[1]}</span>"
-                        "</div>"
-                    )
-                card_html = (
-                    f'<div class="hub-card"><div class="hub-icon">{icone}</div>'
-                    f'<div class="hub-content"><div class="hub-title">{titulo}</div>'
-                    f'<div class="hub-copy">{descricao}</div>{metricas_html}'
-                    "</div></div>"
-                )
-                st.markdown(card_html, unsafe_allow_html=True)
-                rotulo_botao = (
-                    "Abrir área →"
-                    if destino in GRUPOS_FERRAMENTAS
-                    else "Acessar custos →"
-                    if destino == "Custos da não Qualidade"
-                    else "Abrir cadastros →"
-                    if destino == "Cadastros Mestres"
-                    else "Abrir FTQ →"
-                    if destino == PAINEL_FTQ
-                    else "Acessar administração →"
-                )
-                if st.button(
-                    rotulo_botao,
-                    key=f"acessar_{inicio}_{destino}",
-                    use_container_width=True,
-                ):
-                    st.session_state.painel_ativo = destino
-                    st.rerun()
+    def _navegar_central(destino):
+        st.session_state.painel_ativo = destino
+        st.rerun()
+
+    render_central(
+        usuario_logado,
+        _carregar_indicadores_central(),
+        _navegar_central,
+        agora=converter_para_horario_local(agora_utc()),
+        pode_administrar=tem_permissao(usuario_logado, "usuarios.administrar"),
+    )
     st.stop()
 
 if tipo_painel in GRUPOS_FERRAMENTAS:

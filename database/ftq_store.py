@@ -41,6 +41,7 @@ from sqlalchemy import (
     Table,
     UniqueConstraint,
     delete,
+    func,
     insert,
     or_,
     select,
@@ -563,6 +564,31 @@ def executar_importacao(plano: PlanoFTQ, usuario: str, database_url: str | None 
     return {"registros": len(novos), "postos_criados": postos_criados}
 
 
+def resumir_ftq(database_url: str | None = None) -> tuple[int, str, int]:
+    """Resumo para a Central: (defeitos no último mês com dados, rótulo
+    ``mm/aaaa`` desse mês, registros pendentes de saneamento). Só contagens,
+    sem dado pessoal — como ``resumir_cns``."""
+    inicializar_esquema(database_url)
+    with obter_engine(database_url).connect() as conexao:
+        ultima = conexao.execute(select(func.max(registros.c.data_deteccao))).scalar()
+        pendentes = conexao.execute(
+            select(func.count()).select_from(registros)
+            .where(registros.c.status_saneamento == STATUS_PENDENTE)
+        ).scalar() or 0
+        if ultima is None:
+            return 0, "", int(pendentes)
+        if isinstance(ultima, str):
+            ultima = datetime.fromisoformat(ultima)
+        inicio = datetime(ultima.year, ultima.month, 1)
+        fim = datetime(ultima.year + (ultima.month == 12), ultima.month % 12 + 1, 1)
+        no_mes = conexao.execute(
+            select(func.count()).select_from(registros).where(
+                registros.c.data_deteccao >= inicio, registros.c.data_deteccao < fim
+            )
+        ).scalar() or 0
+    return int(no_mes), f"{ultima.month:02d}/{ultima.year}", int(pendentes)
+
+
 # ---------------------------------------------------------------------------
 # Saneamento
 # ---------------------------------------------------------------------------
@@ -901,6 +927,7 @@ __all__ = [
     "executar_importacao",
     "hash_registro",
     "pendencias_agrupadas",
+    "resumir_ftq",
     "planejar_importacao",
     "registrar_alias",
     "registros",

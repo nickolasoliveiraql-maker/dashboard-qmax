@@ -12,6 +12,8 @@ import base64
 from functools import lru_cache
 from pathlib import Path
 
+from core.marca import logo_html
+
 PASTA_FOTOS = Path(__file__).resolve().parent.parent / "assets" / "login"
 # (arquivo, nome exibido) — ordem do carrossel.
 FOTOS = (
@@ -28,16 +30,20 @@ CSS_LOGIN = """
   border-radius: 18px; overflow: hidden; border: 1px solid rgba(233, 154, 43, .45);
   box-shadow: 0 24px 60px rgba(0, 0, 0, .35); background: #0c1c2f;
   animation: qmax-sobe .55s ease-out both; }
-.qmax-slide { position: absolute; inset: 0; background-size: cover;
-  background-position: center 62%; opacity: 0;
-  animation: qmax-slide var(--qmax-ciclo) linear infinite; will-change: opacity, transform; }
+.qmax-slide { position: absolute; inset: 0; overflow: hidden; opacity: 0;
+  animation: qmax-slide var(--qmax-ciclo) linear infinite; will-change: opacity; }
+/* o zoom fica só na foto: a etiqueta com o nome do carro não sai do quadro */
+.qmax-foto { position: absolute; inset: 0; background-size: cover;
+  background-position: center 62%;
+  animation: qmax-zoom var(--qmax-ciclo) linear infinite; animation-delay: inherit;
+  will-change: transform; }
 @keyframes qmax-slide {
-  0% { opacity: 0; transform: scale(1.12); }
-  4% { opacity: 1; }
-  25% { opacity: 1; }
-  30% { opacity: 0; transform: scale(1.0); }
-  100% { opacity: 0; transform: scale(1.0); } }
-.qmax-slide .qmax-carro { position: absolute; right: 20px; top: 18px;
+  0% { opacity: 0; } 4% { opacity: 1; } 25% { opacity: 1; }
+  30% { opacity: 0; } 100% { opacity: 0; } }
+@keyframes qmax-zoom {
+  0% { transform: scale(1.12); } 30% { transform: scale(1.0); }
+  100% { transform: scale(1.0); } }
+.qmax-slide .qmax-carro { position: absolute; right: 20px; top: 18px; z-index: 1;
   background: rgba(12, 28, 47, .72); border: 1px solid rgba(233, 154, 43, .55);
   border-radius: 999px; padding: 5px 13px; font-size: 12px; font-weight: 700;
   letter-spacing: .14em; text-transform: uppercase; color: #efefef; }
@@ -66,12 +72,10 @@ CSS_LOGIN = """
   box-shadow: 0 24px 60px rgba(0, 0, 0, .30); backdrop-filter: blur(8px);
   animation: qmax-sobe .55s .12s ease-out both; }
 .st-key-qmax_login_painel [data-testid="stForm"] { border: none; padding: 0; }
-.qmax-login-marca { display: flex; align-items: center; gap: 12px; margin-bottom: 6px; }
-.qmax-login-selo { width: 44px; height: 44px; border-radius: 12px; display: grid;
-  place-items: center; background: linear-gradient(145deg, #e99a2b, #b8741a);
-  color: #0c1c2f; font-weight: 900; font-size: 18px; letter-spacing: .02em;
-  box-shadow: 0 8px 20px rgba(233, 154, 43, .35); }
-.qmax-login-titulo { font-size: 1.45rem; font-weight: 800; color: #f7f9fc; line-height: 1.1; }
+.qmax-login-marca { margin-bottom: 14px; }
+.qmax-login-logo { margin-bottom: 18px; }
+.qmax-login-titulo { font-size: 1.45rem; font-weight: 800; color: #f7f9fc; line-height: 1.1;
+  padding-top: 14px; border-top: 1px solid rgba(233, 154, 43, .30); }
 .qmax-login-sub { color: #9c9c9c; font-size: .92rem; margin: 2px 0 14px; }
 @media (max-width: 900px) {
   .qmax-hero { height: 240px; min-height: 240px; }
@@ -79,19 +83,20 @@ CSS_LOGIN = """
   .qmax-hero-texto p { display: none; }
 }
 @media (prefers-reduced-motion: reduce) {
-  .qmax-slide { animation: none; } .qmax-slide:first-child { opacity: 1; }
+  .qmax-slide, .qmax-foto { animation: none; } .qmax-slide:first-child { opacity: 1; }
   .qmax-prog { display: none; }
 }
 </style>
 """
 
-MARCA_LOGIN = """
-<div class="qmax-login-marca">
-  <div class="qmax-login-selo">Q</div>
-  <div><div class="qmax-login-titulo">Sistema de Gestão da Qualidade</div></div>
-</div>
-<div class="qmax-login-sub">Acesso restrito. Entre com sua conta para continuar.</div>
-"""
+def marca_login() -> str:
+    """Logo Versigent + título do sistema no card de login."""
+    return (
+        "<div class='qmax-login-marca'>"
+        f"{logo_html('qmax-login-logo', 34)}"
+        "<div class='qmax-login-titulo'>Sistema de Gestão da Qualidade</div></div>"
+        "<div class='qmax-login-sub'>Acesso restrito. Entre com sua conta para continuar.</div>"
+    )
 
 
 @lru_cache(maxsize=1)
@@ -111,8 +116,9 @@ def vitrine_html() -> str:
     fotos = _fotos_em_data_uri()
     ciclo = SEGUNDOS_POR_FOTO * max(len(fotos), 1)
     slides = "".join(
-        f"<div class='qmax-slide' style=\"background-image:url('{uri}');"
-        f"animation-delay:{i * SEGUNDOS_POR_FOTO}s\" role='img' aria-label='{nome}'>"
+        f"<div class='qmax-slide' style='animation-delay:{i * SEGUNDOS_POR_FOTO}s' "
+        f"role='img' aria-label='{nome}'>"
+        f"<div class='qmax-foto' style=\"background-image:url('{uri}')\"></div>"
         f"<span class='qmax-carro'>{nome}</span></div>"
         for i, (uri, nome) in enumerate(fotos)
     )
@@ -129,4 +135,4 @@ def vitrine_html() -> str:
     )
 
 
-__all__ = ["CSS_LOGIN", "FOTOS", "MARCA_LOGIN", "vitrine_html"]
+__all__ = ["CSS_LOGIN", "FOTOS", "marca_login", "vitrine_html"]

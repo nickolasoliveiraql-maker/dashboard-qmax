@@ -122,13 +122,13 @@ def _render_formulario_solicitacao() -> None:
 
 
 def _render_tela_login() -> None:
-    from core.login_visual import CSS_LOGIN, MARCA_LOGIN, vitrine_html
+    from core.login_visual import CSS_LOGIN, marca_login, vitrine_html
 
     st.markdown(CSS_LOGIN, unsafe_allow_html=True)
     vitrine, formulario = st.columns([1.35, 1], gap="large", vertical_alignment="center")
     vitrine.markdown(vitrine_html(), unsafe_allow_html=True)
     with formulario, st.container(key="qmax_login_painel"):
-        st.markdown(MARCA_LOGIN, unsafe_allow_html=True)
+        st.markdown(marca_login(), unsafe_allow_html=True)
         entrar, solicitar = st.tabs(["Entrar", "Solicitar acesso"])
         with entrar:
             _render_formulario_login()

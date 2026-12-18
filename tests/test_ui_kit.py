@@ -1,6 +1,11 @@
+from datetime import datetime
 import unittest
 
-from core.login_visual import FOTOS, PASTA_FOTOS, vitrine_html
+from streamlit.testing.v1 import AppTest
+
+from core.central_visual import ETAPAS, Indicador, banner_html, cartao_html, no_html, saudacao
+from core.login_visual import FOTOS, PASTA_FOTOS, marca_login, vitrine_html
+from core.marca import css_logo_cabecalho, logo_data_uri
 from core.ui_kit import cartoes_html, css_entrada_painel
 
 
@@ -31,6 +36,73 @@ class UiKitTests(unittest.TestCase):
         self.assertEqual(html.count("class='qmax-slide'"), len(FOTOS))
         self.assertIn("--qmax-ciclo:24s", html)
         self.assertIn("animation-delay:18s", html)
+        # o zoom fica na foto; a etiqueta do carro fica fora dela (não é cortada)
+        self.assertEqual(html.count("class='qmax-foto'"), len(FOTOS))
+        self.assertIn("</div><span class='qmax-carro'>", html)
+
+    def test_brand_logo(self):
+        self.assertTrue(logo_data_uri().startswith("data:image/svg+xml;base64,"))
+        self.assertIn("alt='Versigent'", marca_login())
+        self.assertIn(".header-blue::after", css_logo_cabecalho())
+
+
+class CentralTests(unittest.TestCase):
+    def test_greeting_by_time_of_day(self):
+        self.assertEqual(saudacao(datetime(2026, 12, 18, 8)), "Bom dia")
+        self.assertEqual(saudacao(datetime(2026, 12, 18, 14)), "Boa tarde")
+        self.assertEqual(saudacao(datetime(2026, 12, 18, 22)), "Boa noite")
+        self.assertEqual(saudacao(datetime(2026, 12, 18, 3)), "Boa noite")
+
+    def test_banner_lists_only_lit_alerts(self):
+        indicadores = {
+            "grupo_confiabilidade": Indicador(43, "CNs ativas", 18, "CNs atrasadas"),
+            "grupo_calibracao": Indicador(586, "equipamentos", 0, "calibrações vencidas"),
+            "FTQ": Indicador(None, "indicador indisponível"),
+        }
+        html = banner_html("maria <b>silva</b>", datetime(2026, 12, 18, 9), indicadores)
+        self.assertIn("Bom dia, Maria.", html)
+        self.assertIn("⚠ 18 CNs atrasadas", html)
+        self.assertNotIn("calibrações vencidas", html)
+        self.assertNotIn("<b>", html)
+        tudo_ok = banner_html(None, datetime(2026, 12, 18, 15), {})
+        self.assertIn("Boa tarde.", tudo_ok)
+        self.assertIn("Nenhuma pendência crítica", tudo_ok)
+
+    def test_cards_and_nodes(self):
+        etapa = ETAPAS[1]
+        html = cartao_html(etapa, Indicador(43, "CNs ativas", 18, "CNs atrasadas"))
+        self.assertIn("02 · Tratar", html)
+        self.assertIn("--qmax-alvo:43", html)
+        self.assertIn("⚠ 18 CNs atrasadas", html)
+        self.assertIn("qmax-etapa-alerta ok", cartao_html(etapa, Indicador(5, "x", 0, "y")))
+        self.assertIn("—", cartao_html(etapa, Indicador(None, "indisponível")))
+        self.assertNotIn("qmax-kpi-valor", cartao_html(ETAPAS[4], None))
+        self.assertIn("qmax-no acima primeiro",
+                      no_html(ETAPAS[0], acima=True, primeiro=True, ultimo=False))
+        self.assertEqual([e.verbo for e in ETAPAS],
+                         ["Detectar", "Tratar", "Agir", "Medir", "Custear"])
+
+    def test_central_screen_navigates(self):
+        def tela():
+            from datetime import datetime
+
+            import streamlit as st
+
+            from core.central_visual import Indicador, render_central
+
+            def navegar(destino):
+                st.session_state["destino"] = destino
+
+            render_central({"nome": "Ana"}, {"FTQ": Indicador(10, "defeitos", 2, "pendentes")},
+                           navegar, agora=datetime(2026, 12, 18, 10), pode_administrar=False)
+
+        app = AppTest.from_function(tela, default_timeout=30)
+        app.run()
+        self.assertFalse(app.exception, app.exception)
+        rotulos = [b.key for b in app.button]
+        self.assertEqual(len([k for k in rotulos if k.startswith("qmax_ir_base_")]), 1)
+        app.button(key="qmax_ir_3").click().run()
+        self.assertEqual(app.session_state["destino"], "grupo_qualidade")
 
 
 if __name__ == "__main__":

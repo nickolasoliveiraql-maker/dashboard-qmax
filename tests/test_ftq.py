@@ -229,6 +229,17 @@ class ImportacaoFTQTests(unittest.TestCase):
         self.assertEqual((len(plano.novos), plano.duplicados), (4, 1))
         self.assertEqual(executar_importacao(plano, QUALIDADE)["registros"], 4)
 
+        # resumo da Central: defeitos do último mês com dados + pendências
+        from database.ftq_store import resumir_ftq
+
+        brutos = carregar_registros(QUALIDADE)
+        deteccao = pd.to_datetime(brutos["data_deteccao"])
+        ultimo = deteccao.max()
+        no_mes, rotulo, pendentes = resumir_ftq()
+        self.assertEqual(no_mes, int((deteccao.dt.to_period("M") == ultimo.to_period("M")).sum()))
+        self.assertEqual(rotulo, f"{ultimo.month:02d}/{ultimo.year}")
+        self.assertEqual(pendentes, int((brutos["status_saneamento"] == "PENDENTE").sum()))
+
         dados = carregar_registros(QUALIDADE).set_index("jit")
         self.assertEqual(dados.loc["2", "turno"], "2º turno")  # turno 0 → horário 20h
         self.assertTrue(dados.loc["2", "turno_inferido"])
