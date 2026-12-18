@@ -51,7 +51,19 @@ from database.calibration_store import (
     exportar_dataframe_csv,
     exportar_dataframe_excel,
 )
+from core.ui_kit import (
+    AZUL,
+    CONFIG_PLOTLY,
+    OURO,
+    area_secao,
+    barra_abas,
+    estilizar_figura,
+    kpis,
+    numero_br,
+    recarregar,
+)
 from database.engine import obter_engine as _engine
+from database.engine import url_configurada
 from database.cn_store import (
     CRITICIDADES,
     ETAPAS_CN,
@@ -88,10 +100,24 @@ from database.cn_store import (
     restaurar_cn,
     salvar_referencias_cns,
     salvar_responsavel,
+    versao_dados_cns,
 )
 
 
 logger = logging.getLogger(__name__)
+
+
+@st.cache_data(ttl=600, max_entries=8, show_spinner=False)
+def _cns_em_cache(database_url: str, versao: tuple, hoje: date) -> pd.DataFrame:
+    """CNs em memória. A chave inclui a versão dos dados (muda a cada
+    gravação auditada, de qualquer usuário) e o dia (o status depende da
+    data), então a tela nunca mostra CN desatualizada."""
+    return carregar_cns(database_url)
+
+
+def _carregar_cns_tela() -> pd.DataFrame:
+    url = url_configurada()
+    return _cns_em_cache(url, versao_dados_cns(url), date.today())
 
 _COLUNAS_ETAPAS = dict(zip(ETAPAS_CN, "GHIJKLMNOP"))
 _COLUNAS_IMPORTACAO = {
@@ -308,30 +334,32 @@ def _contagens_status(dataframe: pd.DataFrame) -> dict[str, int]:
 
 
 def _figura_contagem(dataframe: pd.DataFrame, coluna: str, titulo: str) -> Any:
-    contagem = dataframe[coluna].fillna("Não informado").astype(str).value_counts()
-    contagem = contagem.head(8).sort_values()
-    figura = px.bar(
-        x=contagem.values,
-        y=contagem.index,
-        orientation="h",
-        title=titulo,
-        text=contagem.values,
-    )
-    figura.update_traces(
-        marker_color="#4da3ff",
-        textposition="outside",
-        hovertemplate="%{y}: %{x} CNs<extra></extra>",
-    )
-    figura.update_layout(
-        paper_bgcolor="rgba(0,0,0,0)",
-        plot_bgcolor="rgba(0,0,0,0)",
-        font_color="#f7f9fc",
-        showlegend=False,
-        xaxis_title="Quantidade de CNs",
-        yaxis_title=None,
-        height=max(250, len(contagem) * 34 + 90),
-        margin=dict(l=15, r=35, t=50, b=20),
-    )
+    serie = dataframe[coluna].fillna("Não informado").astype(str)
+    total = len(serie)
+    contagem = serie.value_counts().head(8).sort_values()
+    rotulos = [f"{v} ({numero_br(v / total * 100 if total else 0)}%)" for v in contagem.values]
+    figura = go.Figure(go.Bar(
+        x=contagem.values, y=contagem.index, orientation="h", marker_color=AZUL,
+        text=rotulos, textposition="outside", cliponaxis=False,
+        hovertemplate="%{y}: %{x} CN(s)<extra></extra>",
+    ))
+    estilizar_figura(figura, titulo, max(250, len(contagem) * 32 + 80), showlegend=False)
+    figura.update_xaxes(visible=False, range=[0, max(contagem.max(), 1) * 1.4])
+    figura.update_yaxes(showgrid=False)
+    return figura
+
+
+def _figura_por_mes(meses: pd.Series, titulo: str) -> Any:
+    """Colunas por mês (ordem cronológica) com o valor no topo."""
+    contagem = meses.value_counts().sort_index()
+    figura = go.Figure(go.Bar(
+        x=contagem.index, y=contagem.values, marker_color=AZUL, text=contagem.values,
+        textposition="outside", cliponaxis=False,
+        hovertemplate="%{x}: %{y} CN(s)<extra></extra>",
+    ))
+    estilizar_figura(figura, titulo, 300, showlegend=False)
+    figura.update_yaxes(visible=False, range=[0, max(contagem.max(), 1) * 1.25])
+    figura.update_xaxes(showgrid=False, type="category")
     return figura
 
 
@@ -397,7 +425,6 @@ def _acoes_prioritarias(
 
 
 def _gerar_dashboard(dataframe: pd.DataFrame) -> None:
-    st.subheader("Dashboard executivo")
     if dataframe.empty:
         st.info("Cadastre uma CN ou importe a planilha para iniciar o acompanhamento.")
         return
@@ -438,52 +465,56 @@ def _gerar_dashboard(dataframe: pd.DataFrame) -> None:
     if dataframe.empty:
         st.info("Nenhuma CN corresponde aos filtros selecionados.")
         return
-    st.caption(f"Indicadores calculados para {len(dataframe)} CN(s) filtrada(s).")
     indicadores = _indicadores_dashboard(dataframe)
-    kpis = (
-        ("Total CNs", indicadores["total"]),
-        ("🟢 Implementadas", indicadores["implementadas"]),
-        ("🟡 Programadas", indicadores["programadas"]),
-        ("🔴 Atrasadas", indicadores["atrasadas"]),
-        ("Pendentes de confirmação", indicadores["pendentes_confirmacao"]),
-        ("CNs críticas", indicadores["criticas"]),
-    )
-    for inicio in (0, 3):
-        colunas = st.columns(3)
-        for coluna, (titulo, valor) in zip(colunas, kpis[inicio : inicio + 3]):
-            with coluna.container(border=True):
-                st.metric(titulo, valor)
-                if titulo == "CNs críticas":
-                    st.caption(
-                        f"{indicadores['criticas_atrasadas']} crítica(s) atrasada(s)"
-                    )
+    total = indicadores["total"] or 1
     soma_status = (
         indicadores["implementadas"]
         + indicadores["programadas"]
         + indicadores["atrasadas"]
     )
-    st.caption(
-        f"Status classificados: {soma_status} de {indicadores['total']} CNs"
-        + (
-            f" · {indicadores['sem_status']} sem status reconhecido"
-            if indicadores["sem_status"]
-            else ""
-        )
-    )
+    kpis([
+        {"icone": "📋", "rotulo": "Total de CNs", "valor": indicadores["total"],
+         "contexto": f"{soma_status} com status classificado"
+         + (f" · {indicadores['sem_status']} sem status" if indicadores["sem_status"] else "")},
+        {"icone": "🟢", "rotulo": "Implementadas", "valor": indicadores["implementadas"],
+         "contexto": f"{indicadores['implementadas'] / total:.0%} do total",
+         "progresso": indicadores["implementadas"] / total, "tom": "bom"},
+        {"icone": "🟡", "rotulo": "Programadas", "valor": indicadores["programadas"],
+         "contexto": f"{indicadores['programadas'] / total:.0%} do total"},
+        {"icone": "🔴", "rotulo": "Atrasadas", "valor": indicadores["atrasadas"],
+         "contexto": f"{indicadores['atrasadas'] / total:.0%} do total",
+         "tom": "alerta" if indicadores["atrasadas"] else None},
+        {"icone": "📨", "rotulo": "Pendentes de confirmação",
+         "valor": indicadores["pendentes_confirmacao"],
+         "contexto": "aguardando o recebimento",
+         "tom": "atencao" if indicadores["pendentes_confirmacao"] else None},
+        {"icone": "⚠️", "rotulo": "CNs críticas", "valor": indicadores["criticas"],
+         "contexto": f"{indicadores['criticas_atrasadas']} crítica(s) atrasada(s)",
+         "tom": "alerta" if indicadores["criticas_atrasadas"] else None},
+    ])
 
     registros = dataframe.to_dict("records")
-    st.subheader("Atenção prioritária")
+    st.markdown("##### 🎯 Atenção prioritária")
     acoes = _acoes_prioritarias(dataframe)
     if acoes.empty:
-        st.success("Nenhuma etapa atrasada ou próxima do prazo nos próximos 14 dias.")
+        st.success("✅ Nenhuma etapa atrasada ou próxima do prazo nos próximos 14 dias.")
     else:
+        exibicao = acoes.head(10).assign(
+            Situação=acoes.head(10)["Situação"].map(
+                {"Atrasada": "🔴 Atrasada", "Prazo próximo": "🟡 Prazo próximo"}
+            ).fillna(acoes.head(10)["Situação"])
+        )
         st.dataframe(
-            acoes.head(10),
+            exibicao,
             hide_index=True,
-            use_container_width=True,
+            width="stretch",
             column_config={
                 "Prazo": st.column_config.DateColumn("Prazo", format="DD/MM/YYYY"),
-                "Dias": st.column_config.NumberColumn("Dias", format="%d"),
+                "Dias": st.column_config.ProgressColumn(
+                    "Dias", format="%d", min_value=0,
+                    max_value=max(int(exibicao["Dias"].max()), 1),
+                    help="Atrasada: dias de atraso · Prazo próximo: dias até o prazo",
+                ),
             },
         )
     etapas_atrasadas = [
@@ -499,22 +530,17 @@ def _gerar_dashboard(dataframe: pd.DataFrame) -> None:
     with resumo_colunas[0]:
         st.plotly_chart(
             _figura_contagem(dataframe, "familia", "CNs por família"),
-            use_container_width=True,
+            width="stretch", config=CONFIG_PLOTLY,
         )
     with resumo_colunas[1]:
-        st.subheader("Etapas com mais atrasos")
         atrasos = pd.DataFrame(etapas_atrasadas)
         if atrasos.empty:
-            st.success("Nenhuma etapa atrasada.")
+            st.markdown("##### Etapas com mais atrasos")
+            st.success("✅ Nenhuma etapa atrasada.")
         else:
-            contagem_etapas = atrasos["Etapa"].value_counts().rename_axis(
-                "Etapa"
-            ).reset_index(name="Atrasos")
-            st.dataframe(
-                contagem_etapas.head(5),
-                hide_index=True,
-                use_container_width=True,
-                height=min(300, 44 + 36 * min(5, len(contagem_etapas))),
+            st.plotly_chart(
+                _figura_contagem(atrasos, "Etapa", "Etapas com mais atrasos"),
+                width="stretch", config=CONFIG_PLOTLY,
             )
 
     lead_times: list[int] = []
@@ -549,32 +575,27 @@ def _gerar_dashboard(dataframe: pd.DataFrame) -> None:
             realizada = _formatar_data(etapa.get("data_conclusao"))
             if planejada is not None and realizada is not None:
                 aderencias.append(realizada <= planejada)
-    with st.expander("Indicadores de prazo e tendência"):
-        metricas = st.columns(3)
-        media_lead = sum(lead_times) / len(lead_times) if lead_times else None
-        media_aderencia = (
-            sum(aderencias) / len(aderencias) * 100 if aderencias else None
+    st.markdown("##### ⏱ Prazo e tendência")
+    media_lead = sum(lead_times) / len(lead_times) if lead_times else None
+    media_aderencia = sum(aderencias) / len(aderencias) if aderencias else None
+    kpis([
+        {"icone": "⏳", "rotulo": "Lead time médio",
+         "valor": f"{numero_br(media_lead)} dias" if media_lead is not None else "—",
+         "contexto": f"{len(lead_times)} CN(s) com etapas concluídas"},
+        {"icone": "🎯", "rotulo": "Aderência ao prazo",
+         "valor": f"{numero_br(media_aderencia * 100)}%" if media_aderencia is not None else "—",
+         "contexto": f"{len(aderencias)} etapa(s) concluída(s) com prazo",
+         "progresso": media_aderencia,
+         "tom": None if media_aderencia is None else "bom" if media_aderencia >= .8 else "atencao"},
+        {"icone": "🚨", "rotulo": "Críticas atrasadas", "valor": indicadores["criticas_atrasadas"],
+         "contexto": "criticidade Alta com status atrasado",
+         "tom": "alerta" if indicadores["criticas_atrasadas"] else "bom"},
+    ])
+    if implementacoes:
+        st.plotly_chart(
+            _figura_por_mes(pd.DataFrame(implementacoes)["Mês"], "CNs implementadas por mês"),
+            width="stretch", config=CONFIG_PLOTLY,
         )
-        metricas[0].metric(
-            "Lead Time Médio",
-            f"{media_lead:.1f} dias" if media_lead is not None else "—",
-        )
-        metricas[1].metric(
-            "Aderência ao prazo",
-            f"{media_aderencia:.1f}%" if media_aderencia is not None else "—",
-        )
-        metricas[2].metric(
-            "CNs críticas atrasadas", indicadores["criticas_atrasadas"]
-        )
-        if implementacoes:
-            st.plotly_chart(
-                _figura_contagem(
-                    pd.DataFrame(implementacoes),
-                    "Mês",
-                    "CNs implementadas por mês",
-                ),
-                use_container_width=True,
-            )
 
 
 def _dados_gantt_cns(dataframe: pd.DataFrame, ano: int) -> pd.DataFrame:
@@ -637,7 +658,6 @@ def _dados_gantt_cns(dataframe: pd.DataFrame, ano: int) -> pd.DataFrame:
 
 
 def _render_gantt_anual(dataframe: pd.DataFrame) -> None:
-    st.subheader("Cronograma anual das CNs")
     if dataframe.empty:
         st.info("Cadastre uma CN com prazos planejados para montar o Gantt.")
         return
@@ -711,17 +731,25 @@ def _render_gantt_anual(dataframe: pd.DataFrame) -> None:
             & tarefas["Prazo"].between(hoje, hoje + timedelta(days=30))
         ).sum()
     )
-    c1, c2, c3, c4 = st.columns(4)
-    c1.metric("CNs no período", tarefas["CN"].nunique())
-    c2.metric("Etapas visíveis", len(tarefas))
-    c3.metric("Etapas atrasadas", atrasadas)
-    c4.metric("Prazo nos próximos 30 dias", proximos_30_dias)
-
+    concluidas = int(tarefas["Conclusão real"].notna().sum())
+    kpis([
+        {"icone": "📋", "rotulo": "CNs no período", "valor": int(tarefas["CN"].nunique()),
+         "contexto": f"com prazo em {ano}"},
+        {"icone": "🧩", "rotulo": "Etapas visíveis", "valor": len(tarefas),
+         "contexto": f"{concluidas} concluída(s)",
+         "progresso": concluidas / len(tarefas) if len(tarefas) else 0, "tom": "bom"},
+        {"icone": "🔴", "rotulo": "Etapas atrasadas", "valor": atrasadas,
+         "contexto": f"{atrasadas / len(tarefas):.0%} das visíveis" if len(tarefas) else "",
+         "tom": "alerta" if atrasadas else None},
+        {"icone": "📅", "rotulo": "Prazo em 30 dias", "valor": proximos_30_dias,
+         "contexto": "etapas abertas vencendo",
+         "tom": "atencao" if proximos_30_dias else None},
+    ])
     st.caption(
-        "Cada barra representa a janela entre o cadastro (ou o prazo anterior) e o "
-        "prazo planejado da etapa. Losango amarelo indica conclusão real; barras vermelhas, atrasos."
+        "Cada barra é a janela entre o cadastro (ou o prazo anterior) e o prazo "
+        "planejado da etapa. ◆ dourado = conclusão real; vermelho = atraso."
     )
-    st.plotly_chart(_figura_gantt_cns(tarefas, ano), use_container_width=True)
+    st.plotly_chart(_figura_gantt_cns(tarefas, ano), width="stretch", config=CONFIG_PLOTLY)
 
     tabela = tarefas.copy()
 
@@ -743,7 +771,7 @@ def _render_gantt_anual(dataframe: pd.DataFrame) -> None:
                 "Início", "Prazo", "Conclusão real", "Dias de atraso",
             ]
         ],
-        use_container_width=True,
+        width="stretch",
         hide_index=True,
     )
 
@@ -780,8 +808,8 @@ def _figura_gantt_cns(tarefas: pd.DataFrame, ano: int) -> go.Figure:
                 marker={
                     "symbol": "diamond",
                     "size": 10,
-                    "color": "#f4d06f",
-                    "line": {"color": "#172b45", "width": 1},
+                    "color": OURO,
+                    "line": {"color": "#0c1c2f", "width": 2},
                 },
                 customdata=concluidas[["CN", "Etapa"]],
                 hovertemplate=(
@@ -791,17 +819,9 @@ def _figura_gantt_cns(tarefas: pd.DataFrame, ano: int) -> go.Figure:
             )
         )
     categorias = tarefas.sort_values(["CN", "Ordem etapa", "Prazo"])["Atividade"].drop_duplicates().tolist()
-    figura.update_layout(
-        paper_bgcolor="rgba(0,0,0,0)",
-        plot_bgcolor="rgba(0,0,0,0)",
-        font_color="#f7f9fc",
-        height=max(420, min(1000, 30 * len(tarefas) + 140)),
-        margin=dict(l=15, r=25, t=60, b=25),
-        legend_title_text="Situação",
-        xaxis_title="Data",
-        yaxis_title=None,
-        hovermode="closest",
-    )
+    estilizar_figura(figura, f"Etapas planejadas em {ano}",
+                     max(420, min(1000, 30 * len(tarefas) + 140)), hovermode="closest")
+    figura.update_layout(xaxis_title=None, yaxis_title=None)
     hoje = date.today()
     if date(ano, 1, 1) <= hoje <= date(ano, 12, 31):
         figura.add_vline(
@@ -817,7 +837,6 @@ def _figura_gantt_cns(tarefas: pd.DataFrame, ano: int) -> go.Figure:
         dtick="M1",
         tickformat="%b",
         showgrid=True,
-        gridcolor="rgba(148,163,184,.2)",
     )
     figura.update_yaxes(categoryorder="array", categoryarray=categorias, autorange="reversed")
     return figura
@@ -1077,7 +1096,7 @@ def _tela_cadastro(
             )
         else:
             st.success("CN criada. Uma notificação de confirmação foi enviada ao responsável.")
-            st.rerun()
+            recarregar()
 
 
 def _tela_importacao(usuario: dict[str, Any], responsaveis: pd.DataFrame) -> None:
@@ -1132,7 +1151,7 @@ def _tela_importacao(usuario: dict[str, Any], responsaveis: pd.DataFrame) -> Non
                 columns={"numero_cn": "CN", "coluna": "Coluna", "linha": "Linha", "detalhe": "Detalhe"}
             ),
             hide_index=True,
-            use_container_width=True,
+            width="stretch",
         )
     responsavel_label = st.selectbox(
         "Responsável inicial para CNs importadas",
@@ -1215,7 +1234,7 @@ def _tela_backup_cns(usuario: dict[str, Any]) -> None:
     if backups.empty:
         st.info("Ainda não há backups de CN.")
         return
-    st.dataframe(backups, hide_index=True, use_container_width=True)
+    st.dataframe(backups, hide_index=True, width="stretch")
     ids_backups = backups["id"].astype(int).tolist()
     backup_id = st.selectbox(
         "Backup para baixar",
@@ -1376,7 +1395,7 @@ def _tela_reimportar_base_cns(
                 f"{resultado['arquivadas']} arquivada(s) por ausência na planilha, "
                 f"{resultado['duplicadas']} linha(s) duplicada(s) ignorada(s)."
             )
-            st.rerun()
+            recarregar()
 
 
 def _tela_acompanhamento(
@@ -1402,7 +1421,7 @@ def _tela_acompanhamento(
     selecao = st.dataframe(
         exibicao,
         hide_index=True,
-        use_container_width=True,
+        width="stretch",
         height=min(520, 42 + 38 * min(len(exibicao), 12)),
         on_select="rerun",
         selection_mode="single-row",
@@ -1420,7 +1439,7 @@ def _tela_acompanhamento(
     if linhas_selecionadas:
         selecionado = filtrado.iloc[int(linhas_selecionadas[0])]
         st.session_state["_cn_detalhe_id"] = int(selecionado["id"])
-        st.rerun()
+        recarregar()
 
 
 def _render_detalhe_cn(
@@ -1435,7 +1454,7 @@ def _render_detalhe_cn(
         st.session_state["_tabela_cns_nonce"] = (
             int(st.session_state.get("_tabela_cns_nonce", 0)) + 1
         )
-        st.rerun()
+        recarregar()
 
     numero = _formatar_identificador_cn(registro["numero_cn"])
     st.title(numero)
@@ -1573,7 +1592,7 @@ def _render_detalhe_cn(
                     "☑ Confirmar recebimento",
                     type="primary",
                     key=f"confirmar_etapa_{registro['id']}_{etapa['id']}",
-                    use_container_width=True,
+                    width="stretch",
                 ):
                     try:
                         confirmar_recebimento_etapa(
@@ -1587,7 +1606,7 @@ def _render_detalhe_cn(
                         )
                         st.error(mensagem_erro_operacao("Não foi possível confirmar o recebimento", erro))
                     else:
-                        st.rerun()
+                        recarregar()
                 else:
                     st.caption("Recebimento pendente do responsável da etapa.")
 
@@ -1667,7 +1686,7 @@ def _render_detalhe_cn(
                     )
                 else:
                     st.success("Etapa atualizada.")
-                    st.rerun()
+                    recarregar()
         else:
             st.info(
                 "Somente o responsável designado ou os perfis ADMIN/QUALIDADE "
@@ -1762,7 +1781,7 @@ def _render_detalhe_cn(
                     )
                 else:
                     st.success("Dados da CN atualizados.")
-                    st.rerun()
+                    recarregar()
 
 
 def _tela_auditoria(
@@ -1902,7 +1921,7 @@ def _tela_auditoria(
                 ]
             ],
             hide_index=True,
-            use_container_width=True,
+            width="stretch",
             column_config={
                 "Alteração": st.column_config.TextColumn(
                     "Valor anterior → valor atualizado",
@@ -2018,7 +2037,7 @@ def _tela_notificacoes(usuario: dict[str, Any]) -> None:
             if not linha["Lida"] and acao.button(
                 "Marcar lida",
                 key=f"marcar_notificacao_cn_{linha['id']}",
-                use_container_width=True,
+                width="stretch",
             ):
                 try:
                     marcar_notificacao_lida(
@@ -2033,7 +2052,7 @@ def _tela_notificacoes(usuario: dict[str, Any]) -> None:
                         erro,
                     )
                 else:
-                    st.rerun()
+                    recarregar()
     exibir_controles_paginacao(chave_paginacao, tem_proxima)
 
 
@@ -2113,7 +2132,7 @@ def _tela_responsaveis_administracao(usuario: dict[str, Any]) -> None:
             )
         else:
             st.success("Responsável atualizado.")
-            st.rerun()
+            recarregar()
 
     st.dataframe(
         responsaveis.rename(
@@ -2125,7 +2144,7 @@ def _tela_responsaveis_administracao(usuario: dict[str, Any]) -> None:
             }
         ),
         hide_index=True,
-        use_container_width=True,
+        width="stretch",
     )
 
 
@@ -2163,7 +2182,7 @@ def _tela_cadastros_mestres(usuario: dict[str, Any]) -> None:
                 tabela,
                 num_rows="dynamic",
                 hide_index=True,
-                use_container_width=True,
+                width="stretch",
                 column_config={
                     "familia": st.column_config.TextColumn("Família"),
                     "descricao": st.column_config.TextColumn("Descrição"),
@@ -2195,7 +2214,7 @@ def _tela_cadastros_mestres(usuario: dict[str, Any]) -> None:
                 )
             else:
                 st.success("Cadastros mestres salvos no banco de dados.")
-                st.rerun()
+                recarregar()
     else:
         st.info("Seu perfil tem acesso de consulta aos cadastros mestres.")
         if referencias["linhas"]:
@@ -2208,7 +2227,7 @@ def _tela_cadastros_mestres(usuario: dict[str, Any]) -> None:
                     }
                 ),
                 hide_index=True,
-                use_container_width=True,
+                width="stretch",
             )
         else:
             st.info("Ainda não há famílias, descrições ou códigos de linha cadastrados.")
@@ -2256,7 +2275,7 @@ def render_administracao_cadastros_mestres(usuario: dict[str, Any]) -> None:
                     }
                 ),
                 hide_index=True,
-                use_container_width=True,
+                width="stretch",
             )
 
 
@@ -2286,7 +2305,7 @@ def _tela_notificacoes_administracao(usuario: dict[str, Any]) -> None:
     notificacoes["Data/Hora"] = notificacoes["Data/Hora"].map(
         _formatar_data_hora_local
     )
-    st.dataframe(notificacoes, hide_index=True, use_container_width=True)
+    st.dataframe(notificacoes, hide_index=True, width="stretch")
     exibir_controles_paginacao(chave_paginacao, tem_proxima)
 
 
@@ -2324,7 +2343,7 @@ def _tela_arquivar_importacoes(
     st.dataframe(
         _dataframe_exibicao(registros_importados),
         hide_index=True,
-        use_container_width=True,
+        width="stretch",
     )
     motivo = _campo_motivo("motivo_arquivar_importacoes_cns")
     st.caption("Para habilitar, digite exatamente: ARQUIVAR IMPORTAÇÕES")
@@ -2352,7 +2371,7 @@ def _tela_arquivar_importacoes(
                 f"{quantidade} CN(s) importada(s) arquivada(s). "
                 "Podem ser restauradas em \"CNs arquivadas\"."
             )
-            st.rerun()
+            recarregar()
 
 
 def _tela_cns_arquivadas(usuario: dict[str, Any]) -> None:
@@ -2376,7 +2395,7 @@ def _tela_cns_arquivadas(usuario: dict[str, Any]) -> None:
     st.dataframe(
         arquivadas.drop(columns=["id"]),
         hide_index=True,
-        use_container_width=True,
+        width="stretch",
     )
     opcoes = {
         f"{linha.CN} — {linha.Descrição}": int(linha.id)
@@ -2405,7 +2424,7 @@ def _tela_cns_arquivadas(usuario: dict[str, Any]) -> None:
             )
         else:
             st.success("CN restaurada; a restauração foi registrada na auditoria.")
-            st.rerun()
+            recarregar()
 
 
 def _tela_registros_administracao(
@@ -2431,7 +2450,7 @@ def _tela_registros_administracao(
         selecao = st.dataframe(
             _dataframe_exibicao(filtrado).reset_index(drop=True),
             hide_index=True,
-            use_container_width=True,
+            width="stretch",
             height=min(520, 42 + 38 * min(len(filtrado), 12)),
             on_select="rerun",
             selection_mode="single-row",
@@ -2453,7 +2472,7 @@ def _tela_registros_administracao(
         if linhas_selecionadas:
             registro = filtrado.iloc[int(linhas_selecionadas[0])]
             st.session_state["_cn_admin_detalhe_id"] = int(registro["id"])
-            st.rerun()
+            recarregar()
         return
 
     registro = selecionado.iloc[0]
@@ -2486,7 +2505,7 @@ def _tela_registros_administracao(
             else:
                 st.session_state.pop("_cn_admin_detalhe_id", None)
                 st.success("CN arquivada; o evento foi registrado na auditoria.")
-                st.rerun()
+                recarregar()
     _render_detalhe_cn(usuario, responsaveis, registro)
 
 
@@ -2519,9 +2538,7 @@ def _tela_administracao_cns(usuario: dict[str, Any]) -> None:
         st.error("Somente o perfil ADMIN pode acessar a Administração CN's.")
         return
 
-    st.subheader("⚙ Administração CN's")
-    menu = st.radio(
-        "Seção administrativa",
+    menu = barra_abas(
         [
             "Gerenciar CNs",
             "Arquivar importações",
@@ -2533,15 +2550,12 @@ def _tela_administracao_cns(usuario: dict[str, Any]) -> None:
             "Auditoria CN",
             "🧹 Saneamento de cadastros",
         ],
-        horizontal=True,
-        key="menu_administracao_cns",
-        label_visibility="collapsed",
+        "cns_admin",
     )
-    st.caption(f"Q-MAX › Gestão de CNs › Administração › {menu}")
     precisa_dataframe = menu in {"Gerenciar CNs", "Arquivar importações"}
     precisa_responsaveis = menu in {"Gerenciar CNs", "🔄 Reimportar Base"}
     try:
-        dataframe = carregar_cns() if precisa_dataframe else pd.DataFrame()
+        dataframe = _carregar_cns_tela() if precisa_dataframe else pd.DataFrame()
         responsaveis = (
             _garantir_responsavel_usuario(usuario)
             if precisa_responsaveis
@@ -2556,24 +2570,19 @@ def _tela_administracao_cns(usuario: dict[str, Any]) -> None:
         )
         return
 
-    if menu == "Gerenciar CNs":
-        _tela_registros_administracao(usuario, responsaveis, dataframe)
-    elif menu == "Arquivar importações":
-        _tela_arquivar_importacoes(usuario, dataframe)
-    elif menu == "🗄 CNs arquivadas":
-        _tela_cns_arquivadas(usuario)
-    elif menu == "📦 Backup CN":
-        _tela_backup_cns(usuario)
-    elif menu == "🔄 Reimportar Base":
-        _tela_reimportar_base_cns(usuario, responsaveis)
-    elif menu == "🗄 Arquivar todas":
-        _tela_arquivar_todas_cns(usuario)
-    elif menu == "Notificações CN":
-        _tela_notificacoes_administracao(usuario)
-    elif menu == "🧹 Saneamento de cadastros":
-        _tela_saneamento_cadastros(usuario)
-    elif menu == "Auditoria CN":
-        _tela_auditoria(usuario, somente_administrador=True)
+    telas = {
+        "Gerenciar CNs": lambda: _tela_registros_administracao(usuario, responsaveis, dataframe),
+        "Arquivar importações": lambda: _tela_arquivar_importacoes(usuario, dataframe),
+        "🗄 CNs arquivadas": lambda: _tela_cns_arquivadas(usuario),
+        "📦 Backup CN": lambda: _tela_backup_cns(usuario),
+        "🔄 Reimportar Base": lambda: _tela_reimportar_base_cns(usuario, responsaveis),
+        "🗄 Arquivar todas": lambda: _tela_arquivar_todas_cns(usuario),
+        "Notificações CN": lambda: _tela_notificacoes_administracao(usuario),
+        "🧹 Saneamento de cadastros": lambda: _tela_saneamento_cadastros(usuario),
+        "Auditoria CN": lambda: _tela_auditoria(usuario, somente_administrador=True),
+    }
+    with area_secao("cns_admin", menu):
+        telas[menu]()
 
 
 @st.fragment(run_every="60s")
@@ -2683,16 +2692,12 @@ def _pendencias_cns(dataframe: pd.DataFrame, hoje: date) -> pd.DataFrame:
 
 
 def _tela_minhas_pendencias(usuario: dict[str, Any], dataframe: pd.DataFrame) -> None:
-    st.subheader("Minhas pendências")
     hoje = date.today()
     todas = _pendencias_cns(dataframe, hoje)
     gestor = usuario["perfil"] in PAPEIS_AUDITORIA
     visao = "Minhas"
     if gestor:
-        visao = st.radio(
-            "Visão", ["Minhas", "Toda a equipe"], horizontal=True,
-            key="pendencias_cns_visao",
-        )
+        visao = barra_abas(["Minhas", "Toda a equipe"], "pendencias_cns_visao")
     email = usuario["email"].casefold()
     if visao == "Minhas":
         pendencias = todas[
@@ -2701,13 +2706,21 @@ def _tela_minhas_pendencias(usuario: dict[str, Any], dataframe: pd.DataFrame) ->
     else:
         pendencias = todas
     contagem = pendencias["Situação"].value_counts()
-    metricas = st.columns(4)
-    for coluna, situacao, rotulo in zip(
-        metricas,
-        (SITUACAO_CRITICA, SITUACAO_VENCIDA, SITUACAO_A_VENCER, SITUACAO_SEM_PRAZO),
-        ("Críticas", "Vencidas", f"A vencer ({DIAS_AVISO_PRAZO} dias)", "Sem prazo"),
-    ):
-        coluna.metric(rotulo, int(contagem.get(situacao, 0)))
+    criticas, vencidas, a_vencer, sem_prazo = (
+        int(contagem.get(s, 0))
+        for s in (SITUACAO_CRITICA, SITUACAO_VENCIDA, SITUACAO_A_VENCER, SITUACAO_SEM_PRAZO)
+    )
+    kpis([
+        {"icone": "🔴", "rotulo": "Críticas", "valor": criticas,
+         "contexto": "atraso grave — escalonadas", "tom": "alerta" if criticas else "bom"},
+        {"icone": "🟠", "rotulo": "Vencidas", "valor": vencidas,
+         "contexto": "prazo passou", "tom": "alerta" if vencidas else "bom"},
+        {"icone": "🟡", "rotulo": "A vencer", "valor": a_vencer,
+         "contexto": f"nos próximos {DIAS_AVISO_PRAZO} dias",
+         "tom": "atencao" if a_vencer else None},
+        {"icone": "⚪", "rotulo": "Sem prazo", "valor": sem_prazo,
+         "contexto": "etapas sem data planejada"},
+    ])
     st.caption(
         f"Crítica: {DIAS_ATRASO_CRITICO} dias ou mais de atraso "
         f"({DIAS_ATRASO_CRITICO_ALTA} se a criticidade da CN for Alta). "
@@ -2736,34 +2749,38 @@ def _tela_minhas_pendencias(usuario: dict[str, Any], dataframe: pd.DataFrame) ->
 
 
 def render_gestao_cns(usuario: dict[str, Any]) -> None:
-    st.markdown("## 📋 Gestão de CN's")
+    # Lembretes a cada 60 s: fragmento próprio, fora do conteúdo.
+    _processar_escalonamentos_periodicamente()
+    _conteudo_cns(usuario)
+
+
+_SECOES_GESTAO_CNS = ("Nova CN", "Importar planilha", "📜 Auditoria CN", "⚙ Administração CN's")
+
+
+def secoes_cns(usuario: dict[str, Any]) -> list[str]:
+    opcoes = ["Dashboard", "Minhas pendências", "Acompanhamento", "Gantt anual", "Notificações"]
+    if usuario["perfil"] in PAPEIS_AUDITORIA:
+        opcoes.extend(["Nova CN", "Importar planilha", "📜 Auditoria CN"])
+    if usuario["perfil"] == "ADMIN":
+        opcoes.append("⚙ Administração CN's")
+    return opcoes
+
+
+@st.fragment
+def _conteudo_cns(usuario: dict[str, Any]) -> None:
+    """Só a Gestão de CNs roda de novo ao trocar de aba (não o app inteiro)."""
     resultado_limpeza = st.session_state.pop(
         "_resultado_limpeza_importacoes_cns",
         None,
     )
     if resultado_limpeza:
         st.success(resultado_limpeza)
-    opcoes = [
-        "Dashboard",
-        "Minhas pendências",
-        "Acompanhamento",
-        "Gantt anual",
-        "Notificações",
-    ]
-    if usuario["perfil"] in PAPEIS_AUDITORIA:
-        opcoes.extend(["Nova CN", "Importar planilha", "📜 Auditoria CN"])
-    if usuario["perfil"] == "ADMIN":
-        opcoes.append("⚙ Administração CN's")
-    menu = st.radio(
-        "Menu Gestão de CN's",
-        opcoes,
-        horizontal=True,
-        key="menu_gestao_cns",
-        label_visibility="collapsed",
-    )
-    st.caption(f"Q-MAX › Gestão de CNs › {menu}")
-    _processar_escalonamentos_periodicamente()
+    menu = barra_abas(secoes_cns(usuario), "cns", gestao=_SECOES_GESTAO_CNS)
+    with area_secao("cns", menu):
+        _secao_cns(usuario, menu)
 
+
+def _secao_cns(usuario: dict[str, Any], menu: str) -> None:
     precisa_dataframe = menu in {
         "Dashboard",
         "Minhas pendências",
@@ -2776,7 +2793,7 @@ def render_gestao_cns(usuario: dict[str, Any]) -> None:
         "Importar planilha",
     }
     try:
-        dataframe = carregar_cns() if precisa_dataframe else pd.DataFrame()
+        dataframe = _carregar_cns_tela() if precisa_dataframe else pd.DataFrame()
         responsaveis = (
             _garantir_responsavel_usuario(usuario)
             if precisa_responsaveis

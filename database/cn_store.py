@@ -15,6 +15,7 @@ from sqlalchemy import (
     Table,
     Text,
     and_,
+    func,
     insert,
     inspect,
     or_,
@@ -1892,6 +1893,24 @@ def _carregar_cns_com_status_persistido(
         mapa_etapas[int(registro["id"])] = etapas_cn
     registros["etapas"] = registros["id"].map(mapa_etapas)
     return registros, status_persistidos
+
+
+def versao_dados_cns(database_url: str | None = None) -> tuple:
+    """Assinatura barata do estado das CNs para invalidar caches de tela.
+    Toda gravação de CN/etapa/confirmação é auditada (append-only), então o
+    maior id da auditoria muda a cada alteração — de qualquer usuário. As
+    contagens cobrem gravações sem auditoria (ex.: migrações)."""
+    inicializar_banco(database_url)
+    with _engine(database_url).connect() as conexao:
+        ultima_auditoria = conexao.execute(select(func.max(auditoria.c.id))).scalar()
+        registros = conexao.execute(
+            select(func.count(), func.max(cn_registros.c.data_atualizacao))
+        ).one()
+        etapas = conexao.execute(select(func.count()).select_from(cn_etapas)).scalar()
+        confirmacoes = conexao.execute(
+            select(func.count()).select_from(cn_confirmacoes)
+        ).scalar()
+    return (ultima_auditoria, registros[0], str(registros[1]), etapas, confirmacoes)
 
 
 def carregar_cns(database_url: str | None = None) -> pd.DataFrame:

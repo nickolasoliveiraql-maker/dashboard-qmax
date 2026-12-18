@@ -2,6 +2,7 @@ from datetime import date, datetime, timedelta, timezone
 from io import BytesIO
 import json
 import os
+import re
 from pathlib import Path
 import tempfile
 import unittest
@@ -1967,13 +1968,16 @@ class CNManagementTests(unittest.TestCase):
         )
         app.run()
         self.assertFalse(app.exception, app.exception)
-        metricas = {m.label: m.value for m in app.metric}
-        self.assertEqual(metricas["Críticas"], "1")
-        self.assertEqual(metricas["A vencer (7 dias)"], "1")
         textos = " ".join(m.value for m in app.markdown)
+        metricas = dict(re.findall(
+            r"(\w[\w ]*)</div><div class='qmax-kpi-valor qmax-conta' "
+            r"style='--qmax-alvo:(\d+)'", textos))
+        self.assertEqual(metricas["Críticas"], "1")
+        self.assertEqual(metricas["A vencer"], "1")
         self.assertIn("🔴 Atraso crítico", textos)
         self.assertIn("🟠 Prazo próximo", textos)
-        app.radio(key="pendencias_cns_visao").set_value("Toda a equipe").run()
+        app.session_state["qmax_abas_pendencias_cns_visao"] = "Toda a equipe"
+        app.run()
         self.assertFalse(app.exception, app.exception)
         self.assertEqual(len(app.dataframe), 2)
 
@@ -2007,6 +2011,20 @@ class CNManagementTests(unittest.TestCase):
                     select(tabela.c.codigo).where(tabela.c.id == valor)
                 ).scalar_one())
         return tuple(nomes)
+
+    def test_data_version_changes_on_every_write(self):
+        from database.cn_store import atualizar_etapa, versao_dados_cns
+
+        antes = versao_dados_cns(self.database_url)
+        self.assertEqual(antes, versao_dados_cns(self.database_url))  # estável sem gravação
+        cn_id = self._criar_cn_catalogo("CN-V1", "GM BSUV", "BODY BSUV", "GM GEM-20M")
+        depois_criar = versao_dados_cns(self.database_url)
+        self.assertNotEqual(antes, depois_criar)
+        etapa = carregar_cns(self.database_url).iloc[0]["etapas"][0]
+        atualizar_etapa(cn_id, etapa["etapa"], "2026-12-31", None, "admin@example.com",
+                        "admin@example.com", self.database_url,
+                        motivo="Ajuste de prazo do teste")
+        self.assertNotEqual(depois_criar, versao_dados_cns(self.database_url))
 
     def test_cn_links_to_master_data_and_unmatched_go_to_cleanup(self):
         ligada = self._criar_cn_catalogo("CN-L1", "GM BSUV", "BODY BSUV", "GM GEM-20M")
