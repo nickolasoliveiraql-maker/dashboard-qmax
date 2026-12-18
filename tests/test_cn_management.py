@@ -157,6 +157,12 @@ def _tela_gantt(dataframe):
     _render_gantt_anual(dataframe)
 
 
+def _tela_dashboard(dataframe):
+    from core.cn_management import _gerar_dashboard
+
+    _gerar_dashboard(dataframe)
+
+
 class CNManagementTests(unittest.TestCase):
     def setUp(self) -> None:
         self.temp_dir = tempfile.TemporaryDirectory()
@@ -1862,6 +1868,32 @@ class CNManagementTests(unittest.TestCase):
         self.assertEqual(
             app.dataframe[0].value["Etapa"].tolist(), [ETAPAS_CN[0], ETAPAS_CN[1]]
         )
+
+    def test_dashboard_ignores_missing_conclusion_dates(self):
+        # Dado legado: etapa dada como concluída sem data de conclusão (NaN no
+        # DataFrame). O painel não pode usá-la como data de implementação.
+        etapas = {
+            nome: {"data_planejada": "2026-03-10", "data_conclusao": "2026-03-12"}
+            for nome in ETAPAS_CN
+        }
+        criar_cn(
+            {
+                "numero_cn": "CN-NA", "codigo_cn": "C-NA", "familia": "F",
+                "descricao": "D", "codigo_linha": "L", "resumo_modificacao": "",
+                "observacao": "", "responsavel_email": "admin@example.com",
+                "criticidade": "Média",
+            },
+            etapas,
+            "admin@example.com",
+            self.database_url,
+        )
+        sincronizar_status_cns(self.database_url)
+        dataframe = carregar_cns(self.database_url)
+        self.assertEqual(dataframe.iloc[0]["status"], "IMPLEMENTADO")
+        dataframe.iloc[0]["etapas"][0]["data_conclusao"] = float("nan")
+        app = AppTest.from_function(_tela_dashboard, args=(dataframe,), default_timeout=30)
+        app.run()
+        self.assertFalse(app.exception, app.exception)
 
     def test_deadline_alerts_lifecycle(self):
         aprovar_solicitacao(

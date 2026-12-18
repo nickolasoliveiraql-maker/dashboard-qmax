@@ -548,10 +548,12 @@ def _gerar_dashboard(dataframe: pd.DataFrame) -> None:
     implementacoes: list[dict[str, str]] = []
     for registro in registros:
         etapas_registro = registro.get("etapas") or []
+        # data_conclusao pendente chega como NaN (verdadeiro em Python):
+        # só conta como concluída a etapa com data de conclusão válida.
         concluidas = [
             etapa
             for etapa in etapas_registro
-            if etapa.get("data_conclusao")
+            if pd.notna(pd.to_datetime(etapa.get("data_conclusao"), errors="coerce"))
         ]
         if concluidas:
             data_criacao = pd.to_datetime(registro["data_criacao"], errors="coerce")
