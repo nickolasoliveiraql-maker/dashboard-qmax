@@ -40,7 +40,9 @@ from sqlalchemy import (
     String,
     Table,
     UniqueConstraint,
+    delete,
     insert,
+    or_,
     select,
     update,
 )
@@ -78,6 +80,10 @@ PENDENCIA_OPERADOR = "operador"
 PENDENCIA_TEMPO = "tempo negativo"
 STATUS_COMPLETO = "COMPLETO"
 STATUS_PENDENTE = "PENDENTE"
+# Equivalência com alvo 0 = "não identificável": o texto deixa de gerar
+# pendência (o registro continua contando, só sem o vínculo).
+IGNORADO = 0
+TIPOS_IGNORAVEIS = ("PRODUTO", "DEFEITO", "OPERADOR")
 _VAZIOS = {"", "-", "--", "0", "NAN", "NONE", "NAT", "NA", "N/A"}
 
 _PRODUTOS = CADASTROS["produtos"].tabela
@@ -370,13 +376,22 @@ def casar_pessoa(nome: str, pessoas: list[tuple[int, str]]) -> int | None:
     return candidatos[0] if len(candidatos) == 1 else None
 
 
+def _via_alias(ctx: Contexto, tipo: str, chave: str,
+               cadastro: dict[str, int]) -> tuple[int | None, bool]:
+    """(id, ignorado): equivalência aprendida primeiro, depois o cadastro."""
+    alias = ctx.aliases.get((tipo, chave))
+    if alias == IGNORADO:
+        return None, True
+    return alias or cadastro.get(chave), False
+
+
 def resolver(valores: dict[str, Any], ctx: Contexto) -> dict[str, Any]:
     """Converte uma linha da exportação no registro + lista de pendências."""
     pend = []
     linha_texto = _texto(valores["linha"])
     chave_linha = chave_nome(linha_texto)
-    produto_id = ctx.aliases.get(("PRODUTO", chave_linha)) or ctx.produtos.get(chave_linha)
-    if produto_id is None:
+    produto_id, produto_ignorado = _via_alias(ctx, "PRODUTO", chave_linha, ctx.produtos)
+    if produto_id is None and not produto_ignorado:
         pend.append(PENDENCIA_PRODUTO)
     linha_id = ctx.produto_linha.get(produto_id) if produto_id else None
     posto_texto = _texto(valores["posto"]).upper()
@@ -384,13 +399,14 @@ def resolver(valores: dict[str, Any], ctx: Contexto) -> dict[str, Any]:
     if _vazio(posto_texto):
         pend.append(PENDENCIA_POSTO)
     elif linha_id is None:
-        pend.append(PENDENCIA_POSTO)  # resolve-se quando o produto for ligado
+        if not produto_ignorado:
+            pend.append(PENDENCIA_POSTO)  # resolve-se quando o produto for ligado
     else:
         posto_id = ctx.postos.get((linha_id, posto_texto))
     defeito_texto = _texto(valores["defeito"])
-    defeito_id = ctx.aliases.get(("DEFEITO", chave_nome(defeito_texto))) or \
-        ctx.defeitos.get(chave_nome(defeito_texto))
-    if defeito_id is None:
+    defeito_id, defeito_ignorado = _via_alias(ctx, "DEFEITO", chave_nome(defeito_texto),
+                                              ctx.defeitos)
+    if defeito_id is None and not defeito_ignorado:
         pend.append(PENDENCIA_DEFEITO)
     pn_texto = _texto(valores["pn"])
     part_number_id = ctx.aliases.get(("PN", normalizar_codigo(pn_texto))) or \
@@ -408,9 +424,9 @@ def resolver(valores: dict[str, Any], ctx: Contexto) -> dict[str, Any]:
     if _vazio(erro_texto):
         pend.append(PENDENCIA_OPERADOR)
     else:
-        erro_id = ctx.aliases.get(("OPERADOR", chave_nome(erro_texto))) or \
-            casar_pessoa(erro_texto, ctx.pessoas)
-        if erro_id is None:
+        alias = ctx.aliases.get(("OPERADOR", chave_nome(erro_texto)))
+        erro_id = alias or (None if alias == IGNORADO else casar_pessoa(erro_texto, ctx.pessoas))
+        if erro_id is None and alias != IGNORADO:
             pend.append(PENDENCIA_OPERADOR)
     registro_texto = _texto(valores["registrou"])
     tempo = None
@@ -619,8 +635,15 @@ def registrar_alias(
 
 def _reprocessar_conexao(conexao: Any, usuario: str) -> int:
     ctx = carregar_contexto(conexao)
+    # Além dos pendentes, os que ficaram sem vínculo por "não identificável"
+    # (completos, mas com id nulo) — para que ligar/desfazer depois os alcance.
     pendentes = conexao.execute(
-        select(registros).where(registros.c.status_saneamento == STATUS_PENDENTE)
+        select(registros).where(or_(
+            registros.c.status_saneamento == STATUS_PENDENTE,
+            registros.c.produto_id.is_(None),
+            registros.c.defeito_id.is_(None),
+            registros.c.colaborador_erro_id.is_(None),
+        ))
     ).mappings().all()
     novos = []
     for atual in pendentes:
@@ -648,26 +671,125 @@ def _reprocessar_conexao(conexao: Any, usuario: str) -> int:
     return mudaram
 
 
+def _colaboradores(conexao: Any) -> list[dict[str, Any]]:
+    return [dict(p) for p in conexao.execute(
+        select(_COLABORADORES.c.id, _COLABORADORES.c.codigo, _COLABORADORES.c.descricao,
+               _COLABORADORES.c.area, _COLABORADORES.c.turno, _COLABORADORES.c.ativo)
+        .order_by(_COLABORADORES.c.ativo.desc(), _COLABORADORES.c.descricao)
+    ).mappings()]
+
+
 def candidatos_operador(
     texto: str, usuario: str, database_url: str | None = None
 ) -> list[dict[str, Any]]:
-    """Colaboradores ativos cujo nome contém todas as partes do texto
-    (ex.: 'JOSEANE SILVA' → todas as Joseanes com Silva no nome)."""
+    """Colaboradores (ativos primeiro, depois desligados) cujo nome contém
+    todas as partes do texto (ex.: 'JOSEANE SILVA' → todas as Joseanes com
+    Silva no nome)."""
     partes = chave_nome(texto).split()
     if not partes:
         return []
     inicializar_esquema(database_url)
     with obter_engine(database_url).connect() as conexao:
         exigir_permissao(conexao, usuario, PERMISSAO_SANEAR)
-        pessoas = conexao.execute(
-            select(_COLABORADORES.c.id, _COLABORADORES.c.codigo, _COLABORADORES.c.descricao,
-                   _COLABORADORES.c.area, _COLABORADORES.c.turno)
-            .where(_COLABORADORES.c.ativo.is_(True))
-        ).mappings().all()
+        pessoas = _colaboradores(conexao)
     return [
-        dict(p) for p in pessoas
+        p for p in pessoas
         if all(parte in chave_nome(p["descricao"]).split() for parte in partes)
     ][:30]
+
+
+def buscar_colaboradores(
+    termo: str, usuario: str, database_url: str | None = None
+) -> list[dict[str, Any]]:
+    """Busca livre (ativos e desligados): matrícula contém o termo, ou cada
+    palavra do termo é início de alguma palavra do nome ('ANA PIT' acha
+    'ANA PITUBA ...'; 'ANA' sozinho acha todas as Anas)."""
+    termos = chave_nome(termo).split()
+    if not termos:
+        return []
+    codigo = normalizar_codigo(termo)
+    inicializar_esquema(database_url)
+    with obter_engine(database_url).connect() as conexao:
+        exigir_permissao(conexao, usuario, PERMISSAO_SANEAR)
+        pessoas = _colaboradores(conexao)
+
+    def combina(pessoa: dict[str, Any]) -> bool:
+        if codigo and codigo in normalizar_codigo(str(pessoa["codigo"] or "")):
+            return True
+        palavras = chave_nome(pessoa["descricao"]).split()
+        return all(any(p.startswith(t) for p in palavras) for t in termos)
+
+    return [p for p in pessoas if combina(p)][:50]
+
+
+def ignorar_texto(
+    tipo: str, texto: str, usuario: str, database_url: str | None = None
+) -> int:
+    """Marca o texto como "não identificável": para de gerar pendência (nesta
+    e nas próximas importações). Os registros continuam nos indicadores."""
+    if tipo not in TIPOS_IGNORAVEIS:
+        raise ValueError("Esse tipo de pendência não pode ser ignorado.")
+    chave = chave_nome(texto)
+    if not chave:
+        raise ValueError("Texto vazio não pode ser marcado.")
+    inicializar_esquema(database_url)
+    with obter_engine(database_url).begin() as conexao:
+        ator = exigir_permissao(conexao, usuario, PERMISSAO_SANEAR)
+        existente = conexao.execute(
+            select(aliases.c.id).where(aliases.c.tipo == tipo, aliases.c.texto_chave == chave)
+        ).scalar_one_or_none()
+        valores = dict(alvo_id=IGNORADO, criado_em=agora_utc(), criado_por=ator["email"])
+        if existente:
+            conexao.execute(update(aliases).where(aliases.c.id == existente).values(**valores))
+        else:
+            conexao.execute(insert(aliases).values(tipo=tipo, texto_chave=chave, **valores))
+        registrar_alteracoes_em_lote(conexao, [montar_alteracao(
+            usuario=ator["email"], modulo=MODULO_QUALIDADE, entidade_tipo=ENTIDADE,
+            entidade_id=f"Equivalência {tipo}", campo=texto, valor_antigo="",
+            valor_novo="(não identificável)", tipo_alteracao="EDIÇÃO",
+            motivo="Saneamento FTQ — marcado como não identificável",
+        )])
+        return _reprocessar_conexao(conexao, ator["email"])
+
+
+def listar_ignorados(usuario: str, database_url: str | None = None) -> pd.DataFrame:
+    inicializar_esquema(database_url)
+    with obter_engine(database_url).connect() as conexao:
+        exigir_permissao(conexao, usuario, PERMISSAO_SANEAR)
+        linhas = conexao.execute(
+            select(aliases.c.tipo, aliases.c.texto_chave, aliases.c.criado_em,
+                   aliases.c.criado_por)
+            .where(aliases.c.alvo_id == IGNORADO)
+            .order_by(aliases.c.tipo, aliases.c.texto_chave)
+        ).all()
+    return pd.DataFrame(
+        [{"Tipo": l.tipo, "Texto": l.texto_chave, "Marcado em": l.criado_em,
+          "Por": l.criado_por} for l in linhas],
+        columns=["Tipo", "Texto", "Marcado em", "Por"],
+    )
+
+
+def desfazer_ignorado(
+    tipo: str, texto: str, usuario: str, database_url: str | None = None
+) -> int:
+    """Volta a cobrar o texto (remove a marcação) e reprocessa."""
+    chave = chave_nome(texto)
+    inicializar_esquema(database_url)
+    with obter_engine(database_url).begin() as conexao:
+        ator = exigir_permissao(conexao, usuario, PERMISSAO_SANEAR)
+        apagados = conexao.execute(
+            delete(aliases).where(aliases.c.tipo == tipo, aliases.c.texto_chave == chave,
+                                  aliases.c.alvo_id == IGNORADO)
+        ).rowcount
+        if not apagados:
+            raise ValueError("Essa marcação não existe mais.")
+        registrar_alteracoes_em_lote(conexao, [montar_alteracao(
+            usuario=ator["email"], modulo=MODULO_QUALIDADE, entidade_tipo=ENTIDADE,
+            entidade_id=f"Equivalência {tipo}", campo=texto,
+            valor_antigo="(não identificável)", valor_novo="", tipo_alteracao="EDIÇÃO",
+            motivo="Saneamento FTQ — voltou a ser cobrado",
+        )])
+        return _reprocessar_conexao(conexao, ator["email"])
 
 
 def criar_defeito(
@@ -765,10 +887,17 @@ __all__ = [
     "PERMISSAO_SANEAR",
     "PERMISSAO_VER",
     "PlanoFTQ",
+    "IGNORADO",
+    "TIPOS_IGNORAVEIS",
     "TURNOS_PADRAO",
     "aliases",
+    "buscar_colaboradores",
+    "candidatos_operador",
     "carregar_registros",
     "casar_pessoa",
+    "desfazer_ignorado",
+    "ignorar_texto",
+    "listar_ignorados",
     "executar_importacao",
     "hash_registro",
     "pendencias_agrupadas",

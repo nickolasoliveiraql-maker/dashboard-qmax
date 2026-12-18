@@ -231,6 +231,51 @@ class ImportacaoFTQTests(unittest.TestCase):
         with self.assertRaises(PermissionError):
             pendencias_agrupadas(LEITOR)
 
+    def test_unidentifiable_and_free_search(self):
+        from database.ftq_store import (
+            buscar_colaboradores,
+            desfazer_ignorado,
+            ignorar_texto,
+            listar_ignorados,
+        )
+
+        executar_importacao(planejar_importacao(planilha(LINHAS), "ftq.xlsx", QUALIDADE),
+                            QUALIDADE)
+        # JIT 4: produto desconhecido (+ posto aguardando o produto).
+        self.assertEqual(ignorar_texto("PRODUTO", "ALGO DESCONHECIDO", QUALIDADE), 1)
+        dados = carregar_registros(QUALIDADE).set_index("jit")
+        self.assertEqual(dados.loc["4", "status_saneamento"], "COMPLETO")
+        self.assertEqual(dados.loc["4", "produto"], "ALGO DESCONHECIDO")  # segue nos gráficos
+        textos = set(pendencias_agrupadas(QUALIDADE)["Texto"])
+        self.assertNotIn("ALGO DESCONHECIDO", textos)
+        self.assertEqual(len(listar_ignorados(QUALIDADE)), 1)
+
+        # Vale para a próxima importação.
+        replano = planejar_importacao(
+            planilha([linha(9, linha_="ALGO DESCONHECIDO", defeito="CIRCUITO INVERTIDO")]),
+            "ftq2.xlsx", QUALIDADE)
+        self.assertEqual(replano.novos[0]["status_saneamento"], "COMPLETO")
+
+        # Desfazer volta a cobrar.
+        self.assertEqual(desfazer_ignorado("PRODUTO", "ALGO DESCONHECIDO", QUALIDADE), 1)
+        self.assertEqual(carregar_registros(QUALIDADE).set_index("jit").loc["4", "status_saneamento"],
+                         "PENDENTE")
+        with self.assertRaises(ValueError):
+            desfazer_ignorado("PRODUTO", "ALGO DESCONHECIDO", QUALIDADE)
+
+        # Operador: ignorar e depois ligar de verdade (o vínculo alcança o registro).
+        ignorar_texto("OPERADOR", "JOSEANE SILVA", QUALIDADE)
+        self.assertNotIn("JOSEANE SILVA", set(pendencias_agrupadas(QUALIDADE)["Texto"]))
+        achados = buscar_colaboradores("jos sou", QUALIDADE)
+        self.assertEqual([p["descricao"] for p in achados], ["Joseane Silva Souza"])
+        self.assertEqual(len(buscar_colaboradores("JOSEANE", QUALIDADE)), 2)
+        registrar_alias("OPERADOR", "JOSEANE SILVA", achados[0]["id"], QUALIDADE)
+        self.assertEqual(carregar_registros(QUALIDADE).set_index("jit").loc["3", "operador"],
+                         "Joseane Silva Souza")
+        self.assertEqual(len(listar_ignorados(QUALIDADE)), 0)
+        with self.assertRaises(PermissionError):
+            ignorar_texto("PRODUTO", "X", LEITOR)
+
     def test_screens(self):
         executar_importacao(planejar_importacao(planilha(LINHAS), "ftq.xlsx", QUALIDADE),
                             QUALIDADE)
@@ -243,6 +288,17 @@ class ImportacaoFTQTests(unittest.TestCase):
         for secao in secoes:
             app.radio(key="ftq_secao").set_value(secao).run()
             self.assertFalse(app.exception, f"{secao}: {app.exception}")
+        # Saneamento de operador sem candidato: busca livre e "não identificável".
+        app.radio(key="ftq_secao").set_value("🧹 Saneamento").run()
+        escolha = next(o for o in app.selectbox(key="ftq_san_escolha").options
+                       if o.startswith("operador · JOSEANE"))
+        app.selectbox(key="ftq_san_escolha").set_value(escolha).run()
+        app.text_input(key="ftq_san_busca_JOSEANE SILVA").set_value("zzz").run()
+        self.assertFalse(app.exception, app.exception)
+        self.assertTrue(any("Ninguém encontrado" in w.value for w in app.warning))
+        next(b for b in app.button if b.key == "ftq_san_ign_operador_JOSEANE SILVA").click().run()
+        self.assertFalse(app.exception, app.exception)
+        self.assertNotIn("JOSEANE SILVA", set(pendencias_agrupadas(QUALIDADE)["Texto"]))
         leitor = AppTest.from_function(_tela, args=(LEITOR, "LEITOR"), default_timeout=30)
         leitor.run()
         self.assertFalse(leitor.exception, leitor.exception)

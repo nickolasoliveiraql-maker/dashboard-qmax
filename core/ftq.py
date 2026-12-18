@@ -30,10 +30,14 @@ from database.ftq_store import (
     PERMISSAO_IMPORTAR,
     PERMISSAO_OPERADOR,
     PERMISSAO_SANEAR,
+    buscar_colaboradores,
     candidatos_operador,
     carregar_registros,
     criar_defeito,
+    desfazer_ignorado,
     executar_importacao,
+    ignorar_texto,
+    listar_ignorados,
     pendencias_agrupadas,
     planejar_importacao,
     registrar_alias,
@@ -213,6 +217,7 @@ def _saneamento(usuario: Mapping[str, Any]) -> None:
     except _ERROS as erro:
         _erro("Falha ao listar pendências.", "Não foi possível listar as pendências", erro)
         return
+    _ignorados(email)
     if pendencias.empty:
         st.success("Nenhuma pendência de saneamento. ✓")
         return
@@ -273,23 +278,96 @@ def _saneamento(usuario: Mapping[str, Any]) -> None:
             if st.button("Ligar defeito", key=f"ftq_san_def_lig_{texto}"):
                 salvar("DEFEITO", alvo)
     else:
+        _resolver_operador(texto, email, salvar)
+
+    _ignorar(tipo, texto, email)
+
+
+def _descrever_pessoa(pessoa: Mapping[str, Any]) -> str:
+    situacao = "" if pessoa.get("ativo", True) else " · desligado"
+    return (f"{pessoa['descricao']} · mat. {pessoa['codigo']} · {pessoa['area'] or '—'} · "
+            f"{pessoa['turno'] or '—'}{situacao}")
+
+
+def _resolver_operador(texto: str, email: str, salvar) -> None:
+    try:
+        candidatos = candidatos_operador(texto, email)
+    except _ERROS as erro:
+        _erro("Falha ao buscar colaboradores.", "Não foi possível buscar", erro)
+        return
+    termo = st.text_input(
+        "Buscar por parte do nome ou matrícula (inclui desligados)",
+        key=f"ftq_san_busca_{texto}", placeholder="ex.: ANA PIT, 4481",
+        help="Cada palavra é o começo de uma palavra do nome. Útil para apelidos e "
+             "sobrenomes abreviados na exportação.",
+    )
+    if termo.strip():
         try:
-            candidatos = candidatos_operador(texto, email)
+            candidatos = buscar_colaboradores(termo, email)
         except _ERROS as erro:
             _erro("Falha ao buscar colaboradores.", "Não foi possível buscar", erro)
             return
-        if not candidatos:
-            st.warning("Nenhum colaborador ativo com esse nome. Sincronize o RH ou "
-                       "verifique a grafia na exportação.")
-            return
-        por_id = {c["id"]: c for c in candidatos}
-        alvo = st.selectbox(
-            f"Quem é '{texto}'?", list(por_id), key=f"ftq_san_op_{texto}",
-            format_func=lambda i: f"{por_id[i]['descricao']} · mat. {por_id[i]['codigo']} · "
-                                  f"{por_id[i]['area'] or '—'} · {por_id[i]['turno'] or '—'}",
+    if not candidatos:
+        st.warning(
+            "Ninguém encontrado. Tente só o primeiro nome ou a matrícula acima; se não "
+            "for possível identificar, use **Não identificável** abaixo."
         )
-        if st.button("Ligar colaborador", key=f"ftq_san_op_btn_{texto}"):
-            salvar("OPERADOR", alvo)
+        return
+    por_id = {c["id"]: c for c in candidatos}
+    alvo = st.selectbox(f"Quem é '{texto}'?", list(por_id), key=f"ftq_san_op_{texto}",
+                        format_func=lambda i: _descrever_pessoa(por_id[i]))
+    if st.button("Ligar colaborador", key=f"ftq_san_op_btn_{texto}", type="primary"):
+        salvar("OPERADOR", alvo)
+
+
+_TIPO_ALIAS = {PENDENCIA_PRODUTO: "PRODUTO", PENDENCIA_DEFEITO: "DEFEITO",
+               PENDENCIA_OPERADOR: "OPERADOR"}
+
+
+def _ignorar(tipo: str, texto: str, email: str) -> None:
+    st.divider()
+    st.caption(
+        "Não dá para identificar? Marque como **não identificável**: o texto para de ser "
+        "cobrado (agora e nas próximas importações), os registros continuam em todos os "
+        "gráficos — só sem esse vínculo — e dá para desfazer depois."
+    )
+    if st.button("🚫 Não identificável — parar de cobrar", key=f"ftq_san_ign_{tipo}_{texto}"):
+        try:
+            mudaram = ignorar_texto(_TIPO_ALIAS[tipo], texto, email)
+        except _ERROS as erro:
+            _erro("Falha no saneamento.", "Não foi possível marcar", erro)
+        else:
+            st.session_state["ftq_mensagem"] = (
+                f"'{texto}' marcado como não identificável: {mudaram} registro(s) saíram "
+                "das pendências.")
+            st.rerun()
+
+
+def _ignorados(email: str) -> None:
+    try:
+        tabela = listar_ignorados(email)
+    except _ERROS as erro:
+        _erro("Falha ao listar marcações.", "Não foi possível listar", erro)
+        return
+    if tabela.empty:
+        return
+    with st.expander(f"🚫 Marcados como não identificáveis ({len(tabela)})"):
+        st.dataframe(tabela, hide_index=True, width="stretch",
+                     column_config={"Marcado em": st.column_config.DatetimeColumn(
+                         format="DD/MM/YYYY HH:mm")})
+        opcoes = {f"{l['Tipo'].lower()} · {l['Texto']}": (l["Tipo"], l["Texto"])
+                  for l in tabela.to_dict("records")}
+        escolha = st.selectbox("Voltar a cobrar", list(opcoes), key="ftq_san_desfazer")
+        if st.button("↩️ Desfazer marcação", key="ftq_san_desfazer_btn"):
+            tipo, texto = opcoes[escolha]
+            try:
+                mudaram = desfazer_ignorado(tipo, texto, email)
+            except _ERROS as erro:
+                _erro("Falha no saneamento.", "Não foi possível desfazer", erro)
+            else:
+                st.session_state["ftq_mensagem"] = (
+                    f"'{texto}' volta a ser cobrado: {mudaram} registro(s) reavaliados.")
+                st.rerun()
 
 
 def _importar(usuario: Mapping[str, Any]) -> None:
