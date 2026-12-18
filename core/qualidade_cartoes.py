@@ -32,6 +32,17 @@ from database.cartoes_store import (
     registrar_resposta_setor,
 )
 from database.master_data import listar_registros, opcoes_referencia
+from database.metas_import import executar_target, planejar_target
+from database.metas_store import (
+    PAPEIS,
+    PAPEL_GERENTE,
+    adicionar_gestor,
+    ajustar_target,
+    atualizar_gestor,
+    calcular_target,
+    definir_meta_mensal,
+    listar_gestores,
+)
 
 
 logger = logging.getLogger(__name__)
@@ -352,6 +363,186 @@ def _tela_importar(usuario: Mapping[str, Any]) -> None:
 
 
 # ---------------------------------------------------------------------------
+# Metas e Target
+# ---------------------------------------------------------------------------
+
+
+def _farol(atingimento: float) -> str:
+    return "🔴" if atingimento < 0.8 else "🟡" if atingimento < 1 else "🟢"
+
+
+def _tela_metas(usuario: Mapping[str, Any]) -> None:
+    hoje = date.today()
+    editar = tem_permissao(usuario, PERMISSAO_EDITAR)
+    email = usuario["email"]
+    c1, c2 = st.columns(2)
+    ano = c1.selectbox("Ano", [hoje.year + 1, hoje.year, hoje.year - 1], index=1, key="mt_ano")
+    mes = c2.selectbox("Mês", list(range(1, 13)), index=hoje.month - 1,
+                       format_func=lambda m: _MESES[m - 1], key="mt_mes")
+    try:
+        painel = calcular_target(email, ano, mes)
+    except _ERROS as erro:
+        _erro("Falha ao calcular target.", "Não foi possível calcular o target", erro)
+        return
+    tabela = painel["tabela"]
+    meta = painel["meta_mensal"]
+    if meta is None:
+        st.warning(f"A meta mensal de {ano} ainda não foi definida.")
+    gerentes = tabela[tabela["Papel"] == PAPEL_GERENTE] if not tabela.empty else tabela
+    realizado = int(gerentes["Realizado"].sum()) if not gerentes.empty else 0
+    alvo = float(gerentes["Target"].sum()) if not gerentes.empty else float(meta or 0)
+    atingimento = realizado / alvo if alvo else 0.0
+    for coluna, (rotulo, valor) in zip(st.columns(4), (
+        ("Meta do mês", f"{alvo:,.0f}".replace(",", ".")),
+        ("Realizado (gerentes)", realizado),
+        ("Atingimento", f"{_farol(atingimento)} {atingimento:.0%}"),
+        ("Faltam", max(0, round(alvo - realizado))),
+    )):
+        coluna.metric(rotulo, valor)
+    st.caption(
+        "Target = meta × (peso × M.O) ÷ soma do grupo, ou o valor ajustado no mês. "
+        "M.O = equipe ativa no RH (afastados fora). Semanas pelos dias úteis."
+    )
+    if tabela.empty:
+        st.info("Nenhum gestor cadastrado na meta.")
+    else:
+        for papel, aba in zip(PAPEIS, st.tabs(["Gerentes", "Líderes"])):
+            with aba:
+                grupo = tabela[tabela["Papel"] == papel].copy()
+                if grupo.empty:
+                    st.info("Nenhum gestor neste grupo.")
+                    continue
+                grupo["Farol"] = grupo["Atingimento"].map(_farol)
+                grupo["Atingimento"] = grupo["Atingimento"].map(lambda v: f"{v:.0%}")
+                grupo["Target"] = grupo.apply(
+                    lambda l: f"{l['Target']:.1f}" + (" ✎" if l["Ajustado"] else ""), axis=1
+                )
+                colunas = ["Farol", "Gestor", "Turno", "Peso", "M.O", "Target calculado",
+                           "Target", "Realizado", "Pendente", "Atingimento"]
+                semanais = [c for c in grupo.columns if c.startswith(("Target S", "Realizado S"))]
+                st.dataframe(grupo[colunas + semanais], hide_index=True, width="stretch")
+                st.caption("✎ = target ajustado manualmente neste mês.")
+    if editar:
+        _edicao_metas(usuario, ano, mes, meta, tabela)
+
+
+def _importar_target(usuario: Mapping[str, Any]) -> None:
+    st.caption(
+        "Importação única da planilha Conectados: gerentes (1º bloco) e líderes "
+        "(blocos seguintes) com peso, e a meta mensal de cada ano. Nada que já "
+        "existe é sobrescrito. Sincronize antes o cadastro de colaboradores."
+    )
+    arquivo = st.file_uploader("Planilha Conectados (.xlsx)", type=["xlsx", "xlsm"],
+                               key="mt_imp_arquivo", max_upload_size=50)
+    if arquivo is None:
+        st.session_state.pop("mt_plano", None)
+        return
+    if st.button("Analisar", key="mt_imp_analisar"):
+        try:
+            st.session_state["mt_plano"] = planejar_target(
+                arquivo.getvalue(), arquivo.name, usuario["email"]
+            )
+        except _ERROS as erro:
+            _erro("Falha ao ler a aba Target.", "Não foi possível ler a aba Target", erro)
+            return
+    plano = st.session_state.get("mt_plano")
+    if plano is None or plano.arquivo != arquivo.name:
+        return
+    st.dataframe(plano.tabela(), hide_index=True, width="stretch")
+    st.caption("Metas a criar: " + (", ".join(f"{a}: {m}" for a, m in plano.metas.items())
+                                    or "nenhuma (já definidas)"))
+    if st.button("Importar", key="mt_imp_executar"):
+        try:
+            resultado = executar_target(plano, usuario["email"])
+        except _ERROS as erro:
+            _erro("Falha ao importar target.", "Não foi possível importar", erro)
+            return
+        st.session_state.pop("mt_plano", None)
+        st.session_state["cq_mensagem"] = (
+            f"Importados {resultado['gestores']} gestor(es) e {resultado['metas']} meta(s)."
+        )
+        st.rerun()
+
+
+def _edicao_metas(usuario, ano, mes, meta, tabela) -> None:
+    email = usuario["email"]
+    with st.expander(f"✏️ Meta mensal de {ano}"):
+        nova = st.number_input("Meta mensal (cartões/mês)", min_value=1, step=1,
+                               value=int(meta or 1), key=f"mt_meta_{ano}")
+        motivo = st.text_input("Motivo (obrigatório)", key=f"mt_meta_mot_{ano}")
+        if st.button("Salvar meta", key=f"mt_meta_btn_{ano}", disabled=not _motivo_valido(motivo)):
+            _executar(lambda: definir_meta_mensal(ano, nova, email, motivo=motivo),
+                      "Meta salva.", "Não foi possível salvar a meta")
+    if not tabela.empty:
+        with st.expander(f"🎯 Ajustar target de {_MESES[mes - 1]}/{ano}"):
+            por_id = {int(l["id"]): l for l in tabela.to_dict("records")}
+            alvo = st.selectbox(
+                "Gestor", list(por_id), key="mt_aj_gestor",
+                format_func=lambda i: f"{por_id[i]['Gestor']} ({por_id[i]['Papel']}) · "
+                                      f"calculado {por_id[i]['Target calculado']:.1f}",
+            )
+            valor = st.number_input("Target do mês", min_value=0.0, step=1.0,
+                                    value=float(por_id[alvo]["Target"]), key=f"mt_aj_val_{alvo}")
+            motivo = st.text_input("Motivo (obrigatório)", key=f"mt_aj_mot_{alvo}")
+            col_salvar, col_remover = st.columns(2)
+            if col_salvar.button("Salvar ajuste", key=f"mt_aj_btn_{alvo}",
+                                 disabled=not _motivo_valido(motivo)):
+                _executar(lambda: ajustar_target(ano, mes, alvo, valor, email, motivo=motivo),
+                          "Target ajustado.", "Não foi possível ajustar o target")
+            if por_id[alvo]["Ajustado"] and col_remover.button(
+                "Voltar ao calculado", key=f"mt_aj_rem_{alvo}",
+                disabled=not _motivo_valido(motivo),
+            ):
+                _executar(lambda: ajustar_target(ano, mes, alvo, None, email, motivo=motivo),
+                          "Ajuste removido.", "Não foi possível remover o ajuste")
+    if tem_permissao(usuario, PERMISSAO_IMPORTAR):
+        with st.expander("📥 Importar gestores e metas da aba Target Gerência (ADMIN)"):
+            _importar_target(usuario)
+    with st.expander("👥 Gestores da meta"):
+        try:
+            gestores = listar_gestores(email)
+        except _ERROS as erro:
+            _erro("Falha ao listar gestores.", "Não foi possível listar os gestores", erro)
+            return
+        if not gestores.empty:
+            st.dataframe(gestores.drop(columns="id"), hide_index=True, width="stretch")
+        st.markdown("**Incluir gestor**")
+        c1, c2, c3 = st.columns([1.2, 1, 0.8])
+        matricula = c1.text_input("Matrícula", key="mt_novo_mat")
+        papel = c2.selectbox("Papel", PAPEIS, key="mt_novo_papel")
+        peso = c3.number_input("Peso", min_value=0.5, value=2.0, step=0.5, key="mt_novo_peso")
+        pessoa = None
+        if matricula.strip():
+            try:
+                pessoa = buscar_observador(matricula, email)
+            except _ERROS as erro:
+                _erro("Falha ao buscar gestor.", "Não foi possível buscar a matrícula", erro)
+            st.caption(pessoa["descricao"] if pessoa else "Matrícula não encontrada.")
+        if st.button("Incluir", key="mt_novo_btn", disabled=pessoa is None):
+            _executar(lambda: adicionar_gestor(pessoa["id"], papel, peso, email),
+                      f"{pessoa['descricao']} incluído(a).", "Não foi possível incluir")
+        if not gestores.empty:
+            st.markdown("**Alterar peso ou retirar da meta**")
+            por_id = {int(l["id"]): l for l in gestores.to_dict("records")}
+            alvo = st.selectbox("Gestor", list(por_id), key="mt_alt_gestor",
+                                format_func=lambda i: f"{por_id[i]['Gestor']} ({por_id[i]['Papel']})"
+                                + ("" if por_id[i]["Ativo"] else " · fora da meta"))
+            c1, c2 = st.columns(2)
+            novo_peso = c1.number_input("Novo peso", min_value=0.5, step=0.5,
+                                        value=float(por_id[alvo]["Peso"]), key=f"mt_alt_peso_{alvo}")
+            motivo = c2.text_input("Motivo (obrigatório)", key=f"mt_alt_mot_{alvo}")
+            b1, b2 = st.columns(2)
+            if b1.button("Salvar peso", key=f"mt_alt_btn_{alvo}", disabled=not _motivo_valido(motivo)):
+                _executar(lambda: atualizar_gestor(alvo, email, motivo=motivo, peso=novo_peso),
+                          "Peso alterado.", "Não foi possível alterar")
+            ativo = bool(por_id[alvo]["Ativo"])
+            if b2.button("Retirar da meta" if ativo else "Recolocar na meta",
+                         key=f"mt_alt_sit_{alvo}", disabled=not _motivo_valido(motivo)):
+                _executar(lambda: atualizar_gestor(alvo, email, motivo=motivo, ativo=not ativo),
+                          "Situação alterada.", "Não foi possível alterar")
+
+
+# ---------------------------------------------------------------------------
 # Tela
 # ---------------------------------------------------------------------------
 
@@ -363,7 +554,7 @@ def render_cartoes(usuario: Mapping[str, Any]) -> None:
     mensagem = st.session_state.pop("cq_mensagem", None)
     if mensagem:
         st.success(mensagem)
-    abas = ["📋 Operacional"]
+    abas = ["📋 Operacional", "🎯 Metas e Target"]
     if tem_permissao(usuario, PERMISSAO_EDITAR):
         abas.append("➕ Lançar cartão")
     if tem_permissao(usuario, PERMISSAO_IMPORTAR):
@@ -372,6 +563,8 @@ def render_cartoes(usuario: Mapping[str, Any]) -> None:
                      label_visibility="collapsed")
     if secao == "📋 Operacional":
         _tela_operacional(usuario)
+    elif secao == "🎯 Metas e Target":
+        _tela_metas(usuario)
     elif secao == "➕ Lançar cartão":
         _tela_lancar(usuario)
     else:

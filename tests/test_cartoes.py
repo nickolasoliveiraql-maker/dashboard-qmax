@@ -233,7 +233,8 @@ class CartoesTests(unittest.TestCase):
         leitor = AppTest.from_function(_tela, args=(LEITOR, "LEITOR"), default_timeout=30)
         leitor.run()
         self.assertFalse(leitor.exception, leitor.exception)
-        self.assertEqual(leitor.radio(key="cq_secao").options, ["📋 Operacional"])
+        self.assertEqual(leitor.radio(key="cq_secao").options,
+                         ["📋 Operacional", "🎯 Metas e Target"])
         self.assertEqual(len(leitor.dataframe), 1)
 
         app = AppTest.from_function(_tela, args=(QUALIDADE, "QUALIDADE"), default_timeout=30)
