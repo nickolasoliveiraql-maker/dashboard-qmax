@@ -153,6 +153,45 @@ class RegrasPurasTests(unittest.TestCase):
                          (11, 9, 1.0))
 
 
+class VisualFTQTests(unittest.TestCase):
+    def test_figures(self):
+        from core.ftq_analise import pareto, tempo_deteccao, tendencia_diaria
+        from core.ftq_visual import (
+            cartoes_html, cores_turno, figura_barras, figura_calor, figura_diaria,
+            figura_lollipop, figura_pareto,
+        )
+
+        inicio = datetime(2026, 11, 2, 6, 0)
+        dados = pd.DataFrame([{
+            "id": i, "jit": str(i), "produto": "GEM BODY" if i % 3 else "GEM ENGINE",
+            "posto": f"P{i % 4}", "conector": f"X{i % 5}", "defeito": f"D{i % 6}",
+            "turno": "1º turno" if i % 2 else "2º turno",
+            "data_deteccao": inicio + timedelta(hours=7 * i),
+            "data_ocorrencia": inicio + timedelta(hours=7 * i - 2),
+            "tempo_deteccao_minutos": 120 + i, "status_saneamento": "COMPLETO",
+        } for i in range(60)])
+        diaria = figura_diaria(tendencia_diaria(dados))
+        nomes = [t.name for t in diaria.data]
+        self.assertIn("Média móvel 7 dias", nomes)
+        self.assertEqual(len(diaria.data[0].x), 18)  # dias sem defeito também aparecem
+        tabela = pareto(dados, "defeito", top=8)
+        figura = figura_pareto(tabela, "defeito", len(dados), "Pareto")
+        self.assertEqual(figura.data[1].yaxis, "y2")
+        self.assertEqual([str(t) for t in figura.data[0].text],
+                         [str(v) for v in tabela["Defeitos"]])
+        barras = figura_barras(pareto(dados, "produto"), "produto", len(dados), "Produto")
+        self.assertIn("40 (66,7%)", list(barras.data[0].text))
+        self.assertEqual(len(figura_lollipop(tempo_deteccao(dados)).data), 3)
+        calor = figura_calor(dados["data_ocorrencia"], "Calor")
+        self.assertEqual(calor.data[0].z.sum(), 60)
+        self.assertEqual(cores_turno(["2º turno", "(não identificado)", "1º turno"])
+                         ["(não identificado)"], "#7f8c9a")
+        html = cartoes_html([{"icone": "🧹", "rotulo": "<x>", "valor": "68%",
+                              "progresso": 0.68}])
+        self.assertIn("width:68%", html)
+        self.assertIn("&lt;x&gt;", html)
+
+
 class ImportacaoFTQTests(unittest.TestCase):
     def setUp(self):
         self.temp_dir = tempfile.TemporaryDirectory()
@@ -288,6 +327,14 @@ class ImportacaoFTQTests(unittest.TestCase):
         for secao in secoes:
             app.radio(key="ftq_secao").set_value(secao).run()
             self.assertFalse(app.exception, f"{secao}: {app.exception}")
+        # Foco (drill-down) vale para as abas e pode ser limpo.
+        app.radio(key="ftq_secao").set_value("📊 Painel").run()
+        app.session_state["ftq_foco"] = ("posto", "L_POSTO_09")
+        app.run()
+        self.assertFalse(app.exception, app.exception)
+        self.assertTrue(any("Focado em Posto" in m.value for m in app.markdown))
+        next(b for b in app.button if b.key == "ftq_foco_limpar").click().run()
+        self.assertNotIn("ftq_foco", app.session_state)
         # Saneamento de operador sem candidato: busca livre e "não identificável".
         app.radio(key="ftq_secao").set_value("🧹 Saneamento").run()
         escolha = next(o for o in app.selectbox(key="ftq_san_escolha").options

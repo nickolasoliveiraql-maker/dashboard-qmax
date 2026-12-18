@@ -3,16 +3,19 @@
 from __future__ import annotations
 
 from datetime import date, datetime, timedelta
+from html import escape
 import logging
 from typing import Any, Mapping
 
 import pandas as pd
-import plotly.express as px
 import streamlit as st
 from sqlalchemy.exc import SQLAlchemyError
 
 from core.auth import tem_permissao
 from core.ftq_analise import (
+    CLASSE_INCONCLUSIVO,
+    CLASSE_PROCESSO,
+    CLASSE_TREINAMENTO,
     indicadores,
     pareto,
     pares_invertidos,
@@ -21,6 +24,17 @@ from core.ftq_analise import (
     surtos,
     tempo_deteccao,
     tendencia_diaria,
+)
+from core.ftq_visual import (
+    CONFIG,
+    CSS,
+    cartoes_html,
+    figura_barras,
+    figura_calor,
+    figura_diaria,
+    figura_lollipop,
+    figura_pareto,
+    numero_br,
 )
 from core.ui_feedback import confirmar_acao_sensivel, exibir_erro_operacao
 from database.ftq_store import (
@@ -48,32 +62,90 @@ from database.master_data import CATEGORIAS_6M, CRITICIDADES_DEFEITO, opcoes_ref
 logger = logging.getLogger(__name__)
 PAINEL_FTQ = "FTQ"
 _ERROS = (SQLAlchemyError, ValueError, PermissionError)
-_CORES = {"paper_bgcolor": "rgba(0,0,0,0)", "plot_bgcolor": "rgba(0,0,0,0)",
-          "font_color": "#f7f9fc"}
 
 
 def _erro(contexto: str, mensagem: str, erro: Exception) -> None:
     exibir_erro_operacao(logger, contexto, mensagem, erro)
 
 
-def _barra(tabela: pd.DataFrame, coluna: str, titulo: str):
-    figura = px.bar(tabela.iloc[::-1], x="Defeitos", y=coluna, orientation="h",
-                    text="Defeitos", title=titulo, color_discrete_sequence=["#e99a2b"])
-    figura.update_layout(height=max(280, 34 * len(tabela) + 90), yaxis_title=None,
-                         margin=dict(l=10, r=10, t=50, b=10), **_CORES)
-    st.plotly_chart(figura, width="stretch")
+# ---------------------------------------------------------------------------
+# Foco (drill-down): clicar numa barra filtra todas as abas
+# ---------------------------------------------------------------------------
+
+_CAMPOS_FOCO = {"produto": "Produto", "posto": "Posto", "conector": "Conector",
+                "defeito": "Defeito"}
+
+
+def _grafico(figura, nome: str, campo: str | None = None, eixo: str = "y") -> None:
+    """Desenha a figura; com ``campo``, um clique na barra vira foco."""
+    if campo is None:
+        st.plotly_chart(figura, width="stretch", config=CONFIG, key=f"ftq_g_{nome}")
+        return
+    versao = st.session_state.get("ftq_foco_versao", 0)
+    evento = st.plotly_chart(figura, width="stretch", config=CONFIG, on_select="rerun",
+                             selection_mode="points", key=f"ftq_g_{nome}_{versao}")
+    try:
+        pontos = evento["selection"]["points"]
+    except (KeyError, TypeError):
+        pontos = []
+    valor = next((p.get(eixo) for p in pontos if p.get(eixo) not in (None, "")), None)
+    if valor is not None:
+        st.session_state["ftq_foco"] = (campo, str(valor))
+        st.session_state["ftq_foco_versao"] = versao + 1
+        st.rerun()
+
+
+def _aplicar_foco(dados: pd.DataFrame) -> pd.DataFrame:
+    foco = st.session_state.get("ftq_foco")
+    if not foco or foco[0] not in dados.columns:
+        return dados
+    campo, valor = foco
+    esquerda, direita = st.columns([5, 1], vertical_alignment="center")
+    esquerda.markdown(
+        f"<span class='ftq-foco'>🎯 Focado em {_CAMPOS_FOCO[campo]}: "
+        f"<b>{escape(valor)}</b> — vale para todas as abas</span>",
+        unsafe_allow_html=True,
+    )
+    if direita.button("✕ Limpar foco", key="ftq_foco_limpar", width="stretch"):
+        st.session_state.pop("ftq_foco", None)
+        st.session_state["ftq_foco_versao"] = st.session_state.get("ftq_foco_versao", 0) + 1
+        st.rerun()
+    return dados[dados[campo].astype(str) == valor]
 
 
 # ---------------------------------------------------------------------------
-# Filtros e painéis
+# Filtros, KPIs e painéis
 # ---------------------------------------------------------------------------
+
+
+def _kpis(dados: pd.DataFrame) -> None:
+    valores = indicadores(dados)
+    dias = max(1, (dados["data_deteccao"].max() - dados["data_deteccao"].min()).days + 1)
+    completos = int((dados["status_saneamento"] == "COMPLETO").sum())
+    tempos = dados["tempo_deteccao_minutos"].dropna() / 60
+    p90 = f"P90 {numero_br(tempos.quantile(0.9))} h · " if not tempos.empty else ""
+    st.markdown(cartoes_html([
+        {"icone": "🐞", "rotulo": "Defeitos", "valor": valores["Defeitos"],
+         "contexto": f"{numero_br(len(dados) / dias)} por dia em {dias} dia(s)",
+         "dica": "Sem a quantidade produzida não há FTQ % / PPM: os indicadores são contagens."},
+        {"icone": "🔌", "rotulo": "Chicotes com defeito", "valor": valores["Chicotes com defeito"],
+         "contexto": "JITs distintos no período"},
+        {"icone": "🔁", "rotulo": "Defeitos por chicote", "valor": valores["Defeitos por chicote"],
+         "contexto": "acima de 1 = chicote com mais de um erro"},
+        {"icone": "🧹", "rotulo": "Saneados", "valor": valores["Saneados"],
+         "contexto": f"{len(dados) - completos} registro(s) com pendência",
+         "progresso": completos / len(dados) if len(dados) else 0},
+        {"icone": "⏱", "rotulo": "Mediana até detecção", "valor": valores["Mediana até detecção"],
+         "contexto": f"{p90}{len(tempos) / len(dados):.0%} com horário de montagem"
+         if len(dados) else ""},
+    ]), unsafe_allow_html=True)
 
 
 def _filtrar(usuario: Mapping[str, Any]) -> pd.DataFrame | None:
     hoje = date.today()
-    c1, c2, c3, c4 = st.columns([1.6, 1.6, 1, 1])
+    c1, c2, c3, c4 = st.columns([1.3, 2, 1, 1])
     periodo = c1.date_input(
-        "Período (lançamento FTQ)",
+        "Período", help="Data do lançamento no FTQ (detecção).",
         value=(hoje.replace(day=1) - timedelta(days=45), hoje),
         format="DD/MM/YYYY", key="ftq_periodo",
     )
@@ -94,7 +166,7 @@ def _filtrar(usuario: Mapping[str, Any]) -> pd.DataFrame | None:
         st.info("Nenhum registro de FTQ no período. Importe a exportação do sistema de teste.")
         return None
     produtos = c2.multiselect("Produto / linha", sorted(dados["produto"].unique()),
-                              key="ftq_produtos")
+                              key="ftq_produtos", placeholder="Todos os produtos")
     turno = c3.selectbox("Turno", ["Todos", *sorted(dados["turno"].unique())], key="ftq_turno")
     local = c4.selectbox("Local de detecção", ["Todos", *sorted(dados["local_deteccao"].unique())],
                          key="ftq_local")
@@ -104,64 +176,126 @@ def _filtrar(usuario: Mapping[str, Any]) -> pd.DataFrame | None:
         dados = dados[dados["turno"] == turno]
     if local != "Todos":
         dados = dados[dados["local_deteccao"] == local]
-    for coluna, (rotulo, valor) in zip(st.columns(5), indicadores(dados).items()):
-        coluna.metric(rotulo, valor)
-    st.caption("Sem a quantidade produzida não há FTQ % / PPM: os indicadores são contagens.")
+    dados = _aplicar_foco(dados)
+    if dados.empty:
+        st.info("Nenhum registro com esses filtros.")
+        return None
+    _kpis(dados)
     return dados
 
 
+def _barra_progresso(maximo: int, rotulo: str = "Defeitos", ajuda: str | None = None):
+    return st.column_config.ProgressColumn(rotulo, format="%d", min_value=0,
+                                           max_value=max(int(maximo), 1), help=ajuda)
+
+
 def _painel(dados: pd.DataFrame) -> None:
-    tendencia = tendencia_diaria(dados)
-    figura = px.bar(tendencia, x="Dia", y="Defeitos", color="turno", title="Defeitos por dia",
-                    color_discrete_sequence=["#e99a2b", "#4da3ff", "#95a5a6"])
-    figura.update_layout(height=320, margin=dict(l=10, r=10, t=50, b=10),
-                         legend_title_text="Turno", **_CORES)
-    st.plotly_chart(figura, width="stretch")
+    total = len(dados)
+    _grafico(figura_diaria(tendencia_diaria(dados)), "diario")
+    st.caption("💡 Clique numa barra de defeito, produto, posto ou conector para focar "
+               "nela em todas as abas.")
+    _grafico(figura_pareto(pareto(dados, "defeito", top=8), "defeito", total,
+                           "Pareto de defeitos (top 8)"), "pareto", "defeito", eixo="x")
     esquerda, direita = st.columns(2)
     with esquerda:
-        _barra(pareto(dados, "defeito"), "defeito", "Pareto de defeitos")
-        _barra(pareto(dados, "posto"), "posto", "Postos com mais defeitos")
+        _grafico(figura_barras(pareto(dados, "produto"), "produto", total,
+                               "Por produto / linha"), "produto", "produto")
+        _grafico(figura_barras(pareto(dados, "posto"), "posto", total,
+                               "Postos com mais defeitos"), "posto", "posto")
     with direita:
-        _barra(pareto(dados, "produto"), "produto", "Por produto / linha")
-        _barra(pareto(dados, "conector"), "conector", "Conectores com mais defeitos")
-    st.markdown("#### TOP 3 por produto")
-    for produto in pareto(dados, "produto", top=3)["produto"]:
-        grupo = dados[dados["produto"] == produto]
-        with st.expander(f"{produto} — {len(grupo)} defeito(s)"):
-            colunas = st.columns(3)
-            for coluna, campo, titulo in zip(colunas, ("defeito", "posto", "conector"),
-                                             ("Defeito", "Posto", "Conector")):
-                coluna.markdown(f"**{titulo}**")
-                coluna.dataframe(pareto(grupo, campo, top=3), hide_index=True, width="stretch")
+        _grafico(figura_barras(pareto(dados, "conector"), "conector", total,
+                               "Conectores com mais defeitos"), "conector", "conector")
+        st.markdown("##### TOP 3 por produto")
+        for produto in pareto(dados, "produto", top=3)["produto"]:
+            grupo = dados[dados["produto"] == produto]
+            with st.expander(f"{produto} — {len(grupo)} defeito(s)"):
+                for campo, titulo in (("defeito", "Defeito"), ("posto", "Posto"),
+                                      ("conector", "Conector")):
+                    tabela = pareto(grupo, campo, top=3).rename(columns={campo: titulo})
+                    st.dataframe(
+                        tabela, hide_index=True, width="stretch",
+                        column_config={
+                            "Defeitos": _barra_progresso(len(grupo)),
+                            "% acumulado": st.column_config.NumberColumn(format="%.1f%%"),
+                        },
+                    )
 
 
 def _engenharia(dados: pd.DataFrame) -> None:
-    st.markdown("#### Pontos do chicote com mais defeitos (conector × cavidade × circuito)")
-    st.dataframe(ranking_pontos(dados), hide_index=True, width="stretch")
-    st.markdown("#### Inversões recorrentes — candidatas a poka-yoke")
+    st.markdown("##### Pontos do chicote com mais defeitos (conector × cavidade × circuito)")
+    ranking = ranking_pontos(dados)
+    st.dataframe(ranking, hide_index=True, width="stretch",
+                 column_config={"Defeitos": _barra_progresso(
+                     ranking["Defeitos"].max() if not ranking.empty else 1)})
+    st.markdown("##### Inversões recorrentes — candidatas a poka-yoke")
     minimo = st.slider("Repetições mínimas do mesmo par", 2, 10, 2, key="ftq_inv_min")
     pares = pares_invertidos(dados, minimo)
     if pares.empty:
         st.info("Nenhum par de circuitos invertido se repetiu no período.")
     else:
-        st.dataframe(pares, hide_index=True, width="stretch")
+        st.dataframe(pares, hide_index=True, width="stretch",
+                     column_config={"Inversões": _barra_progresso(pares["Inversões"].max(),
+                                                                  "Inversões")})
         st.caption("Mesmo par trocado várias vezes, em postos ou operadores diferentes, "
                    "indica causa de produto/processo (ex.: conectores iguais, cores próximas).")
+
+
+_SURTO_CRITICO = 8
+
+
+def _nivel_surto(ocorrencias: int) -> str:
+    if ocorrencias >= _SURTO_CRITICO:
+        return "🔴 Crítico"
+    return "🟠 Atenção" if ocorrencias >= 3 else "🟡 Observar"
 
 
 def _radar(dados: pd.DataFrame) -> None:
     limite = st.slider("Ocorrências no mesmo dia e turno", 2, 10, 3, key="ftq_surto_lim")
     tabela = surtos(dados, limite)
     if tabela.empty:
-        st.success("Nenhum surto no período com esse limite.")
+        st.success("✅ Nenhum surto no período com esse limite.")
         return
-    st.warning(f"{len(tabela)} combinação(ões) de produto + posto + conector + defeito "
-               f"com {limite} ou mais ocorrências no mesmo dia/turno.")
-    st.dataframe(tabela, hide_index=True, width="stretch",
-                 column_config={"Primeira": st.column_config.DatetimeColumn(format="HH:mm"),
-                                "Última": st.column_config.DatetimeColumn(format="HH:mm")})
-    st.button("⚡ Gerar ação de contenção", disabled=True, key="ftq_contencao",
-              help="Disponível no próximo ciclo, com a central de ações (qa_acoes).")
+    criticos = int((tabela["Ocorrências"] >= _SURTO_CRITICO).sum())
+    esquerda, direita = st.columns(2)
+    esquerda.markdown(
+        f"<div class='ftq-nivel critico'><b>{criticos}</b>🔴 crítico(s) — "
+        f"{_SURTO_CRITICO} ou mais no mesmo dia/turno</div>", unsafe_allow_html=True)
+    direita.markdown(
+        f"<div class='ftq-nivel atencao'><b>{len(tabela) - criticos}</b>🟠 em atenção — "
+        f"de {limite} a {_SURTO_CRITICO - 1}</div>", unsafe_allow_html=True)
+    vista = tabela.assign(
+        Nível=tabela["Ocorrências"].map(_nivel_surto),
+        Dia=pd.to_datetime(tabela["Dia"]).dt.strftime("%d/%m"),
+        Janela=tabela["Primeira"].dt.strftime("%H:%M") + "–" + tabela["Última"].dt.strftime("%H:%M"),
+    )[["Nível", "Dia", "Turno", "Produto", "Posto", "Conector", "Defeito", "Ocorrências",
+       "Janela"]]
+    st.caption("Selecione uma linha para preparar a ação de contenção.")
+    evento = st.dataframe(
+        vista, hide_index=True, width="stretch", on_select="rerun",
+        selection_mode="single-row", key="ftq_surtos_tabela",
+        column_config={"Ocorrências": _barra_progresso(vista["Ocorrências"].max(),
+                                                       "Ocorrências"),
+                       "Janela": st.column_config.TextColumn(help="Primeira–última detecção")},
+    )
+    linhas = evento["selection"]["rows"] if evento else []
+    if linhas:
+        surto = vista.iloc[linhas[0]]
+        with st.container(border=True):
+            st.markdown(
+                f"**{surto['Nível']} · {surto['Produto']} · posto {surto['Posto']} · "
+                f"conector {surto['Conector']}**  \n{surto['Defeito']} — "
+                f"{surto['Ocorrências']} ocorrência(s) em {surto['Dia']} ({surto['Turno']}, "
+                f"{surto['Janela']})"
+            )
+            st.button("⚡ Gerar ação de contenção", disabled=True, key="ftq_contencao",
+                      help="Disponível com a central de ações (qa_acoes), próximo ciclo do FTQ.")
+
+
+_HIPOTESES = {
+    CLASSE_PROCESSO: "🔧 Processo / instrução",
+    CLASSE_TREINAMENTO: "🎓 Treinamento individual",
+    CLASSE_INCONCLUSIVO: "⚪ Inconclusivo",
+}
 
 
 def _processo_operador(dados: pd.DataFrame) -> None:
@@ -171,26 +305,55 @@ def _processo_operador(dados: pd.DataFrame) -> None:
         "treinamento. Sem a produção por pessoa há viés de exposição. Nomes visíveis "
         "só para ADMIN/QUALIDADE (LGPD)."
     )
-    minimo = st.slider("Erros mínimos no posto + conector", 3, 20, 5, key="ftq_po_min")
+    c1, c2 = st.columns([1, 2])
+    minimo = c1.slider("Erros mínimos no posto + conector", 3, 20, 5, key="ftq_po_min")
     tabela = processo_operador(dados, minimo)
     if tabela.empty:
         st.info("Nenhum posto + conector com erros suficientes para concluir.")
         return
-    st.dataframe(tabela, hide_index=True, width="stretch")
+    tabela = tabela.assign(
+        Hipótese=tabela["Hipótese"].map(_HIPOTESES).fillna(tabela["Hipótese"]),
+        **{"Maior concentração": tabela["Maior concentração"].str.rstrip("%").astype(int)},
+    )
+    contagem = tabela["Hipótese"].value_counts()
+    opcoes = [h for h in _HIPOTESES.values() if h in contagem]
+    escolha = c2.pills("Tipo de hipótese", opcoes, selection_mode="multi", default=opcoes,
+                       key="ftq_po_hipoteses",
+                       format_func=lambda h: f"{h} ({contagem.get(h, 0)})")
+    tabela = tabela[tabela["Hipótese"].isin(escolha or [])]
+    if tabela.empty:
+        st.info("Nenhuma linha com os tipos de hipótese escolhidos.")
+        return
+    st.dataframe(
+        tabela, hide_index=True, width="stretch",
+        column_config={
+            "Erros": _barra_progresso(tabela["Erros"].max(), "Erros"),
+            "Maior concentração": st.column_config.ProgressColumn(
+                "Maior concentração", format="%d%%", min_value=0, max_value=100,
+                help="Parcela dos erros do posto + conector feita pelo operador mais frequente."),
+        },
+    )
 
 
 def _tempo(dados: pd.DataFrame) -> None:
     tabela = tempo_deteccao(dados)
     st.caption("Tempo entre a montagem (OCORRIDO) e a captura no teste (LANÇAMENTO FTQ). "
-               "Mediana e p90; registros sem OCORRIDO ou com tempo negativo ficam de fora.")
-    st.dataframe(tabela, hide_index=True, width="stretch")
-    validos = dados.dropna(subset=["tempo_deteccao_minutos"])
-    if not validos.empty:
-        figura = px.box(validos.assign(Horas=validos["tempo_deteccao_minutos"] / 60),
-                        x="produto", y="Horas", color="turno", points=False,
-                        title="Distribuição do tempo até detecção")
-        figura.update_layout(height=380, xaxis_title=None, legend_title_text="Turno", **_CORES)
-        st.plotly_chart(figura, width="stretch")
+               "Mediana e P90 resistem a extremos; registros sem OCORRIDO ou com tempo "
+               "negativo ficam de fora.")
+    if tabela["Mediana (h)"].notna().any():
+        _grafico(figura_lollipop(tabela), "lollipop")
+    else:
+        st.info("Nenhum registro com horário de montagem (OCORRIDO) no período.")
+    base = st.radio("Mapa de calor pelo horário de", ["Montagem (OCORRIDO)",
+                                                       "Detecção (LANÇAMENTO FTQ)"],
+                    horizontal=True, key="ftq_calor_base")
+    coluna = "data_ocorrencia" if base.startswith("Montagem") else "data_deteccao"
+    momentos = dados[coluna] if coluna in dados.columns else pd.Series(dtype="datetime64[ns]")
+    if momentos.notna().any():
+        _grafico(figura_calor(momentos, "Quando os defeitos acontecem — dia × hora"), "calor")
+        st.caption("Turnos: 1º 05:30–15:18 · 2º a partir das 15:18.")
+    with st.expander("Ver tabela por produto e turno"):
+        st.dataframe(tabela, hide_index=True, width="stretch")
 
 
 def _registros(dados: pd.DataFrame) -> None:
@@ -199,7 +362,9 @@ def _registros(dados: pd.DataFrame) -> None:
         "conector", "cav1_numero", "cav1_circuitos", "cav2_numero", "cav2_circuitos",
         "operador", "tempo_deteccao_minutos", "status_saneamento",
     ) if c in dados.columns]
-    st.dataframe(dados[colunas], hide_index=True, width="stretch")
+    st.dataframe(dados[colunas], hide_index=True, width="stretch",
+                 column_config={"data_deteccao": st.column_config.DatetimeColumn(
+                     "Detecção", format="DD/MM/YYYY HH:mm")})
     st.download_button("⬇️ Exportar (CSV)",
                        dados[colunas].to_csv(index=False, sep=";").encode("utf-8-sig"),
                        file_name="ftq.csv", mime="text/csv", key="ftq_exportar")
@@ -423,6 +588,7 @@ def render_ftq(usuario: Mapping[str, Any]) -> None:
     if not tem_permissao(usuario, "ftq.ver"):
         st.error("Seu perfil não tem acesso ao FTQ.")
         return
+    st.markdown(CSS, unsafe_allow_html=True)
     mensagem = st.session_state.pop("ftq_mensagem", None)
     if mensagem:
         st.success(mensagem)
