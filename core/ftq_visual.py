@@ -59,8 +59,42 @@ section[data-testid="stMain"] .block-container { padding-top: 3.4rem !important;
 .ftq-nivel.atencao { background: rgba(251, 179, 21, .10); border-color: rgba(251, 179, 21, .5); }
 @keyframes ftq-pulso { 50% { box-shadow: 0 0 0 4px rgba(220, 60, 61, .18); } }
 @media (prefers-reduced-motion: reduce) { .ftq-nivel.critico { animation: none; } }
+
+/* Barra de abas (segmented control) no estilo dos cards */
+.st-key-ftq_secao [data-testid="stButtonGroup"] { width: 100%; }
+.st-key-ftq_secao div:has(> button[data-testid^="stBaseButton-segmented"]) {
+  display: flex; flex-wrap: wrap; gap: 4px; width: 100%;
+  background: rgba(12, 28, 47, .88); border: 1px solid rgba(233, 154, 43, .28);
+  border-radius: 12px; padding: 4px; }
+.st-key-ftq_secao button[data-testid^="stBaseButton-segmented"] {
+  border: none !important; border-radius: 9px !important; background: transparent !important;
+  color: #c9d3df !important; font-weight: 600; min-height: 38px; padding: 0 14px !important;
+  box-shadow: none !important; transition: background-color .15s ease, color .15s ease; }
+.st-key-ftq_secao button[data-testid^="stBaseButton-segmented"]:hover {
+  background: rgba(233, 154, 43, .12) !important; color: #ffffff !important; }
+.st-key-ftq_secao button[data-testid="stBaseButton-segmented_controlActive"] {
+  background: #e99a2b !important; color: #0c1c2f !important; }
+.st-key-ftq_secao button[data-testid^="stBaseButton-segmented"] p { color: inherit !important; }
+
+/* Transição: sem a tela "apagada" do Streamlit; seção nova entra com fade curto */
+.stElementContainer[data-stale="true"], [data-stale="true"] { opacity: 1 !important;
+  transition: none !important; }
+[class*="st-key-ftq_sec_"] { animation: ftq-entrada .15s ease-out; }
+@keyframes ftq-entrada { from { opacity: 0; transform: translateY(4px); }
+  to { opacity: 1; transform: none; } }
+@media (prefers-reduced-motion: reduce) { [class*="st-key-ftq_sec_"] { animation: none; } }
 </style>
 """
+
+
+def css_navegacao(primeira_de_gestao: int) -> str:
+    """Empurra as abas de gestão (Saneamento/Importar) para a direita, com
+    um divisor, a partir da posição ``primeira_de_gestao`` (1 = primeira)."""
+    seletor = (".st-key-ftq_secao button[data-testid^=\"stBaseButton-segmented\"]"
+               f":nth-of-type({int(primeira_de_gestao)})")
+    return (f"<style>{seletor} {{ margin-left: auto; position: relative; }}"
+            f"{seletor}::before {{ content: ''; position: absolute; left: -6px; top: 8px; "
+            "bottom: 8px; border-left: 1px solid rgba(233, 154, 43, .35); }}</style>")
 
 
 def numero_br(valor: float, casas: int = 1) -> str:
@@ -251,6 +285,6 @@ def figura_calor(momentos: pd.Series, titulo: str) -> go.Figure:
 
 
 __all__ = [
-    "CONFIG", "CSS", "cartoes_html", "cores_turno", "figura_barras", "figura_calor",
+    "CONFIG", "CSS", "cartoes_html", "cores_turno", "css_navegacao", "figura_barras", "figura_calor",
     "figura_diaria", "figura_lollipop", "figura_pareto", "numero_br",
 ]

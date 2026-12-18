@@ -10,6 +10,7 @@ from typing import Any, Mapping
 import pandas as pd
 import streamlit as st
 from sqlalchemy.exc import SQLAlchemyError
+from streamlit.errors import StreamlitAPIException
 
 from core.auth import tem_permissao
 from core.ftq_analise import (
@@ -29,6 +30,7 @@ from core.ftq_visual import (
     CONFIG,
     CSS,
     cartoes_html,
+    css_navegacao,
     figura_barras,
     figura_calor,
     figura_diaria,
@@ -56,6 +58,7 @@ from database.ftq_store import (
     planejar_importacao,
     registrar_alias,
 )
+from database.engine import url_configurada
 from database.master_data import CATEGORIAS_6M, CRITICIDADES_DEFEITO, opcoes_referencia
 
 
@@ -66,6 +69,25 @@ _ERROS = (SQLAlchemyError, ValueError, PermissionError)
 
 def _erro(contexto: str, mensagem: str, erro: Exception) -> None:
     exibir_erro_operacao(logger, contexto, mensagem, erro)
+
+
+@st.cache_data(ttl=300, max_entries=20, show_spinner=False)
+def _registros_em_cache(database_url: str, email: str, inicio: datetime,
+                        fim: datetime) -> pd.DataFrame:
+    """Registros em memória por banco + usuário + período: trocar de aba ou de
+    filtro não volta ao banco. Limpo ao importar ou sanear. A chave inclui o
+    usuário, então a regra LGPD (coluna de operador) continua por perfil."""
+    return carregar_registros(email, database_url, inicio=inicio, fim=fim)
+
+
+def _recarregar(invalidar: bool = False) -> None:
+    """Roda de novo só o FTQ; ``invalidar`` descarta os registros em cache."""
+    if invalidar:
+        _registros_em_cache.clear()
+    try:
+        st.rerun(scope="fragment")
+    except StreamlitAPIException:  # a execução atual foi do app inteiro
+        st.rerun()
 
 
 # ---------------------------------------------------------------------------
@@ -92,7 +114,7 @@ def _grafico(figura, nome: str, campo: str | None = None, eixo: str = "y") -> No
     if valor is not None:
         st.session_state["ftq_foco"] = (campo, str(valor))
         st.session_state["ftq_foco_versao"] = versao + 1
-        st.rerun()
+        _recarregar()
 
 
 def _aplicar_foco(dados: pd.DataFrame) -> pd.DataFrame:
@@ -109,7 +131,7 @@ def _aplicar_foco(dados: pd.DataFrame) -> pd.DataFrame:
     if direita.button("✕ Limpar foco", key="ftq_foco_limpar", width="stretch"):
         st.session_state.pop("ftq_foco", None)
         st.session_state["ftq_foco_versao"] = st.session_state.get("ftq_foco_versao", 0) + 1
-        st.rerun()
+        _recarregar()
     return dados[dados[campo].astype(str) == valor]
 
 
@@ -154,10 +176,10 @@ def _filtrar(usuario: Mapping[str, Any]) -> pd.DataFrame | None:
         return None
     inicio, fim = periodo
     try:
-        dados = carregar_registros(
-            usuario["email"],
-            inicio=datetime.combine(inicio, datetime.min.time()),
-            fim=datetime.combine(fim + timedelta(days=1), datetime.min.time()),
+        dados = _registros_em_cache(
+            url_configurada(), usuario["email"],
+            datetime.combine(inicio, datetime.min.time()),
+            datetime.combine(fim + timedelta(days=1), datetime.min.time()),
         )
     except _ERROS as erro:
         _erro("Falha ao carregar FTQ.", "Não foi possível carregar os registros de FTQ", erro)
@@ -410,7 +432,7 @@ def _saneamento(usuario: Mapping[str, Any]) -> None:
             _erro("Falha no saneamento.", "Não foi possível salvar", erro)
         else:
             st.session_state["ftq_mensagem"] = f"'{texto}' ligado: {mudaram} registro(s) atualizados."
-            st.rerun()
+            _recarregar(invalidar=True)
 
     if tipo == PENDENCIA_PRODUTO:
         produtos = opcoes_referencia("produtos", email)
@@ -436,7 +458,7 @@ def _saneamento(usuario: Mapping[str, Any]) -> None:
                 else:
                     st.session_state["ftq_mensagem"] = (
                         f"Defeito '{texto}' criado: {mudaram} registro(s) atualizados.")
-                    st.rerun()
+                    _recarregar(invalidar=True)
         elif defeitos:
             alvo = st.selectbox("Defeito", list(defeitos), format_func=defeitos.__getitem__,
                                 key=f"ftq_san_def_alvo_{texto}")
@@ -505,7 +527,7 @@ def _ignorar(tipo: str, texto: str, email: str) -> None:
             st.session_state["ftq_mensagem"] = (
                 f"'{texto}' marcado como não identificável: {mudaram} registro(s) saíram "
                 "das pendências.")
-            st.rerun()
+            _recarregar(invalidar=True)
 
 
 def _ignorados(email: str) -> None:
@@ -532,7 +554,7 @@ def _ignorados(email: str) -> None:
             else:
                 st.session_state["ftq_mensagem"] = (
                     f"'{texto}' volta a ser cobrado: {mudaram} registro(s) reavaliados.")
-                st.rerun()
+                _recarregar(invalidar=True)
 
 
 def _importar(usuario: Mapping[str, Any]) -> None:
@@ -576,7 +598,7 @@ def _importar(usuario: Mapping[str, Any]) -> None:
         st.session_state["ftq_mensagem"] = (
             f"{resultado['registros']} registro(s) importados; "
             f"{resultado['postos_criados']} posto(s) criados no cadastro.")
-        st.rerun()
+        _recarregar(invalidar=True)
 
 
 # ---------------------------------------------------------------------------
@@ -584,38 +606,68 @@ def _importar(usuario: Mapping[str, Any]) -> None:
 # ---------------------------------------------------------------------------
 
 
+SECAO_SANEAMENTO = "🧹 Saneamento"
+SECAO_IMPORTAR = "📥 Importar"
+_ANALISES = {
+    "📊 Painel": _painel, "🔧 Engenharia": _engenharia, "🚨 Radar de surtos": _radar,
+    "👥 Processo × Operador": _processo_operador, "⏱ Tempo até detecção": _tempo,
+    "📄 Registros": _registros,
+}
+
+
+def secoes_ftq(usuario: Mapping[str, Any]) -> list[str]:
+    secoes = [s for s in _ANALISES
+              if s != "👥 Processo × Operador" or tem_permissao(usuario, PERMISSAO_OPERADOR)]
+    if tem_permissao(usuario, PERMISSAO_SANEAR):
+        secoes.append(SECAO_SANEAMENTO)
+    if tem_permissao(usuario, PERMISSAO_IMPORTAR):
+        secoes.append(SECAO_IMPORTAR)
+    return secoes
+
+
+def _navegacao(secoes: list[str]) -> str:
+    """Barra de abas. Clicar de novo na aba ativa não a desmarca."""
+    if st.session_state.get("ftq_secao") not in secoes:
+        ultima = st.session_state.get("_ftq_secao_ultima")
+        st.session_state["ftq_secao"] = ultima if ultima in secoes else secoes[0]
+    analises = sum(1 for s in secoes if s in _ANALISES)
+    if analises < len(secoes):  # empurra Saneamento/Importar para a direita
+        st.markdown(css_navegacao(analises + 1), unsafe_allow_html=True)
+    secao = st.segmented_control("Seção", secoes, key="ftq_secao",
+                                 label_visibility="collapsed")
+    secao = secao or st.session_state.get("_ftq_secao_ultima") or secoes[0]
+    st.session_state["_ftq_secao_ultima"] = secao
+    return secao
+
+
+@st.fragment
+def _conteudo(usuario: Mapping[str, Any]) -> None:
+    """Só o FTQ roda de novo ao trocar de aba ou filtro (não o app inteiro)."""
+    mensagem = st.session_state.pop("ftq_mensagem", None)
+    if mensagem:
+        st.success(mensagem)
+    secoes = secoes_ftq(usuario)
+    secao = _navegacao(secoes)
+    # Chave nova por aba → o conteúdo entra com um fade curto.
+    with st.container(key=f"ftq_sec_{secoes.index(secao)}"):
+        if secao == SECAO_SANEAMENTO:
+            _saneamento(usuario)
+            return
+        if secao == SECAO_IMPORTAR:
+            _importar(usuario)
+            return
+        dados = _filtrar(usuario)
+        if dados is None or dados.empty:
+            return
+        _ANALISES[secao](dados)
+
+
 def render_ftq(usuario: Mapping[str, Any]) -> None:
     if not tem_permissao(usuario, "ftq.ver"):
         st.error("Seu perfil não tem acesso ao FTQ.")
         return
     st.markdown(CSS, unsafe_allow_html=True)
-    mensagem = st.session_state.pop("ftq_mensagem", None)
-    if mensagem:
-        st.success(mensagem)
-    secoes = ["📊 Painel", "🔧 Engenharia", "🚨 Radar de surtos", "⏱ Tempo até detecção",
-              "📄 Registros"]
-    if tem_permissao(usuario, PERMISSAO_OPERADOR):
-        secoes.insert(3, "👥 Processo × Operador")
-    if tem_permissao(usuario, PERMISSAO_SANEAR):
-        secoes.append("🧹 Saneamento")
-    if tem_permissao(usuario, PERMISSAO_IMPORTAR):
-        secoes.append("📥 Importar")
-    secao = st.radio("Seção", secoes, horizontal=True, key="ftq_secao",
-                     label_visibility="collapsed")
-    if secao == "🧹 Saneamento":
-        _saneamento(usuario)
-        return
-    if secao == "📥 Importar":
-        _importar(usuario)
-        return
-    dados = _filtrar(usuario)
-    if dados is None or dados.empty:
-        return
-    {
-        "📊 Painel": _painel, "🔧 Engenharia": _engenharia, "🚨 Radar de surtos": _radar,
-        "👥 Processo × Operador": _processo_operador, "⏱ Tempo até detecção": _tempo,
-        "📄 Registros": _registros,
-    }[secao](dados)
+    _conteudo(usuario)
 
 
-__all__ = ["PAINEL_FTQ", "render_ftq"]
+__all__ = ["PAINEL_FTQ", "render_ftq", "secoes_ftq"]

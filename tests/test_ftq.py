@@ -321,14 +321,25 @@ class ImportacaoFTQTests(unittest.TestCase):
         app = AppTest.from_function(_tela, args=(QUALIDADE, "QUALIDADE"), default_timeout=30)
         app.run()
         self.assertFalse(app.exception, app.exception)
-        secoes = app.radio(key="ftq_secao").options
+        from core.ftq import secoes_ftq
+
+        def abrir(secao):
+            app.session_state["ftq_secao"] = secao
+            app.run()
+
+        secoes = secoes_ftq({"email": QUALIDADE, "perfil": "QUALIDADE"})
         self.assertIn("👥 Processo × Operador", secoes)
         self.assertIn("🧹 Saneamento", secoes)
+        self.assertEqual(app.session_state["ftq_secao"], "📊 Painel")
         for secao in secoes:
-            app.radio(key="ftq_secao").set_value(secao).run()
+            abrir(secao)
             self.assertFalse(app.exception, f"{secao}: {app.exception}")
+            self.assertEqual(app.session_state["_ftq_secao_ultima"], secao)
+        # Clicar de novo na aba ativa (desmarca) mantém a aba.
+        abrir(None)
+        self.assertEqual(app.session_state["ftq_secao"], secoes[-1])
         # Foco (drill-down) vale para as abas e pode ser limpo.
-        app.radio(key="ftq_secao").set_value("📊 Painel").run()
+        abrir("📊 Painel")
         app.session_state["ftq_foco"] = ("posto", "L_POSTO_09")
         app.run()
         self.assertFalse(app.exception, app.exception)
@@ -336,7 +347,7 @@ class ImportacaoFTQTests(unittest.TestCase):
         next(b for b in app.button if b.key == "ftq_foco_limpar").click().run()
         self.assertNotIn("ftq_foco", app.session_state)
         # Saneamento de operador sem candidato: busca livre e "não identificável".
-        app.radio(key="ftq_secao").set_value("🧹 Saneamento").run()
+        abrir("🧹 Saneamento")
         escolha = next(o for o in app.selectbox(key="ftq_san_escolha").options
                        if o.startswith("operador · JOSEANE"))
         app.selectbox(key="ftq_san_escolha").set_value(escolha).run()
@@ -349,8 +360,13 @@ class ImportacaoFTQTests(unittest.TestCase):
         leitor = AppTest.from_function(_tela, args=(LEITOR, "LEITOR"), default_timeout=30)
         leitor.run()
         self.assertFalse(leitor.exception, leitor.exception)
-        self.assertNotIn("👥 Processo × Operador", leitor.radio(key="ftq_secao").options)
-        self.assertNotIn("🧹 Saneamento", leitor.radio(key="ftq_secao").options)
+        secoes_leitor = secoes_ftq({"email": LEITOR, "perfil": "LEITOR"})
+        self.assertNotIn("👥 Processo × Operador", secoes_leitor)
+        self.assertNotIn("🧹 Saneamento", secoes_leitor)
+        # Aba sem permissão guardada na sessão cai na primeira permitida.
+        leitor.session_state["ftq_secao"] = "🧹 Saneamento"
+        leitor.run()
+        self.assertEqual(leitor.session_state["ftq_secao"], "📊 Painel")
 
 
 if __name__ == "__main__":
