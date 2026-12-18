@@ -743,6 +743,49 @@ class CalibrationStoreTests(unittest.TestCase):
         self.assertEqual(persisted.loc[0, "Status Calibração"], "A VENCER")
         self.assertEqual(persisted.loc[0, "Fabricante"], "Não Definido")
 
+    def test_screens_render_every_section_and_cache_follows_writes(self):
+        from streamlit.testing.v1 import AppTest
+
+        from core.calibration_management import (
+            SECAO_AUDITORIA,
+            SECAO_CERTIFICADOS,
+            SECAO_IMPORTAR,
+            secoes_calibracao,
+        )
+        from database.calibration_store import versao_dados_calibracao
+
+        antes = versao_dados_calibracao()
+        importar_equipamentos(dataframe_equipamentos(), "admin@example.com")
+        salvar_analise_certificado(
+            "c.pdf", b"%PDF-1.4 tela",
+            {"Arquivo": "c.pdf", "Resultado": "Reprovado — fora", "Critério aplicado": "x"},
+            pd.DataFrame([{"Correção": 0.1}]), "admin@example.com",
+        )
+        self.assertNotEqual(versao_dados_calibracao(), antes)
+
+        def tela(perfil):
+            from core.calibration_management import render_gestao_calibracao
+
+            render_gestao_calibracao({"email": "admin@example.com", "perfil": perfil})
+
+        admin = {"email": "admin@example.com", "perfil": "ADMIN"}
+        secoes = secoes_calibracao(admin)
+        for gestao in (SECAO_IMPORTAR, SECAO_AUDITORIA, SECAO_CERTIFICADOS):
+            self.assertIn(gestao, secoes)
+        app = AppTest.from_function(tela, args=("ADMIN",), default_timeout=60)
+        for secao in secoes:
+            app.session_state["qmax_abas_calibracao"] = secao
+            app.run()
+            self.assertFalse(app.exception, f"{secao}: {app.exception}")
+        # Certificados: selecionar a linha libera o download do PDF.
+        app.session_state["qmax_abas_calibracao"] = SECAO_CERTIFICADOS
+        app.run()
+        self.assertIn("Reprovados", " ".join(m.value for m in app.markdown))
+
+        leitor = secoes_calibracao({"email": "x", "perfil": "LEITOR"})
+        self.assertNotIn(SECAO_IMPORTAR, leitor)
+        self.assertNotIn(SECAO_AUDITORIA, leitor)
+
 
 if __name__ == "__main__":
     unittest.main()

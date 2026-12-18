@@ -18,6 +18,7 @@ from sqlalchemy import (
     String,
     Table,
     Text,
+    func,
     insert,
     select,
     update,
@@ -473,6 +474,24 @@ def carregar_equipamentos(usuario: str) -> pd.DataFrame:
     return registros
 
 
+def versao_dados_calibracao() -> tuple:
+    """Assinatura barata dos dados de calibração para invalidar caches de
+    tela: muda a cada importação/alteração de equipamento ou certificado."""
+    inicializar_banco()
+    with obter_engine().connect() as conexao:
+        return tuple(
+            conexao.execute(
+                select(
+                    select(func.count()).select_from(equipamentos).scalar_subquery(),
+                    select(func.max(equipamentos.c.atualizado_em)).scalar_subquery(),
+                    select(func.count()).select_from(certificados).scalar_subquery(),
+                    select(func.max(certificados.c.id)).scalar_subquery(),
+                    select(func.max(certificados.c.criado_em)).scalar_subquery(),
+                )
+            ).one()
+        )
+
+
 def resumir_equipamentos() -> tuple[int, int]:
     inicializar_banco()
     with obter_engine().connect() as conexao:
@@ -702,4 +721,5 @@ __all__ = [
     "registrar_evento",
     "resumir_equipamentos",
     "salvar_analise_certificado",
+    "versao_dados_calibracao",
 ]

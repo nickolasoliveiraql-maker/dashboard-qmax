@@ -11,8 +11,6 @@ from typing import Any, Iterable
 
 import openpyxl
 import pandas as pd
-import plotly.express as px
-import plotly.graph_objects as go
 import streamlit as st
 from openpyxl.utils.datetime import from_excel
 from pypdf import PdfWriter
@@ -36,8 +34,20 @@ from core.pagination import (
     separar_pagina,
 )
 from core.auth import PAPEIS_AUDITORIA, tem_permissao
+from core.calibracao_visual import (
+    CATEGORIAS_CERTIFICADO,
+    ICONES_CERTIFICADO,
+    MESES_FUTUROS,
+    MESES_PASSADOS,
+    figura_certificados_mes,
+    figura_contagem,
+    figura_vencimentos,
+    resumo_certificados,
+)
 from core.text_utils import normalizar_codigo
+from core.ui_kit import CONFIG_PLOTLY, area_secao, barra_abas, kpis, numero_br
 from database.calibration_store import (
+    carregar_analise_certificado,
     carregar_auditoria_alteracoes,
     carregar_auditoria_eventos,
     carregar_equipamentos,
@@ -45,7 +55,10 @@ from database.calibration_store import (
     exportar_dataframe_csv,
     exportar_dataframe_excel,
     importar_equipamentos,
+    listar_analises_certificados,
+    versao_dados_calibracao,
 )
+from database.engine import url_configurada
 
 
 logger = logging.getLogger(__name__)
@@ -460,69 +473,11 @@ def _top_contagens(dataframe: pd.DataFrame, coluna: str, top: int = 10) -> pd.Da
     return contagens.sort_values("Quantidade", ascending=True)
 
 
-def _figura_barras_categoricas(dataframe: pd.DataFrame, coluna: str) -> go.Figure:
-    figura = px.bar(
-        dataframe,
-        x="Quantidade",
-        y=coluna,
-        color=coluna,
-        orientation="h",
-        color_discrete_sequence=PALETA_GRAFICOS_CALIBRACAO,
-    )
-    figura.update_layout(
-        showlegend=False,
-        paper_bgcolor="rgba(0,0,0,0)",
-        plot_bgcolor="rgba(0,0,0,0)",
-        font_color="#f7f9fc",
-        margin=dict(l=20, r=20, t=20, b=20),
-    )
-    return figura
-
-
-def _figura_vencimentos_mensais(dataframe: pd.DataFrame) -> go.Figure:
-    vencimentos = dataframe.loc[
-        dataframe["Próxima Calibração"].notna(),
-        ["Próxima Calibração", "Status Calibração"],
-    ].copy()
-    vencimentos["Mês"] = (
-        vencimentos["Próxima Calibração"].dt.to_period("M").dt.to_timestamp()
-    )
-    mensal = (
-        vencimentos.groupby(["Mês", "Status Calibração"])
-        .size()
-        .rename("Equipamentos")
-        .reset_index()
-        .sort_values("Mês")
-    )
-    figura = px.line(
-        mensal,
-        x="Mês",
-        y="Equipamentos",
-        color="Status Calibração",
-        markers=True,
-        category_orders={"Status Calibração": list(STATUS_CALIBRACAO)},
-        color_discrete_map=CORES_STATUS_CALIBRACAO,
-    )
-    figura.update_layout(
-        paper_bgcolor="rgba(0,0,0,0)",
-        plot_bgcolor="rgba(0,0,0,0)",
-        font_color="#f7f9fc",
-        hovermode="x unified",
-        xaxis_title="Mês da próxima calibração",
-        yaxis_title="Quantidade de equipamentos",
-        legend_title_text="Status",
-    )
-    return figura
-
-
-def _exibir_kpi(coluna: Any, titulo: str, valor: Any, ajuda: str | None = None) -> None:
-    coluna.metric(titulo, valor, help=ajuda)
-
-
-def gerar_dashboard_calibracao(dataframe: pd.DataFrame) -> None:
+def gerar_dashboard_calibracao(dataframe: pd.DataFrame, hoje: date | None = None) -> None:
     if dataframe.empty:
         st.info("A aba CAL não contém equipamentos para apresentar.")
         return
+    hoje = hoje or date.today()
 
     ativo = _equipamentos_ativos(dataframe)
     total_ativos = int(ativo.sum())
@@ -533,11 +488,11 @@ def gerar_dashboard_calibracao(dataframe: pd.DataFrame) -> None:
         .eq("RETIRADO DE USO")
         .sum()
     )
-    vencidos = dataframe["Status Calibração"].eq("VENCIDO")
-    a_vencer = dataframe["Status Calibração"].eq("A VENCER")
+    vencidos = int(dataframe["Status Calibração"].eq("VENCIDO").sum())
+    a_vencer = int(dataframe["Status Calibração"].eq("A VENCER").sum())
     no_prazo = dataframe["Status Calibração"].eq("NO PRAZO")
     equipamentos_ok = int((ativo & no_prazo).sum())
-    conformidade = equipamentos_ok / total_ativos * 100 if total_ativos else 0.0
+    conformidade = equipamentos_ok / total_ativos if total_ativos else 0.0
     fabricantes_indefinidos = int(
         dataframe["Fabricante"].astype(str).eq("Não Definido").sum()
     )
@@ -548,53 +503,64 @@ def gerar_dashboard_calibracao(dataframe: pd.DataFrame) -> None:
     )
     duplicados = int(duplicados_mask.sum())
 
-    kpis = st.columns(6)
-    _exibir_kpi(kpis[0], "Total Equipamentos", len(dataframe))
-    _exibir_kpi(kpis[1], "No Prazo", int(no_prazo.sum()))
-    _exibir_kpi(kpis[2], "A Vencer (30 dias)", int(a_vencer.sum()))
-    _exibir_kpi(kpis[3], "Vencidos", int(vencidos.sum()))
-    _exibir_kpi(kpis[4], "Retirados de Uso", retirados)
-    _exibir_kpi(kpis[5], "Conformidade", f"{conformidade:.1f}%")
+    kpis([
+        {"icone": "📏", "rotulo": "Equipamentos", "valor": len(dataframe),
+         "contexto": f"{total_ativos} ativos"},
+        {"icone": "🟢", "rotulo": "No prazo", "valor": int(no_prazo.sum()),
+         "contexto": "calibração em dia", "tom": "bom"},
+        {"icone": "🟡", "rotulo": "A vencer (30 dias)", "valor": a_vencer,
+         "contexto": "programar calibração", "tom": "atencao" if a_vencer else None},
+        {"icone": "🔴", "rotulo": "Vencidos", "valor": vencidos,
+         "contexto": "fora da validade", "tom": "alerta" if vencidos else "bom"},
+        {"icone": "✅", "rotulo": "Conformidade",
+         "valor": f"{numero_br(conformidade * 100)}%",
+         "contexto": f"{equipamentos_ok} de {total_ativos} ativos no prazo",
+         "progresso": conformidade,
+         "tom": "bom" if conformidade >= 0.9 else "atencao" if conformidade >= 0.75 else "alerta",
+         "dica": "Equipamentos ativos com calibração no prazo ÷ equipamentos ativos."},
+        {"icone": "📦", "rotulo": "Retirados de uso", "valor": retirados,
+         "contexto": "fora da conta de conformidade"},
+    ])
+    if sem_data or duplicados or fabricantes_indefinidos:
+        st.markdown("##### 🧹 Qualidade do cadastro")
+        kpis([
+            {"icone": "📅", "rotulo": "Sem próxima calibração", "valor": sem_data,
+             "contexto": "sem data de vencimento", "tom": "atencao" if sem_data else None},
+            {"icone": "👯", "rotulo": "Equipamentos duplicados", "valor": duplicados,
+             "contexto": "mesmo número em mais de uma linha",
+             "tom": "atencao" if duplicados else None},
+            {"icone": "🏷️", "rotulo": "Fabricante não definido",
+             "valor": fabricantes_indefinidos, "contexto": "completar na planilha CAL",
+             "tom": "atencao" if fabricantes_indefinidos else None},
+        ])
 
-    extras = st.columns(3)
-    _exibir_kpi(extras[0], "Fabricantes Não Definidos", fabricantes_indefinidos)
-    _exibir_kpi(extras[1], "Sem Próxima Calibração", sem_data)
-    _exibir_kpi(extras[2], "Equipamentos Duplicados", duplicados)
-
-    setor, fabricante = st.columns(2)
-    por_setor = _top_contagens(dataframe, "Setor", 20)
-    por_fabricante = _top_contagens(dataframe, "Fabricante", 20)
-    setor.write("Equipamentos por Setor")
-    setor.plotly_chart(
-        _figura_barras_categoricas(por_setor, "Setor"),
-        use_container_width=True,
-    )
-    fabricante.write("Equipamentos por Fabricante")
-    fabricante.plotly_chart(
-        _figura_barras_categoricas(por_fabricante, "Fabricante"),
-        use_container_width=True,
-    )
-
-    vencimentos = dataframe.loc[dataframe["Próxima Calibração"].notna()]
-    if vencimentos.empty:
-        st.info("Não há datas de calibração disponíveis para o gráfico mensal.")
+    if dataframe["Próxima Calibração"].notna().any():
+        figura, fora = figura_vencimentos(dataframe, hoje)
+        st.plotly_chart(figura, width="stretch", config=CONFIG_PLOTLY)
+        if fora:
+            st.caption(
+                f"{fora} equipamento(s) com vencimento fora da janela exibida "
+                f"({MESES_PASSADOS} meses atrás a {MESES_FUTUROS} à frente)."
+            )
     else:
-        st.subheader("Vencimentos por Mês")
-        st.plotly_chart(
-            _figura_vencimentos_mensais(dataframe),
-            use_container_width=True,
-        )
+        st.info("Não há datas de calibração disponíveis para o gráfico mensal.")
 
-    extra_esquerda, extra_direita = st.columns(2)
-    extra_esquerda.subheader("Top 10 Equipamentos por Tipo")
-    extra_esquerda.plotly_chart(
-        _figura_barras_categoricas(_top_contagens(dataframe, "Descrição"), "Descrição"),
-        use_container_width=True,
+    total = len(dataframe)
+    setor, fabricante, tipo = st.columns(3)
+    setor.plotly_chart(
+        figura_contagem(_top_contagens(dataframe, "Setor", 12), "Setor",
+                        "Equipamentos por setor", total),
+        width="stretch", config=CONFIG_PLOTLY,
     )
-    extra_direita.subheader("Top 10 Setores com mais Equipamentos")
-    extra_direita.plotly_chart(
-        _figura_barras_categoricas(_top_contagens(dataframe, "Setor"), "Setor"),
-        use_container_width=True,
+    fabricante.plotly_chart(
+        figura_contagem(_top_contagens(dataframe, "Fabricante", 12), "Fabricante",
+                        "Equipamentos por fabricante", total),
+        width="stretch", config=CONFIG_PLOTLY,
+    )
+    tipo.plotly_chart(
+        figura_contagem(_top_contagens(dataframe, "Descrição", 12), "Descrição",
+                        "Tipos de equipamento (top 12)", total),
+        width="stretch", config=CONFIG_PLOTLY,
     )
 
 
@@ -757,39 +723,55 @@ def _pdf_calibracao(dataframe: pd.DataFrame) -> bytes:
     return buffer.getvalue()
 
 
+CATEGORIAS_ALERTA = ("🔴 Vencidos", "🟡 Próximos 30 dias", "🔵 Próximos 60 dias")
+COLUNAS_ALERTA = ("Nº Equipamento", "Descrição", "Setor", "Local de Uso", "Fabricante",
+                  "Próxima Calibração", "Dias Restantes")
+
+
+def _mascaras_alerta(dataframe: pd.DataFrame) -> dict[str, pd.Series]:
+    dias = dataframe["Dias Restantes"]
+    return {
+        CATEGORIAS_ALERTA[0]: dias.lt(0).fillna(False),
+        CATEGORIAS_ALERTA[1]: dias.between(0, 30, inclusive="both").fillna(False),
+        CATEGORIAS_ALERTA[2]: dias.between(31, 60, inclusive="both").fillna(False),
+    }
+
+
 def gerar_alertas_calibracao(dataframe: pd.DataFrame) -> None:
-    categorias = (
-        ("🔴 Vencidos", dataframe["Dias Restantes"].lt(0)),
-        (
-            "🟡 Próximos 30 dias",
-            dataframe["Dias Restantes"].between(0, 30, inclusive="both"),
-        ),
-        (
-            "🔵 Próximos 60 dias",
-            dataframe["Dias Restantes"].between(31, 60, inclusive="both"),
-        ),
-    )
-    for titulo, mascara in categorias:
-        grupo = dataframe.loc[mascara].sort_values(
-            "Próxima Calibração",
-            na_position="last",
-        )
-        st.subheader(f"{titulo} — {len(grupo)} equipamento(s)")
+    mascaras = _mascaras_alerta(dataframe)
+    contagens = {titulo: int(mascara.sum()) for titulo, mascara in mascaras.items()}
+    kpis([
+        {"icone": "🔴", "rotulo": "Vencidos", "valor": contagens[CATEGORIAS_ALERTA[0]],
+         "contexto": "calibrar com prioridade",
+         "tom": "alerta" if contagens[CATEGORIAS_ALERTA[0]] else "bom"},
+        {"icone": "🟡", "rotulo": "Próximos 30 dias", "valor": contagens[CATEGORIAS_ALERTA[1]],
+         "contexto": "programar agora",
+         "tom": "atencao" if contagens[CATEGORIAS_ALERTA[1]] else None},
+        {"icone": "🔵", "rotulo": "Próximos 60 dias", "valor": contagens[CATEGORIAS_ALERTA[2]],
+         "contexto": "planejar o mês seguinte"},
+    ])
+    titulo = barra_abas(list(CATEGORIAS_ALERTA), "cal_alertas")
+    grupo = dataframe.loc[mascaras[titulo]].sort_values("Próxima Calibração",
+                                                        na_position="last")
+    with area_secao("cal_alertas", titulo):
         if grupo.empty:
             st.success("Nenhum equipamento nesta categoria.")
-            continue
+            return
+        tabela = grupo.reindex(columns=COLUNAS_ALERTA)
         st.dataframe(
-            grupo.drop(columns=["Código Normalizado"], errors="ignore"),
+            tabela,
             hide_index=True,
-            use_container_width=True,
+            width="stretch",
+            column_config={
+                "Próxima Calibração": st.column_config.DateColumn(format="DD/MM/YYYY"),
+                "Dias Restantes": st.column_config.NumberColumn(
+                    "Dias", help="Negativo = dias de atraso.", format="%d dias"
+                ),
+            },
         )
         st.download_button(
             f"Exportar {titulo}",
-            exportar_excel_calibracao(
-                grupo,
-                "Alertas",
-                {"Categoria": titulo},
-            ),
+            exportar_excel_calibracao(grupo, "Alertas", {"Categoria": titulo}),
             file_name=f"alertas_{titulo.split()[-1].lower()}.xlsx",
             mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
             key=f"exportar_alerta_{titulo}",
@@ -844,7 +826,7 @@ def gerar_relatorio_calibracao(dataframe: pd.DataFrame) -> None:
         contexto_relatorio,
     )
     st.caption(f"Relatório pronto: {len(resultado)} registro(s).")
-    st.dataframe(resultado, hide_index=True, use_container_width=True)
+    st.dataframe(resultado, hide_index=True, width="stretch")
     downloads = st.columns(3)
     downloads[0].download_button(
         "Excel",
@@ -914,7 +896,7 @@ def _gerar_tela_equipamentos(
     st.dataframe(
         filtrado.drop(columns=["Código Normalizado"], errors="ignore"),
         hide_index=True,
-        use_container_width=True,
+        width="stretch",
     )
     st.download_button(
         "Exportar equipamentos para Excel",
@@ -954,8 +936,8 @@ def _gerar_tela_equipamentos(
     aba_dados, aba_historico = st.tabs(["Equipamento", "📜 Histórico"])
     with aba_dados:
         st.dataframe(
-            selecionado.T.rename(columns={selecionado.index[0]: "Valor"}),
-            use_container_width=True,
+            selecionado.T.rename(columns={selecionado.index[0]: "Valor"}).astype(str),
+            width="stretch",
         )
     with aba_historico:
         historico = carregar_historico_equipamento(
@@ -968,7 +950,7 @@ def _gerar_tela_equipamentos(
             st.dataframe(
                 _formatar_data_hora_local(historico, "Data"),
                 hide_index=True,
-                use_container_width=True,
+                width="stretch",
             )
 
 
@@ -1012,13 +994,8 @@ def _gerar_tela_auditoria(usuario: dict[str, Any]) -> None:
     if usuario["perfil"] not in PAPEIS_AUDITORIA:
         st.error("Seu perfil não tem permissão para acessar a auditoria.")
         return
-    st.subheader("📜 Auditoria de alterações")
-    tipo_auditoria = st.radio(
-        "Histórico",
-        ["Alterações por campo", "Eventos do sistema"],
-        horizontal=True,
-        key="tipo_auditoria_cal",
-    )
+    tipo_auditoria = barra_abas(["Alterações por campo", "Eventos do sistema"],
+                                "cal_auditoria")
     chave_paginacao = (
         "pagina_auditoria_cal_alteracoes"
         if tipo_auditoria == "Alterações por campo"
@@ -1104,7 +1081,7 @@ def _gerar_tela_auditoria(usuario: dict[str, Any]) -> None:
             st.dataframe(
                 alteracoes_exibicao,
                 hide_index=True,
-                use_container_width=True,
+                width="stretch",
             )
         exibir_controles_paginacao(chave_paginacao, tem_proxima)
         exportacoes = st.columns(2)
@@ -1171,7 +1148,7 @@ def _gerar_tela_auditoria(usuario: dict[str, Any]) -> None:
             st.dataframe(
                 eventos_exibicao,
                 hide_index=True,
-                use_container_width=True,
+                width="stretch",
             )
         exibir_controles_paginacao(chave_paginacao, tem_proxima)
         exportacoes = st.columns(2)
@@ -1207,98 +1184,206 @@ def gerar_relatorios(dataframe: pd.DataFrame) -> None:
     gerar_relatorio_calibracao(dataframe)
 
 
-def render_gestao_calibracao(usuario: dict[str, Any]) -> None:
-    st.markdown("## 📏 Gestão de Calibração")
-    arquivo = None
+SECAO_DASHBOARD = "📊 Dashboard"
+SECAO_EQUIPAMENTOS = "📏 Equipamentos"
+SECAO_ALERTAS = "🚨 Alertas"
+SECAO_CERTIFICADOS = "📄 Certificados"
+SECAO_RELATORIOS = "🧾 Relatórios"
+SECAO_IMPORTAR = "📥 Importar"
+SECAO_AUDITORIA = "📜 Auditoria"
+SECOES_COM_EQUIPAMENTOS = (SECAO_DASHBOARD, SECAO_EQUIPAMENTOS, SECAO_ALERTAS,
+                           SECAO_RELATORIOS)
+
+
+@st.cache_data(ttl=600, max_entries=8, show_spinner=False)
+def _equipamentos_em_cache(database_url: str, versao: tuple, email: str,
+                           hoje: date) -> pd.DataFrame:
+    # versao/hoje só entram na chave: mudam a cada importação e virada de dia.
+    return carregar_equipamentos(email)
+
+
+@st.cache_data(ttl=600, max_entries=8, show_spinner=False)
+def _certificados_em_cache(database_url: str, versao: tuple, email: str) -> pd.DataFrame:
+    return resumo_certificados(listar_analises_certificados(email, limite=1000))
+
+
+def _versao() -> tuple:
+    return versao_dados_calibracao()
+
+
+def secoes_calibracao(usuario: dict[str, Any]) -> list[str]:
+    secoes = [SECAO_DASHBOARD, SECAO_EQUIPAMENTOS, SECAO_ALERTAS]
+    if tem_permissao(usuario, "certificados.ver"):
+        secoes.append(SECAO_CERTIFICADOS)
+    secoes.append(SECAO_RELATORIOS)
     if tem_permissao(usuario, "calibracao.importar"):
-        arquivo = st.file_uploader(
-            "Importe a planilha Excel com a aba CAL",
-            type=["xlsx", "xlsm"],
-            max_upload_size=MAX_SPREADSHEET_FILE_MB,
-            key="arquivo_gestao_calibracao",
-        )
-    if arquivo is not None:
-        conteudo = arquivo.getvalue()
-        importacao_id = f"{arquivo.name}:{len(conteudo)}:{hashlib.sha256(conteudo).hexdigest()}"
-        if st.session_state.get("_importacao_calibracao_id") != importacao_id:
-            try:
-                resultado_importacao = importar_planilha_cal(
-                    conteudo,
-                    usuario["email"],
-                )
-            except ErroEstruturaCalibracao as erro:
-                logger.exception("Estrutura inválida ao importar calibração.")
-                st.error("A estrutura da aba CAL foi alterada.")
-                st.caption(str(erro))
-            except SQLAlchemyError:
-                logger.exception("Falha ao importar a planilha de calibração.")
-                st.error(
-                    "Não foi possível salvar a importação de calibração. "
-                    "Tente novamente ou contate o suporte."
-                )
-            except (ValueError, OSError, TypeError, KeyError, PermissionError) as erro:
-                exibir_erro_operacao(
-                    logger,
-                    "Falha ao importar a planilha de calibração.",
-                    "Não foi possível importar a planilha de calibração",
-                    erro,
-                )
-            else:
-                st.session_state["_importacao_calibracao_id"] = importacao_id
-                st.session_state["_resultado_importacao_calibracao"] = resultado_importacao
-        resultado_importacao = st.session_state.get(
-            "_resultado_importacao_calibracao"
-        )
-        if resultado_importacao and st.session_state.get("_importacao_calibracao_id") == importacao_id:
-            st.success(
-                "Importação concluída: "
-                f"{resultado_importacao['novos']} novo(s), "
-                f"{resultado_importacao['atualizados']} atualizado(s), "
-                f"{resultado_importacao['inalterados']} sem alteração."
+        secoes.append(SECAO_IMPORTAR)
+    if usuario["perfil"] in PAPEIS_AUDITORIA:
+        secoes.append(SECAO_AUDITORIA)
+    return secoes
+
+
+def _gerar_tela_importacao(usuario: dict[str, Any]) -> None:
+    arquivo = st.file_uploader(
+        "Importe a planilha Excel com a aba CAL",
+        type=["xlsx", "xlsm"],
+        max_upload_size=MAX_SPREADSHEET_FILE_MB,
+        key="arquivo_gestao_calibracao",
+    )
+    if arquivo is None:
+        st.caption("A importação atualiza os equipamentos existentes e registra cada "
+                   "alteração na auditoria.")
+        return
+    conteudo = arquivo.getvalue()
+    importacao_id = f"{arquivo.name}:{len(conteudo)}:{hashlib.sha256(conteudo).hexdigest()}"
+    if st.session_state.get("_importacao_calibracao_id") != importacao_id:
+        try:
+            resultado_importacao = importar_planilha_cal(conteudo, usuario["email"])
+        except ErroEstruturaCalibracao as erro:
+            logger.exception("Estrutura inválida ao importar calibração.")
+            st.error("A estrutura da aba CAL foi alterada.")
+            st.caption(str(erro))
+        except SQLAlchemyError:
+            logger.exception("Falha ao importar a planilha de calibração.")
+            st.error(
+                "Não foi possível salvar a importação de calibração. "
+                "Tente novamente ou contate o suporte."
             )
+        except (ValueError, OSError, TypeError, KeyError, PermissionError) as erro:
+            exibir_erro_operacao(
+                logger,
+                "Falha ao importar a planilha de calibração.",
+                "Não foi possível importar a planilha de calibração",
+                erro,
+            )
+        else:
+            st.session_state["_importacao_calibracao_id"] = importacao_id
+            st.session_state["_resultado_importacao_calibracao"] = resultado_importacao
+    resultado_importacao = st.session_state.get("_resultado_importacao_calibracao")
+    if resultado_importacao and st.session_state.get("_importacao_calibracao_id") == importacao_id:
+        st.success(
+            "Importação concluída: "
+            f"{resultado_importacao['novos']} novo(s), "
+            f"{resultado_importacao['atualizados']} atualizado(s), "
+            f"{resultado_importacao['inalterados']} sem alteração."
+        )
+
+
+def _gerar_tela_certificados(usuario: dict[str, Any]) -> None:
     try:
-        dataframe = carregar_equipamentos(usuario["email"])
+        resumo = _certificados_em_cache(url_configurada(), _versao(), usuario["email"])
     except (SQLAlchemyError, PermissionError) as erro:
         exibir_erro_operacao(
             logger,
-            "Falha ao consultar equipamentos de calibração.",
-            "Não foi possível carregar o histórico de calibração",
+            "Falha ao consultar certificados de calibração.",
+            "Não foi possível carregar os certificados",
             erro,
         )
         return
-    if dataframe.empty:
-        st.info("Ainda não há equipamentos cadastrados; importe uma planilha com a aba CAL.")
-
-    opcoes_menu = ["Dashboard", "Equipamentos", "Alertas", "Relatórios"]
-    if usuario["perfil"] in {"ADMIN", "QUALIDADE"}:
-        opcoes_menu.append("📜 Auditoria")
-    menu = st.radio(
-        "Menu Gestão de Calibração",
-        opcoes_menu,
-        horizontal=True,
-        key="menu_gestao_calibracao",
-        label_visibility="collapsed",
-    )
-    st.caption(f"Q-MAX › Gestão de Calibração › {menu}")
-    if dataframe.empty and menu in {
-        "Dashboard",
-        "Equipamentos",
-        "Alertas",
-        "Relatórios",
-    }:
-        st.info("Este painel será exibido após a primeira importação válida.")
+    if resumo.empty:
+        st.info("Ainda não há certificados analisados. A análise de PDFs fica no painel "
+                "“Certificados de Calibração”.")
         return
-    if menu == "Dashboard":
-        gerar_dashboard(dataframe)
-    elif menu == "Equipamentos":
-        st.subheader("Equipamentos")
-        _gerar_tela_equipamentos(dataframe, usuario)
-    elif menu == "Alertas":
-        gerar_alertas(dataframe)
-    elif menu == "Relatórios":
-        gerar_relatorios(dataframe)
-    elif menu == "📜 Auditoria":
-        _gerar_tela_auditoria(usuario)
+    contagem = resumo["Categoria"].value_counts()
+    total = len(resumo)
+    aprovados = int(contagem.get("Aprovado", 0))
+    reprovados = int(contagem.get("Reprovado", 0))
+    revisao = int(contagem.get("Revisão", 0) + contagem.get("Não analisado", 0))
+    kpis([
+        {"icone": "📄", "rotulo": "Certificados analisados", "valor": total,
+         "contexto": "últimas 1.000 análises"},
+        {"icone": "🟢", "rotulo": "Aprovados", "valor": aprovados,
+         "contexto": f"{numero_br(aprovados / total * 100)}% do total",
+         "progresso": aprovados / total, "tom": "bom"},
+        {"icone": "🔴", "rotulo": "Reprovados", "valor": reprovados,
+         "contexto": "instrumento fora dos limites", "tom": "alerta" if reprovados else "bom"},
+        {"icone": "🟡", "rotulo": "Revisão manual", "valor": revisao,
+         "contexto": "critério ou leitura a conferir", "tom": "atencao" if revisao else None},
+    ])
+    st.plotly_chart(figura_certificados_mes(resumo), width="stretch", config=CONFIG_PLOTLY)
+
+    filtro = st.pills("Resultado", list(CATEGORIAS_CERTIFICADO), selection_mode="multi",
+                      key="cal_cert_filtro", label_visibility="collapsed")
+    tabela = resumo[resumo["Categoria"].isin(filtro)] if filtro else resumo
+    exibicao = tabela.assign(
+        Resultado=tabela["Categoria"].map(ICONES_CERTIFICADO) + " " + tabela["Resultado"]
+    ).drop(columns=["id", "Categoria"])
+    evento = st.dataframe(
+        exibicao,
+        hide_index=True,
+        width="stretch",
+        on_select="rerun",
+        selection_mode="single-row",
+        key="cal_cert_tabela",
+        column_config={
+            "Data/Hora": st.column_config.DatetimeColumn(format="DD/MM/YYYY HH:mm"),
+        },
+    )
+    linhas = evento.selection.rows if evento is not None else []
+    if not linhas:
+        st.caption("Selecione uma linha para baixar o PDF analisado.")
+        return
+    escolhido = tabela.iloc[linhas[0]]
+    try:
+        analise = carregar_analise_certificado(int(escolhido["id"]), usuario["email"])
+    except (SQLAlchemyError, PermissionError, ValueError) as erro:
+        exibir_erro_operacao(logger, "Falha ao abrir o certificado.",
+                             "Não foi possível abrir o certificado", erro)
+        return
+    st.download_button(
+        f"⬇ Baixar {analise['nome_arquivo']}",
+        analise["conteudo_pdf"],
+        file_name=analise["nome_arquivo"],
+        mime="application/pdf",
+        key="cal_cert_baixar",
+    )
+    if not analise["medicoes"].empty:
+        with st.expander("Medições extraídas"):
+            st.dataframe(analise["medicoes"], hide_index=True, width="stretch")
+
+
+@st.fragment
+def _conteudo_calibracao(usuario: dict[str, Any]) -> None:
+    secoes = secoes_calibracao(usuario)
+    secao = barra_abas(secoes, "calibracao", gestao=(SECAO_IMPORTAR, SECAO_AUDITORIA))
+    with area_secao("calibracao", secao):
+        if secao == SECAO_IMPORTAR:
+            _gerar_tela_importacao(usuario)
+            return
+        if secao == SECAO_AUDITORIA:
+            _gerar_tela_auditoria(usuario)
+            return
+        if secao == SECAO_CERTIFICADOS:
+            _gerar_tela_certificados(usuario)
+            return
+        try:
+            dataframe = _equipamentos_em_cache(
+                url_configurada(), _versao(), usuario["email"], date.today()
+            )
+        except (SQLAlchemyError, PermissionError) as erro:
+            exibir_erro_operacao(
+                logger,
+                "Falha ao consultar equipamentos de calibração.",
+                "Não foi possível carregar o histórico de calibração",
+                erro,
+            )
+            return
+        if dataframe.empty:
+            st.info("Ainda não há equipamentos cadastrados; importe uma planilha com a aba CAL"
+                    + (" em “📥 Importar”." if SECAO_IMPORTAR in secoes else "."))
+            return
+        if secao == SECAO_DASHBOARD:
+            gerar_dashboard(dataframe)
+        elif secao == SECAO_EQUIPAMENTOS:
+            _gerar_tela_equipamentos(dataframe, usuario)
+        elif secao == SECAO_ALERTAS:
+            gerar_alertas(dataframe)
+        elif secao == SECAO_RELATORIOS:
+            gerar_relatorios(dataframe)
+
+
+def render_gestao_calibracao(usuario: dict[str, Any]) -> None:
+    _conteudo_calibracao(usuario)
 
 
 __all__ = [
