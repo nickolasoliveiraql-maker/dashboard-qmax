@@ -324,20 +324,20 @@ class ImportacaoFTQTests(unittest.TestCase):
         from core.ftq import secoes_ftq
 
         def abrir(secao):
-            app.session_state["ftq_secao"] = secao
+            app.session_state["qmax_abas_ftq"] = secao
             app.run()
 
         secoes = secoes_ftq({"email": QUALIDADE, "perfil": "QUALIDADE"})
         self.assertIn("👥 Processo × Operador", secoes)
         self.assertIn("🧹 Saneamento", secoes)
-        self.assertEqual(app.session_state["ftq_secao"], "📊 Painel")
+        self.assertEqual(app.session_state["qmax_abas_ftq"], "📊 Painel")
         for secao in secoes:
             abrir(secao)
             self.assertFalse(app.exception, f"{secao}: {app.exception}")
-            self.assertEqual(app.session_state["_ftq_secao_ultima"], secao)
+            self.assertEqual(app.session_state["_qmax_abas_ftq_ultima"], secao)
         # Clicar de novo na aba ativa (desmarca) mantém a aba.
         abrir(None)
-        self.assertEqual(app.session_state["ftq_secao"], secoes[-1])
+        self.assertEqual(app.session_state["qmax_abas_ftq"], secoes[-1])
         # Foco (drill-down) vale para as abas e pode ser limpo.
         abrir("📊 Painel")
         app.session_state["ftq_foco"] = ("posto", "L_POSTO_09")
@@ -364,9 +364,9 @@ class ImportacaoFTQTests(unittest.TestCase):
         self.assertNotIn("👥 Processo × Operador", secoes_leitor)
         self.assertNotIn("🧹 Saneamento", secoes_leitor)
         # Aba sem permissão guardada na sessão cai na primeira permitida.
-        leitor.session_state["ftq_secao"] = "🧹 Saneamento"
+        leitor.session_state["qmax_abas_ftq"] = "🧹 Saneamento"
         leitor.run()
-        self.assertEqual(leitor.session_state["ftq_secao"], "📊 Painel")
+        self.assertEqual(leitor.session_state["qmax_abas_ftq"], "📊 Painel")
 
 
 if __name__ == "__main__":

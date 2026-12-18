@@ -122,16 +122,18 @@ def _render_formulario_solicitacao() -> None:
 
 
 def _render_tela_login() -> None:
-    st.markdown(
-        "<div class='header-blue'>Sistema de Gestão da Qualidade</div>",
-        unsafe_allow_html=True,
-    )
-    st.caption("Acesso restrito. Entre com sua conta para continuar.")
-    entrar, solicitar = st.tabs(["Entrar", "Solicitar acesso"])
-    with entrar:
-        _render_formulario_login()
-    with solicitar:
-        _render_formulario_solicitacao()
+    from core.login_visual import CSS_LOGIN, MARCA_LOGIN, vitrine_html
+
+    st.markdown(CSS_LOGIN, unsafe_allow_html=True)
+    vitrine, formulario = st.columns([1.35, 1], gap="large", vertical_alignment="center")
+    vitrine.markdown(vitrine_html(), unsafe_allow_html=True)
+    with formulario, st.container(key="qmax_login_painel"):
+        st.markdown(MARCA_LOGIN, unsafe_allow_html=True)
+        entrar, solicitar = st.tabs(["Entrar", "Solicitar acesso"])
+        with entrar:
+            _render_formulario_login()
+        with solicitar:
+            _render_formulario_solicitacao()
     try:
         if not administrador_configurado():
             st.info(

@@ -10,7 +10,6 @@ from typing import Any, Mapping
 import pandas as pd
 import streamlit as st
 from sqlalchemy.exc import SQLAlchemyError
-from streamlit.errors import StreamlitAPIException
 
 from core.auth import tem_permissao
 from core.ftq_analise import (
@@ -28,9 +27,7 @@ from core.ftq_analise import (
 )
 from core.ftq_visual import (
     CONFIG,
-    CSS,
     cartoes_html,
-    css_navegacao,
     figura_barras,
     figura_calor,
     figura_diaria,
@@ -39,6 +36,7 @@ from core.ftq_visual import (
     numero_br,
 )
 from core.ui_feedback import confirmar_acao_sensivel, exibir_erro_operacao
+from core.ui_kit import area_secao, barra_abas, recarregar
 from database.ftq_store import (
     PENDENCIA_DEFEITO,
     PENDENCIA_OPERADOR,
@@ -82,12 +80,7 @@ def _registros_em_cache(database_url: str, email: str, inicio: datetime,
 
 def _recarregar(invalidar: bool = False) -> None:
     """Roda de novo só o FTQ; ``invalidar`` descarta os registros em cache."""
-    if invalidar:
-        _registros_em_cache.clear()
-    try:
-        st.rerun(scope="fragment")
-    except StreamlitAPIException:  # a execução atual foi do app inteiro
-        st.rerun()
+    recarregar(*((_registros_em_cache,) if invalidar else ()))
 
 
 # ---------------------------------------------------------------------------
@@ -124,7 +117,7 @@ def _aplicar_foco(dados: pd.DataFrame) -> pd.DataFrame:
     campo, valor = foco
     esquerda, direita = st.columns([5, 1], vertical_alignment="center")
     esquerda.markdown(
-        f"<span class='ftq-foco'>🎯 Focado em {_CAMPOS_FOCO[campo]}: "
+        f"<span class='qmax-foco'>🎯 Focado em {_CAMPOS_FOCO[campo]}: "
         f"<b>{escape(valor)}</b> — vale para todas as abas</span>",
         unsafe_allow_html=True,
     )
@@ -280,10 +273,10 @@ def _radar(dados: pd.DataFrame) -> None:
     criticos = int((tabela["Ocorrências"] >= _SURTO_CRITICO).sum())
     esquerda, direita = st.columns(2)
     esquerda.markdown(
-        f"<div class='ftq-nivel critico'><b>{criticos}</b>🔴 crítico(s) — "
+        f"<div class='qmax-nivel critico'><b>{criticos}</b>🔴 crítico(s) — "
         f"{_SURTO_CRITICO} ou mais no mesmo dia/turno</div>", unsafe_allow_html=True)
     direita.markdown(
-        f"<div class='ftq-nivel atencao'><b>{len(tabela) - criticos}</b>🟠 em atenção — "
+        f"<div class='qmax-nivel atencao'><b>{len(tabela) - criticos}</b>🟠 em atenção — "
         f"de {limite} a {_SURTO_CRITICO - 1}</div>", unsafe_allow_html=True)
     vista = tabela.assign(
         Nível=tabela["Ocorrências"].map(_nivel_surto),
@@ -625,21 +618,6 @@ def secoes_ftq(usuario: Mapping[str, Any]) -> list[str]:
     return secoes
 
 
-def _navegacao(secoes: list[str]) -> str:
-    """Barra de abas. Clicar de novo na aba ativa não a desmarca."""
-    if st.session_state.get("ftq_secao") not in secoes:
-        ultima = st.session_state.get("_ftq_secao_ultima")
-        st.session_state["ftq_secao"] = ultima if ultima in secoes else secoes[0]
-    analises = sum(1 for s in secoes if s in _ANALISES)
-    if analises < len(secoes):  # empurra Saneamento/Importar para a direita
-        st.markdown(css_navegacao(analises + 1), unsafe_allow_html=True)
-    secao = st.segmented_control("Seção", secoes, key="ftq_secao",
-                                 label_visibility="collapsed")
-    secao = secao or st.session_state.get("_ftq_secao_ultima") or secoes[0]
-    st.session_state["_ftq_secao_ultima"] = secao
-    return secao
-
-
 @st.fragment
 def _conteudo(usuario: Mapping[str, Any]) -> None:
     """Só o FTQ roda de novo ao trocar de aba ou filtro (não o app inteiro)."""
@@ -647,9 +625,8 @@ def _conteudo(usuario: Mapping[str, Any]) -> None:
     if mensagem:
         st.success(mensagem)
     secoes = secoes_ftq(usuario)
-    secao = _navegacao(secoes)
-    # Chave nova por aba → o conteúdo entra com um fade curto.
-    with st.container(key=f"ftq_sec_{secoes.index(secao)}"):
+    secao = barra_abas(secoes, "ftq", gestao=(SECAO_SANEAMENTO, SECAO_IMPORTAR))
+    with area_secao("ftq", secao):
         if secao == SECAO_SANEAMENTO:
             _saneamento(usuario)
             return
@@ -666,7 +643,6 @@ def render_ftq(usuario: Mapping[str, Any]) -> None:
     if not tem_permissao(usuario, "ftq.ver"):
         st.error("Seu perfil não tem acesso ao FTQ.")
         return
-    st.markdown(CSS, unsafe_allow_html=True)
     _conteudo(usuario)
 
 

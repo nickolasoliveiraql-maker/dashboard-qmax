@@ -33,6 +33,7 @@ from core.administration import render_administracao_global
 from core.master_data_management import PAINEL_CADASTROS, render_cadastros_mestres
 from core.qualidade_cartoes import PAINEL_CARTOES, render_cartoes
 from core.ftq import PAINEL_FTQ, render_ftq
+from core.ui_kit import CSS_GLOBAL, css_entrada_painel
 from core.home_navigation import (
     CARDS_CENTRAL,
     DESTINOS_VALIDOS,
@@ -335,6 +336,7 @@ st.markdown(
     """,
     unsafe_allow_html=True,
 )
+st.markdown(CSS_GLOBAL, unsafe_allow_html=True)
 
 # Portão único de login: sem sessão válida, a tela de login é exibida e a
 # execução para aqui — nenhuma tela, indicador ou upload abaixo é alcançado.
@@ -2409,6 +2411,7 @@ elif st.session_state.get("painel_ativo") not in DESTINOS_VALIDOS:
     st.session_state.painel_ativo = "Home"
 
 tipo_painel = st.session_state.painel_ativo
+st.markdown(css_entrada_painel(tipo_painel), unsafe_allow_html=True)
 if tipo_painel == "Home":
     with st.container(border=True):
         st.markdown(

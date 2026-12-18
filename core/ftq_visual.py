@@ -8,134 +8,31 @@ média/acumulado; texto sempre em tinta neutra, nunca na cor da série.
 
 from __future__ import annotations
 
-from html import escape
-from typing import Any, Iterable
+from typing import Iterable
 
 import pandas as pd
 import plotly.graph_objects as go
 
-TINTA = "#efefef"
-TINTA_2 = "#9c9c9c"
-GRADE = "rgba(255,255,255,0.07)"
-EIXO = "#474747"
-SUPERFICIE = "#0c1c2f"
-AZUL = "#338ced"
-LARANJA = "#e76624"
-AQUA = "#00a888"
-OURO = "#e99a2b"
-CINZA = "#7f8c9a"
-SEQUENCIAL = [[0.0, "#1757ac"], [1.0, "#84b9f3"]]
+from core.ui_kit import (
+    AQUA,
+    AZUL,
+    CINZA,
+    CONFIG_PLOTLY as CONFIG,
+    EIXO,
+    LARANJA,
+    OURO,
+    SEQUENCIAL,
+    SUPERFICIE,
+    TINTA,
+    TINTA_2,
+    cartoes_html,
+    estilizar_figura as _layout,
+    numero_br,
+)
+
 CALOR = [[0.0, "#14263b"], [0.001, "#0f4a96"], [0.5, "#338ced"], [1.0, "#b6d5f8"]]
 _ORDEM_TURNOS = [AZUL, LARANJA, AQUA]
 DIAS_SEMANA = ["Seg", "Ter", "Qua", "Qui", "Sex", "Sáb", "Dom"]
-CONFIG = {"displaylogo": False, "modeBarButtonsToRemove": ["lasso2d", "select2d"]}
-
-CSS = """
-<style>
-section[data-testid="stMain"] .block-container { padding-top: 3.4rem !important; }
-.header-blue { padding: 6px 12px !important; font-size: 18px !important;
-  margin-bottom: 8px !important; }
-.ftq-kpis { display: grid; grid-template-columns: repeat(5, minmax(0, 1fr));
-  gap: 12px; margin: 2px 0 6px; }
-@media (max-width: 1000px) { .ftq-kpis { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
-.ftq-kpi { background: rgba(12, 28, 47, .88); border: 1px solid rgba(233, 154, 43, .28);
-  border-radius: 12px; padding: 11px 14px 12px; }
-.ftq-kpi-topo { display: flex; align-items: center; gap: 6px; font-size: 12px;
-  color: #9c9c9c; text-transform: uppercase; letter-spacing: .4px; font-weight: 600; }
-.ftq-kpi-valor { font-size: 30px; font-weight: 700; color: #efefef; line-height: 1.15;
-  margin-top: 4px; }
-.ftq-kpi-ctx { font-size: 12.5px; color: #9c9c9c; margin-top: 2px; }
-.ftq-barra { height: 6px; background: rgba(255, 255, 255, .10); border-radius: 3px;
-  margin-top: 8px; overflow: hidden; }
-.ftq-barra > span { display: block; height: 100%; background: #0aac23; border-radius: 3px; }
-.ftq-foco { display: inline-block; background: rgba(51, 140, 237, .16);
-  border: 1px solid rgba(51, 140, 237, .55); color: #efefef; border-radius: 999px;
-  padding: 4px 12px; font-size: 14px; margin-top: 4px; }
-.ftq-nivel { border-radius: 10px; padding: 10px 14px; font-size: 14px; color: #efefef;
-  border: 1px solid; }
-.ftq-nivel b { font-size: 22px; margin-right: 6px; }
-.ftq-nivel.critico { background: rgba(220, 60, 61, .14); border-color: rgba(220, 60, 61, .6);
-  animation: ftq-pulso 2.4s ease-in-out infinite; }
-.ftq-nivel.atencao { background: rgba(251, 179, 21, .10); border-color: rgba(251, 179, 21, .5); }
-@keyframes ftq-pulso { 50% { box-shadow: 0 0 0 4px rgba(220, 60, 61, .18); } }
-@media (prefers-reduced-motion: reduce) { .ftq-nivel.critico { animation: none; } }
-
-/* Barra de abas (segmented control) no estilo dos cards */
-.st-key-ftq_secao [data-testid="stButtonGroup"] { width: 100%; }
-.st-key-ftq_secao div:has(> button[data-testid^="stBaseButton-segmented"]) {
-  display: flex; flex-wrap: wrap; gap: 4px; width: 100%;
-  background: rgba(12, 28, 47, .88); border: 1px solid rgba(233, 154, 43, .28);
-  border-radius: 12px; padding: 4px; }
-.st-key-ftq_secao button[data-testid^="stBaseButton-segmented"] {
-  border: none !important; border-radius: 9px !important; background: transparent !important;
-  color: #c9d3df !important; font-weight: 600; min-height: 38px; padding: 0 14px !important;
-  box-shadow: none !important; transition: background-color .15s ease, color .15s ease; }
-.st-key-ftq_secao button[data-testid^="stBaseButton-segmented"]:hover {
-  background: rgba(233, 154, 43, .12) !important; color: #ffffff !important; }
-.st-key-ftq_secao button[data-testid="stBaseButton-segmented_controlActive"] {
-  background: #e99a2b !important; color: #0c1c2f !important; }
-.st-key-ftq_secao button[data-testid^="stBaseButton-segmented"] p { color: inherit !important; }
-
-/* Transição: sem a tela "apagada" do Streamlit; seção nova entra com fade curto */
-.stElementContainer[data-stale="true"], [data-stale="true"] { opacity: 1 !important;
-  transition: none !important; }
-[class*="st-key-ftq_sec_"] { animation: ftq-entrada .15s ease-out; }
-@keyframes ftq-entrada { from { opacity: 0; transform: translateY(4px); }
-  to { opacity: 1; transform: none; } }
-@media (prefers-reduced-motion: reduce) { [class*="st-key-ftq_sec_"] { animation: none; } }
-</style>
-"""
-
-
-def css_navegacao(primeira_de_gestao: int) -> str:
-    """Empurra as abas de gestão (Saneamento/Importar) para a direita, com
-    um divisor, a partir da posição ``primeira_de_gestao`` (1 = primeira)."""
-    seletor = (".st-key-ftq_secao button[data-testid^=\"stBaseButton-segmented\"]"
-               f":nth-of-type({int(primeira_de_gestao)})")
-    return (f"<style>{seletor} {{ margin-left: auto; position: relative; }}"
-            f"{seletor}::before {{ content: ''; position: absolute; left: -6px; top: 8px; "
-            "bottom: 8px; border-left: 1px solid rgba(233, 154, 43, .35); }}</style>")
-
-
-def numero_br(valor: float, casas: int = 1) -> str:
-    return f"{valor:.{casas}f}".replace(".", ",")
-
-
-def cartoes_html(itens: Iterable[dict[str, Any]]) -> str:
-    """Cards de KPI: ícone, rótulo, valor, linha de contexto e barra opcional
-    (``progresso`` de 0 a 1)."""
-    blocos = []
-    for item in itens:
-        barra = ""
-        if item.get("progresso") is not None:
-            largura = max(0.0, min(1.0, float(item["progresso"]))) * 100
-            barra = f"<div class='ftq-barra'><span style='width:{largura:.0f}%'></span></div>"
-        dica = f" title='{escape(item['dica'], quote=True)}'" if item.get("dica") else ""
-        blocos.append(
-            f"<div class='ftq-kpi'{dica}><div class='ftq-kpi-topo'>{item['icone']} "
-            f"{escape(str(item['rotulo']))}</div>"
-            f"<div class='ftq-kpi-valor'>{escape(str(item['valor']))}</div>"
-            f"<div class='ftq-kpi-ctx'>{escape(str(item.get('contexto', '')))}</div>{barra}</div>"
-        )
-    return f"<div class='ftq-kpis'>{''.join(blocos)}</div>"
-
-
-def _layout(figura: go.Figure, titulo: str, altura: int, **extra) -> go.Figure:
-    figura.update_layout(
-        title=dict(text=titulo, font=dict(size=15, color=TINTA), x=0, xanchor="left"),
-        height=altura, margin=dict(l=8, r=8, t=46, b=8),
-        paper_bgcolor="rgba(0,0,0,0)", plot_bgcolor="rgba(0,0,0,0)",
-        font=dict(color=TINTA, size=13, family="system-ui, -apple-system, 'Segoe UI', sans-serif"),
-        hoverlabel=dict(bgcolor=SUPERFICIE, font_size=13, font_color=TINTA),
-        legend=dict(orientation="h", x=1, xanchor="right", y=1.02, yanchor="bottom",
-                    title_text="", font=dict(color=TINTA_2)),
-        barcornerradius=4, bargap=0.28, **extra,
-    )
-    figura.update_xaxes(gridcolor=GRADE, linecolor=EIXO, tickfont_color=TINTA_2,
-                        zeroline=False, title_font_color=TINTA_2)
-    figura.update_yaxes(gridcolor=GRADE, linecolor=EIXO, tickfont_color=TINTA_2,
-                        zeroline=False, title_font_color=TINTA_2)
-    return figura
 
 
 def _abreviar(texto: str, limite: int = 18) -> str:
@@ -285,6 +182,6 @@ def figura_calor(momentos: pd.Series, titulo: str) -> go.Figure:
 
 
 __all__ = [
-    "CONFIG", "CSS", "cartoes_html", "cores_turno", "css_navegacao", "figura_barras", "figura_calor",
+    "CONFIG", "cartoes_html", "cores_turno", "figura_barras", "figura_calor",
     "figura_diaria", "figura_lollipop", "figura_pareto", "numero_br",
 ]
