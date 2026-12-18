@@ -109,7 +109,14 @@ CSS_CENTRAL = """
 /* Nada encolhe dentro do card (o texto não invade o botão); o botão vai
    para o rodapé e a descrição ocupa no máximo 2 linhas. */
 [class*="st-key-qmax_etapa_"] > div { flex-shrink: 0; }
-[class*="st-key-qmax_etapa_"] > div:last-child { margin-top: auto; }
+[class*="st-key-qmax_etapa_"] > div:last-child { margin-top: auto; padding-top: 10px; }
+/* O Streamlit usa margem negativa sob blocos de markdown; aqui ela puxava
+   o botão para cima da descrição. */
+[class*="st-key-qmax_etapa_"] [data-testid="stMarkdown"],
+[class*="st-key-qmax_etapa_"] [data-testid="stMarkdownContainer"],
+[class*="st-key-qmax_etapa_"] [data-testid="stMarkdownContainer"] > div,
+[class*="st-key-qmax_etapa_"] .stMarkdown { margin: 0 !important; }
+[class*="st-key-qmax_etapa_"] [data-testid="stElementContainer"] { margin: 0 !important; }
 .qmax-etapa-desc { color: rgba(247, 249, 252, .72); font-size: 12.5px; line-height: 1.35;
   margin-top: 6px; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical;
   overflow: hidden; }
