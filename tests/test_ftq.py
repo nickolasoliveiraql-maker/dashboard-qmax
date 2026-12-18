@@ -1,0 +1,243 @@
+import os
+from datetime import date, datetime, time, timedelta
+from io import BytesIO
+from pathlib import Path
+from types import SimpleNamespace
+import tempfile
+import unittest
+from unittest.mock import patch
+
+import openpyxl
+import pandas as pd
+from streamlit.testing.v1 import AppTest
+
+from core.auth import aprovar_solicitacao, criar_usuario, provisionar_administrador
+from core.ftq_analise import (
+    CLASSE_PROCESSO,
+    CLASSE_TREINAMENTO,
+    pares_invertidos,
+    processo_operador,
+    surtos,
+    tempo_deteccao,
+)
+from database.colaboradores_sync import executar_sincronizacao, planejar_sincronizacao
+from database.engine import (
+    DATABASE_URL_SECRET,
+    REQUIRE_SHARED_DATABASE_SECRET,
+    engine_para_url,
+    inicializar_esquema,
+)
+from database.ftq_store import (
+    candidatos_operador,
+    carregar_registros,
+    casar_pessoa,
+    criar_defeito,
+    executar_importacao,
+    pendencias_agrupadas,
+    planejar_importacao,
+    registrar_alias,
+    separar_cavidade,
+    turno_do_horario,
+)
+from database.master_data import criar_registro, listar_registros
+from tests.test_colaboradores_sync import exportacao, pessoa
+
+ADMIN = "admin@example.com"
+QUALIDADE = "qualidade@example.com"
+LEITOR = "leitor@example.com"
+BASE = datetime.combine(date.today() - timedelta(days=3), time(0, 0))
+
+
+def _tela(email, perfil):
+    from core.ftq import render_ftq
+
+    render_ftq({"email": email, "perfil": perfil, "nome": "Teste"})
+
+
+CABECALHO = ["JIT", "LINHA", "POSTO", "PN CLIENTE", "LANÇAMENTO FTQ", "LOCAL", "DEFEITO",
+             "CONECTOR", "CAV. 1", "CAV. 2", "QUEM REGISTROU", "QUEM ERROU", "TURNO",
+             "OCORRIDO"]
+
+
+def linha(jit, *, linha_="GEM BODY", posto="L_POSTO_09", defeito="CAVIDADE ERRADA",
+          deteccao=BASE + timedelta(hours=9), ocorrido=None, errou="MICHELLE PEREIRA",
+          turno="1", cav1="13-746,A,", cav2="-", conector="A15_X5"):
+    return [jit, linha_, posto, "52203342", deteccao.strftime("%d/%m/%Y %H:%M"), "FTQ - ROB",
+            defeito, conector, cav1, cav2, "SIMONE SANTOS", errou, turno,
+            ocorrido.strftime("%d/%m/%Y %H:%M") if ocorrido else None]
+
+
+def planilha(linhas) -> bytes:
+    livro = openpyxl.Workbook()
+    livro.active.append(CABECALHO)
+    for item in linhas:
+        livro.active.append(item)
+    saida = BytesIO()
+    livro.save(saida)
+    return saida.getvalue()
+
+
+LINHAS = [
+    linha(1, ocorrido=BASE + timedelta(hours=8)),
+    linha(1, ocorrido=BASE + timedelta(hours=8)),  # duplicada (mesma chave)
+    linha(2, posto="-", errou=None, turno="0", deteccao=BASE + timedelta(hours=20)),
+    linha(3, defeito="TERMINAL DESLIGADO", errou="JOSEANE SILVA", turno="2",
+          deteccao=BASE + timedelta(hours=16), ocorrido=BASE + timedelta(hours=17)),
+    linha(4, linha_="ALGO DESCONHECIDO", defeito="CIRCUITO INVERTIDO",
+          cav1="35-745,,", cav2="14-745,,"),
+]
+
+
+class RegrasPurasTests(unittest.TestCase):
+    def test_cavity_parsing(self):
+        self.assertEqual(separar_cavidade("13-746,A,"), ("13", "746A"))
+        self.assertEqual(separar_cavidade("35-745,,"), ("35", "745"))
+        self.assertEqual(separar_cavidade("42-6030,B,/6030,C,"), ("42", "6030B/6030C"))
+        self.assertEqual(separar_cavidade("-"), ("", ""))
+
+    def test_shift_from_time_including_overnight(self):
+        turnos = [SimpleNamespace(id=1, hora_inicio=time(5, 30), hora_fim=time(15, 18)),
+                  SimpleNamespace(id=2, hora_inicio=time(15, 18), hora_fim=time(5, 30))]
+        casos = {time(5, 29): 2, time(5, 30): 1, time(15, 17): 1, time(15, 18): 2,
+                 time(23, 0): 2, time(2, 0): 2}
+        for hora, esperado in casos.items():
+            with self.subTest(hora=hora):
+                self.assertEqual(turno_do_horario(datetime.combine(date.today(), hora), turnos),
+                                 esperado)
+        self.assertIsNone(turno_do_horario(None, turnos))
+
+    def test_short_name_matching(self):
+        pessoas = [(1, "MICHELLE PEREIRA DA SILVA"), (2, "JOSEANE SILVA SOUZA"),
+                   (3, "JOSEANE APARECIDA SILVA"), (4, "MARIA SOUZA")]
+        self.assertEqual(casar_pessoa("Michelle Pereira", pessoas), 1)
+        self.assertIsNone(casar_pessoa("JOSEANE SILVA", pessoas))  # ambíguo
+        self.assertIsNone(casar_pessoa("MARIA", pessoas))  # só um nome
+        self.assertIsNone(casar_pessoa("ANA LIMA", pessoas))
+
+    def test_analysis(self):
+        agora = datetime(2026, 11, 5, 9, 0)
+        base = dict(produto="GEM BODY", posto="P1", conector="X1", defeito="CAVIDADE ERRADA",
+                    turno="1º turno", cav1_numero="1", cav1_circuitos="10",
+                    cav2_numero="", cav2_circuitos="", tempo_deteccao_minutos=60,
+                    status_saneamento="COMPLETO", jit="J")
+        dados = pd.DataFrame(
+            [{**base, "id": i, "data_deteccao": agora + timedelta(minutes=i),
+              "operador": f"OP{i % 4}"} for i in range(4)]
+            + [{**base, "id": 10 + i, "posto": "P2", "conector": "X2",
+                "data_deteccao": agora, "operador": "OP9"} for i in range(5)]
+            + [{**base, "id": 20 + i, "defeito": "CIRCUITO INVERTIDO", "cav2_numero": "2",
+                "cav2_circuitos": "20", "data_deteccao": agora - timedelta(days=i),
+                "operador": "OPX", "tempo_deteccao_minutos": None} for i in range(2)]
+        )
+        tabela = surtos(dados, 3)
+        self.assertEqual(sorted(tabela["Ocorrências"].tolist()), [4, 5])
+        pares = pares_invertidos(dados, 2)
+        self.assertEqual(pares["Inversões"].tolist(), [2])
+        self.assertIn("cav 1 (10) ⇄ cav 2 (20)", pares["Par de circuitos"].iloc[0])
+        hipoteses = processo_operador(dados, 4).set_index("Posto")["Hipótese"]
+        self.assertEqual(hipoteses["P1"], CLASSE_PROCESSO)  # 4 operadores diferentes
+        self.assertEqual(hipoteses["P2"], CLASSE_TREINAMENTO)  # 1 operador concentra
+        tempos = tempo_deteccao(dados).iloc[0]
+        self.assertEqual((tempos["Registros"], tempos["Com horário de montagem"], tempos["Mediana (h)"]),
+                         (11, 9, 1.0))
+
+
+class ImportacaoFTQTests(unittest.TestCase):
+    def setUp(self):
+        self.temp_dir = tempfile.TemporaryDirectory()
+        self.database_url = "sqlite:///" + (Path(self.temp_dir.name) / "ftq.db").as_posix()
+        self.env_patch = patch.dict(
+            os.environ,
+            {DATABASE_URL_SECRET: self.database_url, REQUIRE_SHARED_DATABASE_SECRET: "false"},
+        )
+        self.env_patch.start()
+        inicializar_esquema()
+        provisionar_administrador("Admin", ADMIN, "SenhaSegura!123")
+        for nome, email, perfil in (("Qualidade", QUALIDADE, "QUALIDADE"),
+                                    ("Leitor", LEITOR, "LEITOR")):
+            aprovar_solicitacao(criar_usuario(nome, email, "SenhaSegura!456"), ADMIN, perfil)
+        executar_sincronizacao(planejar_sincronizacao(exportacao([
+            pessoa(1, "Michelle Pereira da Silva"), pessoa(2, "Joseane Silva Souza"),
+            pessoa(3, "Joseane Aparecida Silva"), pessoa(4, "Simone Santos"),
+        ]), "rh.xlsx", ADMIN), ADMIN)
+        criar_registro("defeitos", {"codigo": "CAV ERRADA", "descricao": "Cavidade errada",
+                                    "categoria": "MÉTODO", "criticidade": "ALTA"}, ADMIN)
+        criar_registro("defeitos", {"codigo": "INVERTIDO", "descricao": "Circuito invertido",
+                                    "categoria": "MÉTODO", "criticidade": "ALTA"}, ADMIN)
+        self.produtos = {p["descricao"]: p["id"] for p in listar_registros("produtos", ADMIN)}
+
+    def tearDown(self):
+        self.env_patch.stop()
+        engine_para_url(self.database_url).dispose()
+        engine_para_url.cache_clear()
+        self.temp_dir.cleanup()
+
+    def test_import_sanitize_and_reimport(self):
+        with self.assertRaises(PermissionError):
+            planejar_importacao(planilha(LINHAS), "ftq.xlsx", LEITOR)
+        plano = planejar_importacao(planilha(LINHAS), "ftq.xlsx", QUALIDADE)
+        self.assertEqual((len(plano.novos), plano.duplicados), (4, 1))
+        self.assertEqual(executar_importacao(plano, QUALIDADE)["registros"], 4)
+
+        dados = carregar_registros(QUALIDADE).set_index("jit")
+        self.assertEqual(dados.loc["2", "turno"], "2º turno")  # turno 0 → horário 20h
+        self.assertTrue(dados.loc["2", "turno_inferido"])
+        self.assertEqual(dados.loc["1", "tempo_deteccao_minutos"], 60)
+        self.assertTrue(pd.isna(dados.loc["3", "tempo_deteccao_minutos"]))  # negativo
+        self.assertEqual(dados.loc["1", "operador"], "Michelle Pereira da Silva")
+        self.assertEqual(dados.loc["4", "cav2_circuitos"], "745")
+
+        pendencias = pendencias_agrupadas(QUALIDADE)
+        textos = set(zip(pendencias["Pendência"], pendencias["Texto"]))
+        self.assertIn(("produto", "GEM BODY"), textos)
+        self.assertIn(("defeito", "TERMINAL DESLIGADO"), textos)
+        self.assertIn(("operador", "JOSEANE SILVA"), textos)
+        self.assertIn(("tempo negativo", "(ocorrido depois do lançamento)"), textos)
+
+        # Saneamento: produto → postos criados; defeito criado; operador ligado.
+        # JITs 1, 2 e 3 são "GEM BODY" (o 4 é de outro produto).
+        self.assertEqual(registrar_alias("PRODUTO", "GEM BODY", self.produtos["BODY BSUV"],
+                                         QUALIDADE), 3)
+        postos = {p["descricao"] for p in listar_registros("postos", ADMIN)}
+        self.assertIn("L_POSTO_09", postos)
+        self.assertEqual(criar_defeito("TERMINAL DESLIGADO", "MÉTODO", "ALTA", QUALIDADE), 1)
+        candidatos = candidatos_operador("JOSEANE SILVA", QUALIDADE)
+        self.assertEqual(len(candidatos), 2)
+        registrar_alias("OPERADOR", "JOSEANE SILVA", candidatos[0]["id"], QUALIDADE)
+        dados = carregar_registros(QUALIDADE).set_index("jit")
+        self.assertEqual(dados.loc["1", "status_saneamento"], "COMPLETO")
+        self.assertEqual(dados.loc["3", "defeito"], "TERMINAL DESLIGADO")
+        self.assertEqual(dados.loc["2", "status_saneamento"], "PENDENTE")  # posto/operador vazios
+
+        # Reenvio: nada duplicado; e a equivalência aprendida vale na próxima.
+        nova = LINHAS + [linha(5, deteccao=BASE + timedelta(hours=10))]
+        replano = planejar_importacao(planilha(nova), "ftq2.xlsx", QUALIDADE)
+        self.assertEqual((len(replano.novos), replano.duplicados), (1, 5))
+        self.assertEqual(replano.novos[0]["produto_id"], self.produtos["BODY BSUV"])
+
+        leitor = carregar_registros(LEITOR)
+        self.assertNotIn("operador", leitor.columns)  # LGPD
+        with self.assertRaises(PermissionError):
+            pendencias_agrupadas(LEITOR)
+
+    def test_screens(self):
+        executar_importacao(planejar_importacao(planilha(LINHAS), "ftq.xlsx", QUALIDADE),
+                            QUALIDADE)
+        app = AppTest.from_function(_tela, args=(QUALIDADE, "QUALIDADE"), default_timeout=30)
+        app.run()
+        self.assertFalse(app.exception, app.exception)
+        secoes = app.radio(key="ftq_secao").options
+        self.assertIn("👥 Processo × Operador", secoes)
+        self.assertIn("🧹 Saneamento", secoes)
+        for secao in secoes:
+            app.radio(key="ftq_secao").set_value(secao).run()
+            self.assertFalse(app.exception, f"{secao}: {app.exception}")
+        leitor = AppTest.from_function(_tela, args=(LEITOR, "LEITOR"), default_timeout=30)
+        leitor.run()
+        self.assertFalse(leitor.exception, leitor.exception)
+        self.assertNotIn("👥 Processo × Operador", leitor.radio(key="ftq_secao").options)
+        self.assertNotIn("🧹 Saneamento", leitor.radio(key="ftq_secao").options)
+
+
+if __name__ == "__main__":
+    unittest.main()

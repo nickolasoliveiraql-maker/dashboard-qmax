@@ -99,6 +99,11 @@ PERMISSOES: Mapping[str, frozenset[str]] = {
     "cartoes.ver": _TODOS,
     "cartoes.editar": _GESTAO,
     "cartoes.importar": _ADMIN,  # importação única do histórico do Forms
+    # FTQ (exportação do sistema de teste).
+    "ftq.ver": _TODOS,
+    "ftq.importar": _GESTAO,  # recorrente, com deduplicação
+    "ftq.sanear": _GESTAO,
+    "ftq.ver_operador": _GESTAO,  # nome de quem errou (LGPD): só gestão
     # Dashboards alimentados por planilha
     "acoes.importar": _GESTAO,
     "custos.importar": _GESTAO,

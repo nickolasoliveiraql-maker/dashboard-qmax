@@ -71,6 +71,12 @@ PAINEIS = [
         "Cartões Q-MAX",
         "Lance e acompanhe as observações de campo, ações, prazos e cobranças.",
     ),
+    (
+        "FTQ",
+        "🔎",
+        "FTQ — First Time Quality",
+        "Defeitos do teste por produto, posto, conector e cavidade; surtos e saneamento.",
+    ),
 ]
 
 PAINEIS_POR_NOME = {painel[0]: painel for painel in PAINEIS}
@@ -124,6 +130,13 @@ CARDS_CENTRAL = (
         "📏",
         GRUPOS_FERRAMENTAS["grupo_calibracao"]["descricao"],
         "grupo_calibracao",
+    ),
+    (
+        "FTQ — First Time Quality",
+        "🔎",
+        "Defeitos do teste elétrico: Pareto, engenharia do chicote, surtos e "
+        "tempo até detecção.",
+        "FTQ",
     ),
     (
         "Cadastros Mestres",

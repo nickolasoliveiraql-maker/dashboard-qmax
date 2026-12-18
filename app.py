@@ -32,6 +32,7 @@ from core.calibration_management import (
 from core.administration import render_administracao_global
 from core.master_data_management import PAINEL_CADASTROS, render_cadastros_mestres
 from core.qualidade_cartoes import PAINEL_CARTOES, render_cartoes
+from core.ftq import PAINEL_FTQ, render_ftq
 from core.home_navigation import (
     CARDS_CENTRAL,
     DESTINOS_VALIDOS,
@@ -2458,6 +2459,8 @@ if tipo_painel == "Home":
                     if destino == "Custos da não Qualidade"
                     else "Abrir cadastros →"
                     if destino == "Cadastros Mestres"
+                    else "Abrir FTQ →"
+                    if destino == PAINEL_FTQ
                     else "Acessar administração →"
                 )
                 if st.button(
@@ -2914,6 +2917,8 @@ elif tipo_painel == PAINEL_CADASTROS:
     render_cadastros_mestres(usuario_logado)
 elif tipo_painel == PAINEL_CARTOES:
     render_cartoes(usuario_logado)
+elif tipo_painel == PAINEL_FTQ:
+    render_ftq(usuario_logado)
 elif tipo_painel == "Custos da não Qualidade":
     try:
         colunas_adicionais = None

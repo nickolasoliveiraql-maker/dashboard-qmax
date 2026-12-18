@@ -69,6 +69,7 @@ _MODULOS_DE_ESQUEMA = (
     "database.master_data",
     "database.cartoes_store",
     "database.metas_store",
+    "database.ftq_store",
 )
 
 metadata = MetaData()
