@@ -249,12 +249,42 @@ def hash_registro(jit, conector, cav1, defeito, deteccao: datetime) -> str:
     return hashlib.sha256(chave.encode("utf-8")).hexdigest()
 
 
+def diagnosticar_arquivo(conteudo: bytes) -> str | None:
+    """Explica por que um arquivo não é um .xlsx legível (None se parece ok)."""
+    inicio = conteudo[:8]
+    if inicio.startswith(b"PK"):
+        return None
+    if inicio.startswith(b"\xd0\xcf\x11\xe0"):
+        if b"E\x00n\x00c\x00r\x00y\x00p\x00t\x00e\x00d\x00P\x00a\x00c\x00k\x00a\x00g\x00e" \
+                in conteudo[:200_000] or b"EncryptedPackage" in conteudo[:200_000]:
+            return ("o arquivo está protegido (rótulo de confidencialidade ou senha do "
+                    "Office). Abra no Excel, remova a proteção ou use 'Salvar como' .xlsx "
+                    "sem rótulo, e envie de novo.")
+        return ("o arquivo está no formato antigo .xls. Abra no Excel e use "
+                "'Salvar como' > Pasta de Trabalho do Excel (.xlsx).")
+    texto = conteudo[:2000].decode("utf-8", errors="ignore").lstrip("﻿").lower()
+    if texto.startswith(("<html", "<!doctype", "<table")) or "<html" in texto[:200]:
+        return ("o arquivo é uma página HTML com extensão .xlsx (algumas exportações fazem "
+                "isso). Abra no Excel e use 'Salvar como' .xlsx.")
+    if ";" in texto or "," in texto:
+        return ("o arquivo parece ser CSV/texto com extensão .xlsx. Abra no Excel e use "
+                "'Salvar como' .xlsx.")
+    return "o arquivo não está em um formato de planilha reconhecido."
+
+
 def ler_exportacao(arquivo: str | bytes | BinaryIO) -> list[dict[str, Any]]:
+    if isinstance(arquivo, (bytes, bytearray)):
+        problema = diagnosticar_arquivo(bytes(arquivo))
+        if problema:
+            raise ValueError(f"Não foi possível ler a planilha: {problema}")
     origem = BytesIO(arquivo) if isinstance(arquivo, (bytes, bytearray)) else arquivo
     try:
         planilha = pd.ExcelFile(origem)
     except Exception as erro:
-        raise ValueError("Não foi possível ler o arquivo como planilha Excel.") from erro
+        raise ValueError(
+            f"Não foi possível ler o arquivo como planilha Excel ({type(erro).__name__}). "
+            "Abra no Excel, use 'Salvar como' .xlsx e envie de novo."
+        ) from erro
     for aba in planilha.sheet_names:
         dados = planilha.parse(aba, header=0)
         por_chave = {chave_coluna(c): c for c in dados.columns}

@@ -95,6 +95,17 @@ class RegrasPurasTests(unittest.TestCase):
         self.assertEqual(separar_cavidade("42-6030,B,/6030,C,"), ("42", "6030B/6030C"))
         self.assertEqual(separar_cavidade("-"), ("", ""))
 
+    def test_file_diagnosis(self):
+        from database.ftq_store import diagnosticar_arquivo
+
+        self.assertIsNone(diagnosticar_arquivo(planilha([])))
+        protegido = b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1" + b"\x00" * 100 + \
+            "EncryptedPackage".encode("utf-16-le")
+        self.assertIn("protegido", diagnosticar_arquivo(protegido))
+        self.assertIn(".xls", diagnosticar_arquivo(b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1" + b"\x00" * 50))
+        self.assertIn("HTML", diagnosticar_arquivo(b"<html><table><tr><td>JIT"))
+        self.assertIn("CSV", diagnosticar_arquivo("JIT;LINHA;POSTO\n1;GEM;P1".encode()))
+
     def test_shift_from_time_including_overnight(self):
         turnos = [SimpleNamespace(id=1, hora_inicio=time(5, 30), hora_fim=time(15, 18)),
                   SimpleNamespace(id=2, hora_inicio=time(15, 18), hora_fim=time(5, 30))]
