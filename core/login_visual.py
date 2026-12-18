@@ -129,8 +129,8 @@ def vitrine_html() -> str:
         f"<div class='qmax-hero' style='--qmax-ciclo:{ciclo}s'>{slides}"
         "<div class='qmax-veu'></div><div class='qmax-hero-texto'>"
         "<div class='qmax-kicker'>Q-MAX · Qualidade</div>"
-        "<h1>Qualidade que sai<br>da nossa linha.</h1>"
-        "<p>Do posto ao teste, do teste à ação: cada defeito vira aprendizado.</p>"
+        "<h1>Dados claros geram<br>decisões precisas.</h1>"
+        "<p>Superando as expectativas do cliente.</p>"
         f"<div class='qmax-prog'>{progresso}</div></div></div>"
     )
 

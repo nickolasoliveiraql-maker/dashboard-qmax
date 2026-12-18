@@ -85,10 +85,10 @@ CSS_CENTRAL = """
 /* ---------- Linha do tempo ---------- */
 .qmax-fluxo-titulo { color: #9c9c9c; font-size: .78rem; font-weight: 800; letter-spacing: .16em;
   text-transform: uppercase; margin: 14px 0 2px; }
-[class*="st-key-qmax_etapa_"] { height: 232px; padding: 16px 16px 12px; border-radius: 16px;
+[class*="st-key-qmax_etapa_"] { height: 270px; padding: 16px 16px 12px; border-radius: 16px;
   border: 1px solid rgba(233, 154, 43, .38);
   background: linear-gradient(160deg, rgba(23, 43, 67, .92), rgba(12, 28, 47, .92));
-  justify-content: space-between; gap: 6px !important;
+  justify-content: flex-start; gap: 8px !important; overflow: hidden;
   animation: qmax-sobe .45s ease-out both;
   transition: transform .18s ease, border-color .18s ease, box-shadow .18s ease; }
 [class*="st-key-qmax_etapa_"]:hover { transform: translateY(-3px); border-color: #e99a2b;
@@ -106,12 +106,18 @@ CSS_CENTRAL = """
 .qmax-etapa-kpi small { color: #9c9c9c; font-size: 12.5px; }
 .qmax-etapa-alerta { font-size: 12.5px; font-weight: 650; margin-top: 4px; color: #ff8f8f; }
 .qmax-etapa-alerta.ok { color: #6fd37f; }
+/* Nada encolhe dentro do card (o texto não invade o botão); o botão vai
+   para o rodapé e a descrição ocupa no máximo 2 linhas. */
+[class*="st-key-qmax_etapa_"] > div { flex-shrink: 0; }
+[class*="st-key-qmax_etapa_"] > div:last-child { margin-top: auto; }
 .qmax-etapa-desc { color: rgba(247, 249, 252, .72); font-size: 12.5px; line-height: 1.35;
-  margin-top: 6px; }
+  margin-top: 6px; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical;
+  overflow: hidden; }
 [class*="st-key-qmax_etapa_"] div.stButton > button,
 [class*="st-key-qmax_base_"] div.stButton > button {
   min-height: 32px; padding: 2px 10px; border-radius: 9px; font-size: 13px; }
-.qmax-vazio { height: 232px; }
+/* Espaçador do mesmo tipo e altura do card: a linha fica reta entre colunas. */
+[class*="st-key-qmax_vazio_"] { height: 270px; }
 
 .qmax-no { position: relative; height: 70px; }
 .qmax-no .qmax-linha { position: absolute; top: 50%; left: -0.75rem; right: -0.75rem;
@@ -149,7 +155,7 @@ CSS_CENTRAL = """
 
 /* Telas estreitas: as colunas empilham; some o "zigue-zague". */
 @media (max-width: 640px) {
-  .qmax-vazio, .qmax-no .qmax-linha, .qmax-no .qmax-haste { display: none; }
+  [class*="st-key-qmax_vazio_"], .qmax-no .qmax-linha, .qmax-no .qmax-haste { display: none; }
   .qmax-no { height: 50px; }
   [class*="st-key-qmax_etapa_"] { height: auto; }
   .qmax-bv { flex-direction: column; }
@@ -253,6 +259,12 @@ def no_html(etapa: Etapa, *, acima: bool, primeiro: bool, ultimo: bool) -> str:
     )
 
 
+def _espacador(numero: int) -> None:
+    # Bloco com conteúdo mínimo: o Streamlit não desenha container vazio.
+    with st.container(key=f"qmax_vazio_{numero}"):
+        st.markdown("&nbsp;")
+
+
 def render_central(
     usuario: dict,
     indicadores: dict[str, Indicador],
@@ -273,7 +285,7 @@ def render_central(
                      ultimo=indice == len(ETAPAS) - 1)
         with coluna:
             if not acima:
-                st.markdown("<div class='qmax-vazio'></div>", unsafe_allow_html=True)
+                _espacador(etapa.numero)
                 st.markdown(no, unsafe_allow_html=True)
             with st.container(key=f"qmax_etapa_{etapa.numero}"):
                 st.markdown(cartao_html(etapa, indicadores.get(etapa.destino)),
@@ -282,7 +294,7 @@ def render_central(
                     navegar(etapa.destino)
             if acima:
                 st.markdown(no, unsafe_allow_html=True)
-                st.markdown("<div class='qmax-vazio'></div>", unsafe_allow_html=True)
+                _espacador(etapa.numero)
 
     base = [b for b in BASE if b.destino != DESTINO_ADMIN or pode_administrar]
     st.markdown("<div class='qmax-fluxo-titulo'>Base do sistema</div>", unsafe_allow_html=True)
