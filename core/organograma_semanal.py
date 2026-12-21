@@ -1,4 +1,4 @@
-"""Tela do Organograma semanal nativo — Fase O, ciclo O2.
+"""Tela do Organograma semanal nativo — Fase O, ciclos O2 e O3.
 
 A grade mostra uma linha por pessoa e uma coluna por dia, com as horas sobre a
 jornada; clicar numa célula mostra as atividades daquele dia. As regras e as
@@ -18,8 +18,8 @@ import plotly.graph_objects as go
 import streamlit as st
 from sqlalchemy.exc import SQLAlchemyError
 
+from config.settings import MAX_SPREADSHEET_FILE_MB
 from core.auth import tem_permissao
-from core.organograma import render_organograma as render_planilha_antiga
 from core.ui_feedback import exibir_erro_operacao
 from core.ui_kit import (
     AQUA,
@@ -37,6 +37,11 @@ from core.ui_kit import (
     recarregar,
 )
 from database.engine import url_configurada
+from database.organograma_import import (
+    PERMISSAO_IMPORTAR,
+    executar_importacao,
+    planejar_importacao,
+)
 from database.organograma_store import (
     DIAS,
     JORNADA_PADRAO,
@@ -55,6 +60,7 @@ from database.organograma_store import (
     criar_atividade,
     definir_semana,
     historico_carga,
+    registrar_realizados,
     semana_deslocada,
     versao_organograma,
 )
@@ -63,7 +69,8 @@ logger = logging.getLogger(__name__)
 
 SECAO_SEMANA = "📊 Semana"
 SECAO_EQUIPE = "👥 Equipe"
-SECAO_PLANILHA = "📥 Planilha antiga"
+SECAO_REALIZADO = "✅ Realizado"
+SECAO_IMPORTAR = "📥 Importar semana"
 SEMANAS_HISTORICO = 8
 CORES_PESSOAS = (AZUL, LARANJA, AQUA, "#f2c94c")
 _CORES_NIVEL = {
@@ -131,6 +138,45 @@ def tabela_atividades(
         if celula is None or (celula[0] in a["pessoas"] and celula[1] == a["dia"])
     ]
     return pd.DataFrame(linhas, columns=["Dia", "Atividade", "Horas", "Responsáveis"])
+
+
+def tabela_realizado(semana: Mapping[str, Any]) -> pd.DataFrame:
+    """Uma linha por atividade e pessoa; sem lançamento, ``Realizado`` é vazio."""
+    nomes = {p["id"]: p["nome"] for p in semana["equipe"]}
+    linhas = []
+    for a in semana["atividades"]:
+        for pessoa_id in a["pessoas"]:
+            feito = a["realizado"].get(pessoa_id)
+            linhas.append({
+                "atividade_id": a["id"], "pessoa_id": pessoa_id, "Dia": DIAS[a["dia"] - 1],
+                "Pessoa": nomes[pessoa_id], "Atividade": a["descricao"], "Previsto": a["horas"],
+                "Realizado": feito["horas"] if feito else None,
+                "Motivo do desvio": feito["motivo"] if feito else "",
+                "Ação corretiva / novo prazo": feito["acao"] if feito else "",
+            })
+    tabela = pd.DataFrame(linhas, columns=[
+        "atividade_id", "pessoa_id", "Dia", "Pessoa", "Atividade", "Previsto", "Realizado",
+        "Motivo do desvio", "Ação corretiva / novo prazo"])
+    return tabela.astype({"Previsto": float, "Realizado": float})
+
+
+def lancamentos_alterados(
+    antes: pd.DataFrame, depois: pd.DataFrame
+) -> list[dict[str, Any]]:
+    """Linhas que mudaram na tabela editável, no formato de ``registrar_realizados``."""
+    campos = {"Realizado": "horas", "Motivo do desvio": "motivo",
+              "Ação corretiva / novo prazo": "acao"}
+
+    def valores(linha) -> dict[str, Any]:
+        return {campo: None if pd.isna(linha[coluna]) or linha[coluna] == "" else linha[coluna]
+                for coluna, campo in campos.items()}
+
+    alterados = []
+    for (_, a), (_, d) in zip(antes.iterrows(), depois.iterrows()):
+        if valores(a) != valores(d):
+            alterados.append({"atividade_id": int(a["atividade_id"]),
+                              "pessoa_id": int(a["pessoa_id"]), **valores(d)})
+    return alterados
 
 
 def figura_historico(historico: pd.DataFrame) -> go.Figure:
@@ -463,6 +509,123 @@ def _tela_semana(usuario: Mapping[str, Any], pode_editar: bool) -> None:
 
 
 # ---------------------------------------------------------------------------
+# Realizado
+# ---------------------------------------------------------------------------
+
+
+def _indicadores_realizado(tabela: pd.DataFrame) -> None:
+    feitos = tabela[tabela["Realizado"].notna()]
+    previsto, realizado = float(feitos["Previsto"].sum()), float(feitos["Realizado"].sum())
+    acima = feitos[feitos["Realizado"].round(2) > feitos["Previsto"].round(2)]
+    nao_feitas = int((feitos["Realizado"] == 0).sum())
+    diferenca = realizado - previsto
+    sinal = "+" if diferenca > 0 else ("−" if diferenca < 0 else "")
+    kpis([
+        {"icone": "✍️", "rotulo": "Lançamentos", "valor": f"{len(feitos)} de {len(tabela)}",
+         "contexto": "atividades por pessoa", "progresso": len(feitos) / len(tabela)},
+        {"icone": "⏱️", "rotulo": "Realizado", "valor": f"{horas_br(realizado)} h",
+         "contexto": f"de {horas_br(previsto)} h previstas nas lançadas"},
+        {"icone": "↔️", "rotulo": "Diferença", "valor": f"{sinal}{horas_br(abs(diferenca))} h",
+         "contexto": "realizado menos previsto",
+         "tom": "alerta" if diferenca > 0 else None},
+        {"icone": "🔴", "rotulo": "Acima do previsto", "valor": len(acima),
+         "contexto": f"{nao_feitas} não realizada(s)",
+         "tom": "alerta" if len(acima) or nao_feitas else "bom"},
+    ])
+
+
+def _tela_realizado(usuario: Mapping[str, Any], pode_editar: bool) -> None:
+    ano, numero = st.session_state.get(_ESTADO_SEMANA) or _semana_atual()
+    url = url_configurada()
+    versao = versao_organograma()
+    try:
+        semana, _ = _dados(url, versao, usuario["email"], ano, numero)
+    except _ERROS as erro:
+        exibir_erro_operacao(logger, "Falha ao carregar o organograma.",
+                             "Não foi possível carregar a semana", erro)
+        return
+    _navegacao(semana)
+    tabela = tabela_realizado(semana)
+    if tabela.empty:
+        st.info("Esta semana não tem atividades planejadas.")
+        return
+    _indicadores_realizado(tabela)
+    colunas = {
+        "atividade_id": None, "pessoa_id": None,
+        "Dia": st.column_config.TextColumn(width="small"),
+        "Pessoa": st.column_config.TextColumn(width="small"),
+        "Atividade": st.column_config.TextColumn(width="medium"),
+        "Previsto": st.column_config.NumberColumn("Previsto (h)", width="small",
+                                                 format="%.4g"),
+        "Realizado": st.column_config.NumberColumn(
+            "Realizado (h)", width=130, format="%.4g", min_value=0.0, max_value=24.0, step=0.01,
+            help="Use 0 para atividade não realizada; apague para desfazer o lançamento."),
+        "Motivo do desvio": st.column_config.TextColumn(width="medium", max_chars=500),
+        "Ação corretiva / novo prazo": st.column_config.TextColumn(width="medium", max_chars=500),
+    }
+    if not pode_editar:
+        st.dataframe(tabela, hide_index=True, width="stretch", column_config=colunas)
+        return
+    st.caption("Preencha direto na tabela e salve. O motivo é obrigatório quando passar do "
+               "previsto ou quando a atividade não for realizada (0 h).")
+    # A chave inclui a versão: depois de salvar, a tabela recomeça dos dados gravados.
+    editada = st.data_editor(
+        tabela, hide_index=True, width="stretch", column_config=colunas, num_rows="fixed",
+        disabled=["Dia", "Pessoa", "Atividade", "Previsto"],
+        key=f"org_realizado_{ano}_{numero}_{versao[0]}")
+    alterados = lancamentos_alterados(tabela, editada)
+    if st.button("Salvar realizado", key="org_realizado_salvar", type="primary",
+                 disabled=not alterados):
+        _executar(lambda: registrar_realizados(alterados, usuario["email"]),
+                  lambda n: f"{n} lançamento(s) salvo(s).")
+    if alterados:
+        st.caption(f"{len(alterados)} linha(s) com alteração ainda não salva.")
+
+
+# ---------------------------------------------------------------------------
+# Importação da planilha
+# ---------------------------------------------------------------------------
+
+
+def _tela_importar(usuario: Mapping[str, Any]) -> None:
+    st.caption("Traz uma semana da planilha “Organograma Semanal” para o sistema. Só entra em "
+               "semana ainda sem atividades; as siglas (N, G…) precisam estar na aba Equipe.")
+    arquivo = st.file_uploader("Planilha do organograma (.xlsx ou .xlsm)", type=["xlsx", "xlsm"],
+                               key="org_importar_arquivo", max_upload_size=MAX_SPREADSHEET_FILE_MB)
+    if arquivo is None:
+        return
+    try:
+        plano = planejar_importacao(arquivo.getvalue(), arquivo.name, usuario["email"])
+    except _ERROS as erro:
+        exibir_erro_operacao(logger, "Falha ao ler a planilha do organograma.",
+                             "Não foi possível ler a planilha", erro)
+        return
+    ano_atual, semana_atual = _semana_atual()
+    prefixo = f"org_importar_{arquivo.file_id if hasattr(arquivo, 'file_id') else arquivo.name}"
+    c1, c2 = st.columns(2)
+    ano = int(c1.number_input("Ano", 2020, 2100, plano.ano or ano_atual, key=f"{prefixo}_ano"))
+    semana = int(c2.number_input("Semana", 1, 53, plano.semana or semana_atual,
+                                 key=f"{prefixo}_semana"))
+    if plano.semana is None:
+        st.warning("A planilha não informa a semana. Confira o número antes de importar.")
+    st.markdown(f"**Pré-visualização:** {len(plano.atividades)} atividade(s)")
+    st.dataframe(plano.tabela(), hide_index=True, width="stretch")
+    if plano.pendencias:
+        st.warning(f"{len(plano.pendencias)} pendência(s) para conferir.")
+        st.dataframe(plano.tabela_pendencias(), hide_index=True, width="stretch")
+    if st.button("Importar semana", key="org_importar_gravar", type="primary",
+                 disabled=not plano.atividades):
+        def gravar() -> int:
+            criadas = executar_importacao(plano, ano, semana, usuario["email"])
+            st.session_state[_ESTADO_SEMANA] = (ano, semana)
+            st.session_state.pop(_ESTADO_CELULA, None)
+            return criadas
+
+        _executar(gravar, lambda n: f"{n} atividade(s) importada(s) para a semana {semana}. "
+                                    f"Veja na aba {SECAO_SEMANA}.")
+
+
+# ---------------------------------------------------------------------------
 # Equipe
 # ---------------------------------------------------------------------------
 
@@ -542,32 +705,37 @@ def render_organograma_semanal(usuario: Mapping[str, Any]) -> None:
         st.error("Seu perfil não tem acesso ao organograma.")
         return
     pode_editar = tem_permissao(usuario, PERMISSAO_EDITAR)
-    secoes = [SECAO_SEMANA]
+    secoes = [SECAO_SEMANA, SECAO_REALIZADO]
     if pode_editar:
         secoes.append(SECAO_EQUIPE)
-    if tem_permissao(usuario, "organograma.importar"):  # até o ciclo O3
-        secoes.append(SECAO_PLANILHA)
-    secao = barra_abas(secoes, "organograma") if len(secoes) > 1 else SECAO_SEMANA
+    if tem_permissao(usuario, PERMISSAO_IMPORTAR):
+        secoes.append(SECAO_IMPORTAR)
+    secao = barra_abas(secoes, "organograma", gestao=[SECAO_EQUIPE, SECAO_IMPORTAR])
     mensagem = st.session_state.pop(_MENSAGEM, None)
     if mensagem:
         st.success(mensagem)
     with area_secao("organograma", secao):
         if secao == SECAO_EQUIPE:
             _tela_equipe(usuario)
-        elif secao == SECAO_PLANILHA:
-            render_planilha_antiga()
+        elif secao == SECAO_IMPORTAR:
+            _tela_importar(usuario)
+        elif secao == SECAO_REALIZADO:
+            _tela_realizado(usuario, pode_editar)
         else:
             _tela_semana(usuario, pode_editar)
 
 
 __all__ = [
     "SECAO_EQUIPE",
-    "SECAO_PLANILHA",
+    "SECAO_IMPORTAR",
+    "SECAO_REALIZADO",
     "SECAO_SEMANA",
     "css_grade",
     "figura_historico",
     "horas_br",
+    "lancamentos_alterados",
     "render_organograma_semanal",
     "rotulo_celula",
     "tabela_atividades",
+    "tabela_realizado",
 ]

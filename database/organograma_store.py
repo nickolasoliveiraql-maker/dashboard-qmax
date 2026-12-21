@@ -11,8 +11,8 @@ Substitui a planilha "Organograma Semanal". Regras confirmadas pelo usuário:
 - nada é apagado: atividade sai do plano por cancelamento, com motivo.
 
 A ocupação usa a jornada atual da pessoa, inclusive para semanas passadas.
-Os campos de realizado/desvio ficam por pessoa em cada atividade ("DIA / N-G"
-na planilha) e passam a ser usados no ciclo O3.
+O realizado é lançado por pessoa em cada atividade ("DIA / N-G" na planilha).
+Passar do previsto, ou não fazer (0 h), exige o motivo do desvio.
 """
 
 from __future__ import annotations
@@ -319,6 +319,7 @@ def _ler_atividades(conexao, semanas: Iterable[int]) -> list[dict[str, Any]]:
         linha["id"]: {
             "id": linha["id"], "semana_id": linha["semana_id"], "dia": linha["dia"],
             "descricao": linha["descricao"], "horas": float(linha["horas"]), "pessoas": [],
+            "realizado": {},
         }
         for linha in conexao.execute(
             select(org_atividades)
@@ -327,13 +328,20 @@ def _ler_atividades(conexao, semanas: Iterable[int]) -> list[dict[str, Any]]:
         ).mappings()
     }
     vinculos = conexao.execute(
-        select(org_atividade_pessoas.c.atividade_id, org_atividade_pessoas.c.pessoa_id)
+        select(org_atividade_pessoas)
         .join(org_atividades, org_atividade_pessoas.c.atividade_id == org_atividades.c.id)
         .where(org_atividades.c.semana_id.in_(semanas), org_atividades.c.ativo.is_(True))
         .order_by(org_atividade_pessoas.c.id)
-    )
-    for atividade_id, pessoa_id in vinculos:
-        atividades[atividade_id]["pessoas"].append(pessoa_id)
+    ).mappings()
+    for vinculo in vinculos:
+        atividade = atividades[vinculo["atividade_id"]]
+        atividade["pessoas"].append(vinculo["pessoa_id"])
+        if vinculo["horas_realizadas"] is not None:
+            atividade["realizado"][vinculo["pessoa_id"]] = {
+                "horas": float(vinculo["horas_realizadas"]),
+                "motivo": vinculo["motivo_desvio"] or "",
+                "acao": vinculo["acao_corretiva"] or "",
+            }
     return list(atividades.values())
 
 
@@ -506,6 +514,19 @@ def _atividade_ativa(conexao, atividade_id: int) -> Mapping[str, Any]:
     return atual
 
 
+def _exigir_sem_realizado(
+    conexao, atividade_id: int, pessoas: Iterable[int] | None = None
+) -> None:
+    """Hora já trabalhada não some do histórico por edição do plano."""
+    vinculo = org_atividade_pessoas.c
+    consulta = select(func.count()).select_from(org_atividade_pessoas).where(
+        vinculo.atividade_id == atividade_id, vinculo.horas_realizadas.is_not(None))
+    if pessoas is not None:
+        consulta = consulta.where(vinculo.pessoa_id.in_(list(pessoas)))
+    if conexao.execute(consulta).scalar():
+        raise ValueError("Já há horas realizadas lançadas; apague o realizado antes.")
+
+
 def atualizar_atividade(
     atividade_id: int,
     usuario: str,
@@ -548,6 +569,7 @@ def atualizar_atividade(
                     ("Pessoas", _siglas(conexao, antigas), _siglas(conexao, novas)))
                 retiradas = antigas - set(novas)
                 if retiradas:
+                    _exigir_sem_realizado(conexao, atual["id"], retiradas)
                     conexao.execute(delete(org_atividade_pessoas).where(
                         vinculo.atividade_id == atual["id"], vinculo.pessoa_id.in_(retiradas)))
                 incluidas = [p for p in novas if p not in antigas]
@@ -573,6 +595,7 @@ def cancelar_atividade(
     with obter_engine(database_url).begin() as conexao:
         ator = exigir_permissao(conexao, usuario, PERMISSAO_EDITAR)
         atual = _atividade_ativa(conexao, atividade_id)
+        _exigir_sem_realizado(conexao, atual["id"])
         conexao.execute(update(org_atividades).where(org_atividades.c.id == atual["id"]).values(
             ativo=False, motivo_cancelamento=motivo, atualizado_em=agora_utc(),
             atualizado_por=ator["email"]))
@@ -614,6 +637,69 @@ def copiar_semana_anterior(
                  f"{len(copiar)} atividade(s) de {_rotulo_semana(ano_origem, semana_origem)}",
                  "CRIAÇÃO")
         return len(copiar)
+
+
+# ---------------------------------------------------------------------------
+# Realizado
+# ---------------------------------------------------------------------------
+
+
+def desvio_exige_motivo(previsto: float, realizado: float) -> bool:
+    """Passou do previsto ou não foi feita; terminar antes não é problema."""
+    return round(realizado, 2) > round(previsto, 2) or realizado == 0
+
+
+def registrar_realizados(
+    lancamentos: Iterable[Mapping[str, Any]], usuario: str, database_url: str | None = None
+) -> int:
+    """Grava horas realizadas, motivo e ação por atividade e pessoa.
+
+    Cada lançamento: ``atividade_id``, ``pessoa_id``, ``horas`` (None apaga o
+    lançamento), ``motivo`` e ``acao``. É tudo ou nada; devolve quantos mudaram.
+    """
+    lancamentos = list(lancamentos)
+    inicializar_esquema(database_url)
+    vinculo = org_atividade_pessoas.c
+    with obter_engine(database_url).begin() as conexao:
+        ator = exigir_permissao(conexao, usuario, PERMISSAO_EDITAR)
+        alterados = 0
+        for item in lancamentos:
+            atividade = _atividade_ativa(conexao, item["atividade_id"])
+            atual = conexao.execute(
+                select(org_atividade_pessoas, org_equipe.c.nome)
+                .join(org_equipe, vinculo.pessoa_id == org_equipe.c.id)
+                .where(vinculo.atividade_id == atividade["id"],
+                       vinculo.pessoa_id == int(item["pessoa_id"]))
+            ).mappings().first()
+            if atual is None:
+                raise ValueError("Essa pessoa não está na atividade.")
+            onde = f"{atual['nome']}, {DIAS[atividade['dia'] - 1].lower()}, “{atividade['descricao']}”"
+            motivo = " ".join(str(item.get("motivo") or "").split())
+            acao = " ".join(str(item.get("acao") or "").split())
+            horas = item.get("horas")
+            if horas is None:
+                if motivo or acao:
+                    raise ValueError(f"{onde}: informe as horas realizadas.")
+            else:
+                horas = _numero(horas, f"{onde}: horas realizadas", permite_zero=True)
+                if desvio_exige_motivo(float(atividade["horas"]), float(horas)) and not motivo:
+                    raise ValueError(f"{onde}: informe o motivo do desvio.")
+            novos = {"horas_realizadas": horas, "motivo_desvio": motivo or None,
+                     "acao_corretiva": acao or None}
+            mudancas = {c: v for c, v in novos.items() if atual[c] != v}
+            if not mudancas:
+                continue
+            conexao.execute(update(org_atividade_pessoas)
+                            .where(vinculo.id == atual["id"]).values(**mudancas))
+            rotulos = {"horas_realizadas": "Horas realizadas",
+                       "motivo_desvio": "Motivo do desvio", "acao_corretiva": "Ação corretiva"}
+            for campo, valor in mudancas.items():
+                _auditar(conexao, ator["email"], ENTIDADE_ATIVIDADE,
+                         _rotulo_semana(atividade["ano"], atividade["semana"]),
+                         f"Atividade #{atividade['id']} — {rotulos[campo]} ({atual['nome']})",
+                         atual[campo], valor, "REALIZADO", motivo)
+            alterados += 1
+        return alterados
 
 
 # ---------------------------------------------------------------------------
@@ -709,9 +795,11 @@ __all__ = [
     "copiar_semana_anterior",
     "criar_atividade",
     "definir_semana",
+    "desvio_exige_motivo",
     "historico_carga",
     "listar_equipe",
     "nivel_carga",
+    "registrar_realizados",
     "segunda_feira",
     "semana_deslocada",
     "versao_organograma",

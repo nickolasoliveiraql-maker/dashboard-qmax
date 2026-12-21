@@ -32,6 +32,7 @@ from database.organograma_store import (
     listar_equipe,
     nivel_carga,
     org_atividades,
+    registrar_realizados,
     segunda_feira,
     semana_deslocada,
     versao_organograma,
@@ -210,6 +211,51 @@ class OrganogramaStoreTests(unittest.TestCase):
             copiar_semana_anterior(2027, 1, QUALIDADE)
         with self.assertRaisesRegex(ValueError, "não tem atividades"):
             copiar_semana_anterior(2027, 10, QUALIDADE)
+
+    def test_actual_hours_rules(self):
+        atividade = criar_atividade(2026, 51, 1, "Dimensional", 3, [self.n, self.g], QUALIDADE)
+
+        def lancar(horas, motivo="", acao="", pessoa=None, usuario=QUALIDADE):
+            return registrar_realizados([{
+                "atividade_id": atividade, "pessoa_id": pessoa or self.n, "horas": horas,
+                "motivo": motivo, "acao": acao}], usuario)
+
+        for mensagem, argumentos in (
+            ("Nickolas, segunda, “Dimensional”: informe o motivo", (3.5,)),
+            ("informe o motivo", (0,)), ("informe as horas", (None, "Só motivo")),
+            ("horas realizadas", (25, "Motivo")),
+        ):
+            with self.subTest(argumentos=argumentos), self.assertRaisesRegex(ValueError, mensagem):
+                lancar(*argumentos)
+        with self.assertRaises(PermissionError):
+            lancar(3, usuario=LEITOR)
+        self.assertEqual(lancar("4,5", "Peça chegou atrasada", "Cobrar fornecedor"), 1)
+        self.assertEqual(lancar(4.5, "Peça chegou atrasada", "Cobrar fornecedor"), 0)
+        self.assertEqual(lancar(2, pessoa=self.g), 1)  # terminou antes: sem motivo
+        realizado = carregar_semana(LEITOR, 2026, 51)["atividades"][0]["realizado"]
+        self.assertEqual(realizado[self.n], {"horas": 4.5, "motivo": "Peça chegou atrasada",
+                                             "acao": "Cobrar fornecedor"})
+        self.assertEqual(realizado[self.g]["horas"], 2.0)
+        self.assertEqual(len(self._auditorias(auditoria.c.tipo_alteracao == "REALIZADO")), 4)
+
+        # Com hora lançada, o plano não apaga a pessoa nem a atividade.
+        with self.assertRaisesRegex(ValueError, "horas realizadas"):
+            cancelar_atividade(atividade, QUALIDADE, motivo="Não será feita")
+        with self.assertRaisesRegex(ValueError, "horas realizadas"):
+            atualizar_atividade(atividade, QUALIDADE, motivo="Troca de pessoa", pessoas=[self.n])
+        lancar(None, pessoa=self.g)
+        self.assertEqual(atualizar_atividade(
+            atividade, QUALIDADE, motivo="Troca de pessoa", pessoas=[self.n]), 1)
+
+    def test_actual_hours_are_all_or_nothing(self):
+        a = criar_atividade(2026, 51, 1, "A", 3, [self.n], QUALIDADE)
+        b = criar_atividade(2026, 51, 2, "B", 3, [self.n], QUALIDADE)
+        with self.assertRaisesRegex(ValueError, "motivo do desvio"):
+            registrar_realizados([
+                {"atividade_id": a, "pessoa_id": self.n, "horas": 3},
+                {"atividade_id": b, "pessoa_id": self.n, "horas": 9}], QUALIDADE)
+        self.assertEqual([x["realizado"] for x in carregar_semana(LEITOR, 2026, 51)["atividades"]],
+                         [{}, {}])
 
     def test_history_includes_empty_weeks(self):
         self._semana_51()

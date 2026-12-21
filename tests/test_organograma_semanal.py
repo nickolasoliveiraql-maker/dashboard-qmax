@@ -11,10 +11,13 @@ from core.auth import aprovar_solicitacao, criar_usuario, provisionar_administra
 from core.cn_management import SECAO_ORGANOGRAMA, secoes_cns
 from core.organograma_semanal import (
     SECAO_EQUIPE,
-    SECAO_PLANILHA,
+    SECAO_IMPORTAR,
+    SECAO_REALIZADO,
     figura_historico,
     horas_br,
+    lancamentos_alterados,
     rotulo_celula,
+    tabela_realizado,
 )
 from database.engine import (
     DATABASE_URL_SECRET,
@@ -30,8 +33,11 @@ from database.organograma_store import (
     historico_carga,
     listar_equipe,
     nivel_carga,
+    registrar_realizados,
     semana_deslocada,
 )
+from core.pdf_batch import ArquivoCertificado as Arquivo
+from tests.test_organograma_import import planilha
 
 QUALIDADE = "qualidade@example.com"
 LEITOR = "leitor@example.com"
@@ -180,11 +186,46 @@ class TelaOrganogramaTests(unittest.TestCase):
         app = self._app()
         self.assertIn(f"org_cel_{self.g}_1", [b.key for b in app.button])
 
-    def test_old_spreadsheet_stays_available_until_o3(self):
+    def test_actual_hours_tab(self):
+        self._equipe()
+        atividade = criar_atividade(*self.semana, 1, "Dimensional", 3, [self.n, self.g], QUALIDADE)
+        antes = tabela_realizado(carregar_semana(LEITOR, *self.semana))
+        self.assertEqual(lancamentos_alterados(antes, antes.copy()), [])
+        depois = antes.copy()
+        depois.loc[0, "Realizado"] = 4.0
+        depois.loc[0, "Motivo do desvio"] = "Peça atrasou"
+        alterados = lancamentos_alterados(antes, depois)
+        self.assertEqual(alterados, [{"atividade_id": atividade, "pessoa_id": self.n,
+                                      "horas": 4.0, "motivo": "Peça atrasou", "acao": None}])
+        registrar_realizados(alterados, QUALIDADE)
+        for email, perfil in ((QUALIDADE, "QUALIDADE"), (LEITOR, "LEITOR")):
+            with self.subTest(perfil=perfil):
+                app = self._app(email, perfil)
+                app.session_state["qmax_abas_organograma"] = SECAO_REALIZADO
+                self._run(app)
+                html = " ".join(m.value for m in app.markdown)
+                self.assertIn("1 de 2", html)
+                self.assertIn("+1 h", html)
+                salvar = [b for b in app.button if b.key == "org_realizado_salvar"]
+                self.assertEqual(len(salvar), int(perfil == "QUALIDADE"))
+
+    def test_import_screen_previews_and_saves(self):
+        self._equipe()
         app = self._app()
-        app.session_state["qmax_abas_organograma"] = SECAO_PLANILHA
-        self._run(app)
-        self.assertIn("não fica guardada", " ".join(c.value for c in app.caption))
+        app.session_state["qmax_abas_organograma"] = SECAO_IMPORTAR
+        arquivo = Arquivo("semana.xlsx", planilha([("Dimensional", 3, "NG")], semana=20))
+        with patch("core.organograma_semanal.st.file_uploader", return_value=arquivo):
+            self._run(app)
+            self.assertEqual(app.dataframe[0].value["Responsáveis"].tolist(), ["N + G"])
+            self._run(app.button(key="org_importar_gravar").click())
+        self.assertIn("1 atividade(s) importada(s) para a semana 20",
+                      " ".join(s.value for s in app.success))
+        self.assertEqual(len(carregar_semana(LEITOR, date.today().isocalendar().year, 20)
+                             ["atividades"]), 1)
+        with patch("core.organograma_semanal.st.file_uploader",
+                   return_value=Arquivo("ruim.xlsx", b"nao e excel")):
+            self._run(app)
+        self.assertIn("não é uma planilha Excel válida", app.error[0].value)
 
     def test_history_groups_extra_people(self):
         ids = [adicionar_pessoa(f"P{i}", f"Pessoa {i}", QUALIDADE) for i in range(6)]
