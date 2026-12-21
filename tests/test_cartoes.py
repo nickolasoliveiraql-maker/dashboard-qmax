@@ -8,10 +8,22 @@ from unittest.mock import patch
 from urllib.parse import unquote
 
 import openpyxl
+import pandas as pd
 from sqlalchemy import select
 from streamlit.testing.v1 import AppTest
 
 from core.auth import aprovar_solicitacao, criar_usuario, provisionar_administrador
+from core.cartoes_visual import PERIODO_12_MESES, filtrar_periodo, periodos, rotulo_mes
+from core.qualidade_cartoes import (
+    SECAO_ACOES,
+    SECAO_LANCAR,
+    SECAO_METAS,
+    SECAO_PAINEL,
+    buscar_texto,
+    indicadores,
+    preparar_fila,
+    secoes_cartoes,
+)
 from database.audit_store import MODULO_QUALIDADE, auditoria
 from database.cartoes_import import executar_importacao, planejar_importacao
 from database.cartoes_store import (
@@ -22,7 +34,9 @@ from database.cartoes_store import (
     email_cobranca,
     listar_cartoes,
     registrar_cobranca,
+    resumir_cartoes,
     situacao_prazo,
+    versao_dados_cartoes,
 )
 from database.colaboradores_sync import executar_sincronizacao, planejar_sincronizacao
 from database.engine import (
@@ -44,6 +58,16 @@ def _tela(email, perfil):
     from core.qualidade_cartoes import render_cartoes
 
     render_cartoes({"email": email, "perfil": perfil, "nome": "Teste"})
+
+
+def _detalhe(email, perfil, numero):
+    from core.qualidade_cartoes import SITUACAO_TODAS, _detalhe_cartao, preparar_fila
+    from database.cartoes_store import listar_cartoes
+    from datetime import date
+
+    fila = preparar_fila(listar_cartoes(email), SITUACAO_TODAS, date.today())
+    cartao = fila.set_index("Nº", drop=False).loc[numero].to_dict()
+    _detalhe_cartao({"email": email, "perfil": perfil, "nome": "Teste"}, cartao)
 
 
 def planilha_forms() -> bytes:
@@ -233,15 +257,26 @@ class CartoesTests(unittest.TestCase):
         leitor = AppTest.from_function(_tela, args=(LEITOR, "LEITOR"), default_timeout=30)
         leitor.run()
         self.assertFalse(leitor.exception, leitor.exception)
-        self.assertEqual(leitor.radio(key="cq_secao").options,
-                         ["📋 Operacional", "🎯 Metas e Target"])
+        self.assertEqual(secoes_cartoes({"perfil": "LEITOR"}),
+                         [SECAO_PAINEL, SECAO_ACOES, SECAO_METAS])
+        self.assertIn("Ações abertas", " ".join(m.value for m in leitor.markdown))
+        leitor.session_state["qmax_abas_cartoes"] = SECAO_ACOES
+        leitor.run()
+        self.assertFalse(leitor.exception, leitor.exception)
+        self.assertIn("Nenhuma ação vencida", leitor.success[0].value)
+        leitor.session_state["cq_situacao"] = "NO PRAZO"
+        leitor.run()
         self.assertEqual(len(leitor.dataframe), 1)
+        detalhe = AppTest.from_function(_detalhe, args=(LEITOR, "LEITOR", 1), default_timeout=30)
+        detalhe.run()
+        self.assertFalse(detalhe.exception, detalhe.exception)
+        self.assertEqual(len(detalhe.tabs), 0)  # leitor vê, mas não trata
 
         app = AppTest.from_function(_tela, args=(QUALIDADE, "QUALIDADE"), default_timeout=30)
         app.run()
         self.assertFalse(app.exception, app.exception)
-        self.assertIn("✔ Concluir", [t.label for t in app.tabs])
-        app.radio(key="cq_secao").set_value("➕ Lançar cartão").run()
+        app.session_state["qmax_abas_cartoes"] = SECAO_LANCAR
+        app.run()
         app.text_input(key="cq_matricula").input("300").run()
         self.assertIn("Bruno Líder", app.success[0].value)
         app.text_input[1].input("Posto 7")  # área observada
@@ -251,6 +286,44 @@ class CartoesTests(unittest.TestCase):
         self.assertFalse(app.exception, app.exception)
         self.assertIn("Cartão nº 2 lançado", app.success[0].value)
         self.assertEqual(sorted(listar_cartoes(LEITOR)["Nº"].tolist()), [1, 2])
+
+        tratar = AppTest.from_function(_detalhe, args=(QUALIDADE, "QUALIDADE", 1),
+                                       default_timeout=30)
+        tratar.run()
+        self.assertFalse(tratar.exception, tratar.exception)
+        self.assertIn("✔ Concluir", [t.label for t in tratar.tabs])
+        tratar.text_area(key="cq_conc_evid_1").input("Foto do posto").run()
+        tratar.button(key="cq_conc_btn_1").click().run()
+        self.assertFalse(tratar.exception, tratar.exception)
+        self.assertEqual(listar_cartoes(LEITOR, status="CONCLUÍDO")["Nº"].tolist(), [1])
+
+    def test_queue_summary_and_periods(self):
+        atrasado = criar_cartao(self.dados(
+            data_observacao=HOJE - timedelta(days=60), prazo=HOJE - timedelta(days=40)), QUALIDADE)
+        recente = criar_cartao(self.dados(
+            data_observacao=HOJE - timedelta(days=9), prazo=HOJE - timedelta(days=3)), QUALIDADE)
+        criar_cartao(self.dados(prazo=HOJE), QUALIDADE)
+        self.assertEqual(resumir_cartoes(), (3, 2))
+        versao = versao_dados_cartoes()
+        registrar_cobranca(recente, QUALIDADE)
+        self.assertNotEqual(versao_dados_cartoes(), versao)
+
+        tabela = listar_cartoes(LEITOR)
+        fila = preparar_fila(tabela, "VENCIDA", HOJE)
+        self.assertEqual(fila["Nº"].tolist(), [atrasado, recente])  # mais antiga primeiro
+        self.assertEqual(fila["Dias de atraso"].tolist(), [40, 3])
+        self.assertEqual(preparar_fila(tabela, "NO PRAZO", HOJE)["Dias de atraso"].count(), 0)
+        self.assertEqual(indicadores(tabela), {"total": 3, "abertos": 3, "vencidos": 2,
+                                               "sem_prazo": 0, "concluidos": 0})
+        self.assertEqual(len(buscar_texto(tabela, "bruno LÍDER")), 3)
+        self.assertTrue(buscar_texto(tabela, "inexistente").empty)
+        mes = rotulo_mes(pd.Period(HOJE - timedelta(days=60), freq="M"))
+        self.assertIn(mes, periodos(tabela))
+        self.assertEqual(filtrar_periodo(tabela, mes, HOJE)["Nº"].tolist(), [atrasado])
+        self.assertEqual(len(filtrar_periodo(tabela, PERIODO_12_MESES, HOJE)), 3)
+        self.assertTrue(
+            filtrar_periodo(tabela, PERIODO_12_MESES, HOJE + timedelta(days=800)).empty)
+        self.assertTrue(preparar_fila(tabela.iloc[0:0], "VENCIDA", HOJE).empty)
 
 
 if __name__ == "__main__":

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from datetime import date, timedelta
+import hashlib
 import logging
 from typing import Any, Mapping
 
@@ -11,7 +12,20 @@ import streamlit as st
 from sqlalchemy.exc import SQLAlchemyError
 
 from core.auth import TAMANHO_MINIMO_MOTIVO, tem_permissao
+from core.calibracao_visual import figura_contagem
+from core.cartoes_visual import (
+    MESES as _MESES,
+    PERIODO_TUDO,
+    SITUACOES,
+    figura_cartoes_mes,
+    figura_evolucao,
+    figura_gestores,
+    figura_vencidas_setor,
+    filtrar_periodo,
+    periodos,
+)
 from core.ui_feedback import confirmar_acao_sensivel, exibir_erro_operacao
+from core.ui_kit import CONFIG_PLOTLY, area_secao, barra_abas, kpis, recarregar
 from database.cartoes_import import (
     PERMISSAO_IMPORTAR,
     executar_importacao,
@@ -20,7 +34,6 @@ from database.cartoes_import import (
 from database.cartoes_store import (
     PERMISSAO_EDITAR,
     STATUS_ABERTO,
-    STATUS_CARTAO,
     atualizar_cartao,
     buscar_observador,
     cancelar_cartao,
@@ -30,18 +43,23 @@ from database.cartoes_store import (
     listar_cartoes,
     registrar_cobranca,
     registrar_resposta_setor,
+    versao_dados_cartoes,
 )
+from database.engine import url_configurada
 from database.master_data import listar_registros, opcoes_referencia
 from database.metas_import import executar_target, planejar_target
 from database.metas_store import (
     PAPEIS,
     PAPEL_GERENTE,
+    PAPEL_LIDER,
     adicionar_gestor,
     ajustar_target,
     atualizar_gestor,
     calcular_target,
     definir_meta_mensal,
+    evolucao_anual,
     listar_gestores,
+    versao_metas,
 )
 
 
@@ -49,15 +67,26 @@ logger = logging.getLogger(__name__)
 
 PAINEL_CARTOES = "Cartões Q-MAX"
 _ERROS = (SQLAlchemyError, ValueError, PermissionError)
-_MESES = ["Jan", "Fev", "Mar", "Abr", "Mai", "Jun", "Jul", "Ago", "Set", "Out", "Nov", "Dez"]
 _ICONES_SITUACAO = {
     "VENCIDA": "🔴 Vencida", "NO PRAZO": "🟢 No prazo", "SEM PRAZO": "⚪ Sem prazo",
     "CONCLUÍDA": "✔ Concluída", "CANCELADA": "✖ Cancelada",
 }
 _COLUNAS_TABELA = [
-    "Nº", "Data", "Situação", "Observador", "Líder", "Turno", "Área observada",
-    "Não conformidade", "Ação", "Setor", "Responsável", "Prazo", "Cobranças",
+    "Nº", "Situação", "Dias de atraso", "Setor", "Responsável", "Área observada",
+    "Não conformidade", "Ação", "Prazo", "Cobranças", "Data", "Observador", "Líder", "Turno",
 ]
+_COLUNAS_BUSCA = ("Observador", "Área observada", "Ação", "Responsável", "Líder")
+SITUACAO_TODAS = "TODAS"
+_FILTROS_SITUACAO = {
+    "VENCIDA": "🔴 Vencidas", "NO PRAZO": "🟢 No prazo", "SEM PRAZO": "⚪ Sem prazo",
+    "CONCLUÍDA": "✔ Concluídas", "CANCELADA": "✖ Canceladas", SITUACAO_TODAS: "Todas",
+}
+
+SECAO_PAINEL = "📊 Painel"
+SECAO_ACOES = "📋 Tratar ações"
+SECAO_METAS = "🎯 Metas"
+SECAO_LANCAR = "➕ Lançar cartão"
+SECAO_IMPORTAR = "📥 Importar"
 
 
 def _erro(contexto: str, mensagem: str, erro: Exception) -> None:
@@ -68,100 +97,207 @@ def _motivo_valido(texto: str) -> bool:
     return len((texto or "").strip()) >= TAMANHO_MINIMO_MOTIVO
 
 
-def filtrar_situacao(tabela: pd.DataFrame, situacao: str) -> pd.DataFrame:
-    if situacao == "Todas" or tabela.empty:
-        return tabela
-    return tabela[tabela["Situação"] == situacao]
-
-
-def indicadores(tabela: pd.DataFrame) -> dict[str, Any]:
-    total = len(tabela)
-    concluidos = int((tabela["Status"] == "CONCLUÍDO").sum()) if total else 0
+def indicadores(tabela: pd.DataFrame) -> dict[str, int]:
+    situacao = tabela["Situação"]
     return {
-        "Cartões": total,
-        "Abertos": int((tabela["Status"] == STATUS_ABERTO).sum()) if total else 0,
-        "Vencidos": int((tabela["Situação"] == "VENCIDA").sum()) if total else 0,
-        "Concluídos": concluidos,
-        "% concluídos": f"{concluidos / total:.0%}" if total else "—",
+        "total": len(tabela),
+        "abertos": int((tabela["Status"] == STATUS_ABERTO).sum()),
+        "vencidos": int((situacao == "VENCIDA").sum()),
+        "sem_prazo": int((situacao == "SEM PRAZO").sum()),
+        "concluidos": int((situacao == "CONCLUÍDA").sum()),
     }
 
 
-# ---------------------------------------------------------------------------
-# Operacional
-# ---------------------------------------------------------------------------
+def preparar_fila(tabela: pd.DataFrame, situacao: str, hoje: date) -> pd.DataFrame:
+    """Fila de trabalho: dias de atraso calculados e o mais urgente primeiro
+    (vencidas e no prazo pelo prazo; sem prazo pela data; demais, recentes)."""
+    fila = tabela if situacao == SITUACAO_TODAS else tabela[tabela["Situação"] == situacao]
+    prazos = pd.to_datetime(fila["Prazo"], errors="coerce")
+    atraso = (pd.Timestamp(hoje) - prazos).dt.days.where(fila["Situação"] == "VENCIDA")
+    fila = fila.assign(**{"Dias de atraso": atraso.astype("Int64")})
+    if situacao in ("VENCIDA", "NO PRAZO"):
+        return fila.sort_values(["Prazo", "Nº"])
+    return fila.sort_values(["Data", "Nº"], ascending=situacao == "SEM PRAZO")
 
 
-def _tela_operacional(usuario: Mapping[str, Any]) -> None:
-    hoje = date.today()
+def buscar_texto(tabela: pd.DataFrame, termo: str) -> pd.DataFrame:
+    termo = " ".join(str(termo or "").split()).casefold()
+    if not termo or tabela.empty:
+        return tabela
+    achou = pd.Series(False, index=tabela.index)
+    for coluna in _COLUNAS_BUSCA:
+        achou |= tabela[coluna].astype(str).str.casefold().str.contains(termo, regex=False)
+    return tabela[achou]
+
+
+@st.cache_data(ttl=600, max_entries=8, show_spinner=False)
+def _cartoes_em_cache(database_url: str, versao: tuple, email: str, hoje: date) -> pd.DataFrame:
+    # versao/hoje só entram na chave: mudam a cada ação e na virada do dia.
+    return listar_cartoes(email)
+
+
+@st.cache_data(ttl=600, max_entries=16, show_spinner=False)
+def _target_em_cache(database_url: str, versao: tuple, email: str, ano: int,
+                     mes: int) -> dict[str, Any]:
+    return calcular_target(email, ano, mes)
+
+
+@st.cache_data(ttl=600, max_entries=8, show_spinner=False)
+def _evolucao_em_cache(database_url: str, versao: tuple, email: str, ano: int) -> pd.DataFrame:
+    return evolucao_anual(email, ano)
+
+
+def _carregar_cartoes(usuario: Mapping[str, Any]) -> pd.DataFrame | None:
     try:
-        setores = opcoes_referencia("setores", usuario["email"], incluir_inativos=True)
-    except _ERROS as erro:
-        _erro("Falha ao carregar setores.", "Não foi possível carregar os setores", erro)
-        return
-    c1, c2, c3, c4, c5 = st.columns([1, 1, 1.2, 1.6, 1.2])
-    ano = c1.selectbox("Ano", [hoje.year - offset for offset in range(4)], key="cq_ano")
-    mes = c2.selectbox(
-        "Mês", [None, *range(1, 13)], index=hoje.month if ano == hoje.year else 0,
-        format_func=lambda m: "Todos" if m is None else _MESES[m - 1], key="cq_mes",
-    )
-    status = c3.selectbox("Status", ["Todos", *STATUS_CARTAO], key="cq_status")
-    setor = c4.selectbox(
-        "Setor", [None, *setores], format_func=lambda s: "Todos" if s is None else setores[s],
-        key="cq_setor",
-    )
-    situacao = c5.selectbox(
-        "Situação", ["Todas", "VENCIDA", "NO PRAZO", "SEM PRAZO", "CONCLUÍDA", "CANCELADA"],
-        key="cq_situacao",
-    )
-    busca = st.text_input(
-        "Buscar", placeholder="Observador, líder, área, ação ou responsável", key="cq_busca"
-    )
-    try:
-        tabela = listar_cartoes(
-            usuario["email"], ano=ano, mes=mes,
-            status=None if status == "Todos" else status, setor_id=setor, busca=busca,
-        )
+        return _cartoes_em_cache(url_configurada(), versao_dados_cartoes(),
+                                 usuario["email"], date.today())
     except _ERROS as erro:
         _erro("Falha ao listar cartões.", "Não foi possível carregar os cartões", erro)
+        return None
+
+
+# ---------------------------------------------------------------------------
+# Painel
+# ---------------------------------------------------------------------------
+
+
+def _tela_painel(usuario: Mapping[str, Any]) -> None:
+    todos = _carregar_cartoes(usuario)
+    if todos is None:
         return
-    tabela = filtrar_situacao(tabela, situacao)
-    for coluna, (rotulo, valor) in zip(st.columns(5), indicadores(tabela).items()):
-        coluna.metric(rotulo, valor)
+    if todos.empty:
+        st.info("Ainda não há cartões lançados.")
+        return
+    hoje = date.today()
+    coluna, _ = st.columns([1, 3])
+    periodo = coluna.selectbox("Período (data da observação)", periodos(todos), key="cq_periodo")
+    tabela = filtrar_periodo(todos, periodo, hoje)
     if tabela.empty:
-        st.info("Nenhum cartão para os filtros selecionados.")
+        st.info("Nenhum cartão no período selecionado.")
         return
-    exibicao = tabela[_COLUNAS_TABELA].copy()
-    exibicao["Situação"] = exibicao["Situação"].map(_ICONES_SITUACAO)
-    st.dataframe(
-        exibicao, hide_index=True, width="stretch",
+    n = indicadores(tabela)
+    vencidas = tabela[tabela["Situação"] == "VENCIDA"]
+    conclusao = n["concluidos"] / n["total"]
+    sem_cobranca = int((vencidas["Cobranças"] == 0).sum())
+    kpis([
+        {"icone": "🗂️", "rotulo": "Cartões", "valor": n["total"], "contexto": periodo.lower()},
+        {"icone": "📂", "rotulo": "Ações abertas", "valor": n["abertos"],
+         "contexto": "ainda sem conclusão"},
+        {"icone": "🔴", "rotulo": "Vencidas", "valor": n["vencidos"],
+         "contexto": f"{sem_cobranca} nunca cobradas" if n["vencidos"] else "nenhuma em atraso",
+         "tom": "alerta" if n["vencidos"] else "bom"},
+        {"icone": "⚪", "rotulo": "Sem prazo", "valor": n["sem_prazo"],
+         "contexto": "definir o prazo com o setor", "tom": "atencao" if n["sem_prazo"] else None},
+        {"icone": "✅", "rotulo": "Concluídas", "valor": f"{conclusao:.0%}",
+         "contexto": f"{n['concluidos']} de {n['total']} cartões", "progresso": conclusao},
+    ])
+    fora = int((todos["Situação"] == "VENCIDA").sum()) - n["vencidos"]
+    if fora:
+        st.caption(f"⚠ Há mais {fora} ação(ões) vencida(s) fora deste período; "
+                   f"“{SECAO_ACOES}” mostra todas.")
+    ativos = tabela[tabela["Situação"].isin(SITUACOES)]
+    if not ativos.empty:
+        st.plotly_chart(figura_cartoes_mes(ativos), width="stretch", config=CONFIG_PLOTLY,
+                        key="cq_fig_mes")
+    esquerda, direita = st.columns(2)
+    with esquerda:
+        if vencidas.empty:
+            st.success("Nenhuma ação vencida no período.")
+        else:
+            st.plotly_chart(figura_vencidas_setor(vencidas), width="stretch",
+                            config=CONFIG_PLOTLY, key="cq_fig_setor")
+    contagem = (tabela["Não conformidade"].value_counts().head(10)
+                .rename_axis("Não conformidade").reset_index(name="Quantidade"))
+    direita.plotly_chart(
+        figura_contagem(contagem, "Não conformidade", "Não conformidades mais frequentes (top 10)",
+                        len(tabela), unidade="cartão(ões)"),
+        width="stretch", config=CONFIG_PLOTLY, key="cq_fig_nc",
+    )
+
+
+# ---------------------------------------------------------------------------
+# Tratar ações
+# ---------------------------------------------------------------------------
+
+
+def _tela_acoes(usuario: Mapping[str, Any]) -> None:
+    todos = _carregar_cartoes(usuario)
+    if todos is None:
+        return
+    if todos.empty:
+        st.info("Ainda não há cartões lançados.")
+        return
+    hoje = date.today()
+    c1, c2, c3 = st.columns([1.2, 1.2, 2])
+    setor = c1.selectbox("Setor", ["Todos", *sorted(todos["Setor"].unique())], key="cq_setor")
+    opcoes = [PERIODO_TUDO, *(p for p in periodos(todos) if p != PERIODO_TUDO)]
+    periodo = c2.selectbox("Período", opcoes, key="cq_acoes_periodo")
+    busca = c3.text_input("Buscar", placeholder="Observador, líder, área, ação ou responsável",
+                          key="cq_busca")
+    tabela = buscar_texto(filtrar_periodo(todos, periodo, hoje), busca)
+    if setor != "Todos":
+        tabela = tabela[tabela["Setor"] == setor]
+    contagem = tabela["Situação"].value_counts()
+    situacao = st.pills(
+        "Situação", list(_FILTROS_SITUACAO), default="VENCIDA", key="cq_situacao",
+        label_visibility="collapsed",
+        format_func=lambda s: f"{_FILTROS_SITUACAO[s]} · "
+                              f"{len(tabela) if s == SITUACAO_TODAS else int(contagem.get(s, 0))}",
+    ) or SITUACAO_TODAS
+    fila = preparar_fila(tabela, situacao, hoje)
+    if fila.empty:
+        if situacao == "VENCIDA":
+            st.success("Nenhuma ação vencida para estes filtros.")
+        else:
+            st.info("Nenhum cartão para os filtros selecionados.")
+        return
+    # A chave muda com as linhas exibidas: a seleção nunca "escorrega" para
+    # outro cartão depois de concluir um ou trocar o filtro.
+    assinatura = hashlib.sha1(",".join(map(str, fila["Nº"])).encode()).hexdigest()[:12]
+    evento = st.dataframe(
+        fila[_COLUNAS_TABELA].assign(**{"Situação": fila["Situação"].map(_ICONES_SITUACAO)}),
+        hide_index=True, width="stretch", on_select="rerun", selection_mode="single-row",
+        key=f"cq_fila_{assinatura}",
         column_config={
-            "Data": st.column_config.DateColumn(format="DD/MM/YYYY"),
+            "Data": st.column_config.DateColumn("Observado em", format="DD/MM/YYYY"),
             "Prazo": st.column_config.DateColumn(format="DD/MM/YYYY"),
+            "Dias de atraso": st.column_config.NumberColumn("Atraso", format="%d dias"),
         },
     )
+    linhas = evento.selection.rows if evento is not None else []
+    if linhas and linhas[0] < len(fila):
+        _detalhe_cartao(usuario, fila.iloc[linhas[0]].to_dict())
+    else:
+        st.caption("👆 Clique na caixa à esquerda de uma linha para abrir o cartão"
+                   + (" e tratar a ação." if tem_permissao(usuario, PERMISSAO_EDITAR) else "."))
     st.download_button(
-        "⬇️ Exportar (CSV)", tabela.to_csv(index=False, sep=";").encode("utf-8-sig"),
-        file_name=f"cartoes_qmax_{ano}_{mes or 'ano'}.csv", mime="text/csv",
-        key="cq_exportar",
+        "⬇️ Exportar lista (CSV)", fila.to_csv(index=False, sep=";").encode("utf-8-sig"),
+        file_name=f"cartoes_qmax_{hoje:%Y%m%d}.csv", mime="text/csv", key="cq_exportar",
     )
-    if tem_permissao(usuario, PERMISSAO_EDITAR):
-        abertos = tabela[tabela["Status"] == STATUS_ABERTO]
-        if not abertos.empty:
-            _acoes_cartao(usuario, abertos)
 
 
-def _acoes_cartao(usuario: Mapping[str, Any], abertos: pd.DataFrame) -> None:
-    st.markdown("#### Tratar cartão aberto")
-    por_numero = {int(l["Nº"]): l for l in abertos.to_dict("records")}
-    numero = st.selectbox(
-        "Cartão", list(por_numero), key="cq_tratar",
-        format_func=lambda n: (
-            f"Nº {n} · {por_numero[n]['Setor']} · {por_numero[n]['Área observada'][:50]}"
-            f" · {_ICONES_SITUACAO[por_numero[n]['Situação']]}"
-        ),
-    )
-    cartao = por_numero[numero]
-    st.caption(f"Ação: {cartao['Ação']}")
+def _detalhe_cartao(usuario: Mapping[str, Any], cartao: Mapping[str, Any]) -> None:
+    numero = int(cartao["Nº"])
+    with st.container(border=True):
+        atraso = cartao.get("Dias de atraso")
+        st.markdown(f"#### Cartão nº {numero} · {_ICONES_SITUACAO[cartao['Situação']]}"
+                    + ("" if pd.isna(atraso) else f" há {int(atraso)} dia(s)"))
+        esquerda, direita = st.columns(2)
+        for coluna, campos in (
+            (esquerda, ("Ação", "Não conformidade", "Detalhe", "Área observada")),
+            (direita, ("Setor", "Responsável", "Resposta do setor", "Evidência")),
+        ):
+            for campo in campos:
+                if str(cartao[campo] or "").strip():
+                    # st.text: o conteúdo é digitado por usuários, não é markdown.
+                    coluna.caption(campo)
+                    coluna.text(str(cartao[campo]))
+        if cartao["Status"] == STATUS_ABERTO and tem_permissao(usuario, PERMISSAO_EDITAR):
+            _acoes_cartao(usuario, cartao)
+
+
+def _acoes_cartao(usuario: Mapping[str, Any], cartao: Mapping[str, Any]) -> None:
+    numero = int(cartao["Nº"])
     concluir, cobrar, resposta, prazo, cancelar = st.tabs(
         ["✔ Concluir", "✉️ Cobrar setor", "💬 Resposta do setor", "📅 Prazo", "✖ Cancelar"]
     )
@@ -226,7 +362,7 @@ def _executar(acao, sucesso: str, falha: str) -> None:
         _erro(f"Falha: {falha}.", falha, erro)
     else:
         st.session_state["cq_mensagem"] = sucesso
-        st.rerun()
+        recarregar()
 
 
 # ---------------------------------------------------------------------------
@@ -303,7 +439,7 @@ def _tela_lancar(usuario: Mapping[str, Any]) -> None:
         else:
             st.session_state["cq_mensagem"] = f"Cartão nº {numero} lançado."
             st.session_state["cq_limpar_matricula"] = True
-            st.rerun()
+            recarregar()
 
 
 # ---------------------------------------------------------------------------
@@ -359,7 +495,7 @@ def _tela_importar(usuario: Mapping[str, Any]) -> None:
             "Histórico importado: {cartoes} cartão(ões), {setores} setor(es) e "
             "{nao_conformidades} não conformidade(s) novos no cadastro.".format(**resultado)
         )
-        st.rerun()
+        recarregar()
 
 
 # ---------------------------------------------------------------------------
@@ -380,7 +516,9 @@ def _tela_metas(usuario: Mapping[str, Any]) -> None:
     mes = c2.selectbox("Mês", list(range(1, 13)), index=hoje.month - 1,
                        format_func=lambda m: _MESES[m - 1], key="mt_mes")
     try:
-        painel = calcular_target(email, ano, mes)
+        versao = (versao_metas(), versao_dados_cartoes())
+        painel = _target_em_cache(url_configurada(), versao, email, ano, mes)
+        evolucao = _evolucao_em_cache(url_configurada(), versao, email, ano)
     except _ERROS as erro:
         _erro("Falha ao calcular target.", "Não foi possível calcular o target", erro)
         return
@@ -392,38 +530,56 @@ def _tela_metas(usuario: Mapping[str, Any]) -> None:
     realizado = int(gerentes["Realizado"].sum()) if not gerentes.empty else 0
     alvo = float(gerentes["Target"].sum()) if not gerentes.empty else float(meta or 0)
     atingimento = realizado / alvo if alvo else 0.0
-    for coluna, (rotulo, valor) in zip(st.columns(4), (
-        ("Meta do mês", f"{alvo:,.0f}".replace(",", ".")),
-        ("Realizado (gerentes)", realizado),
-        ("Atingimento", f"{_farol(atingimento)} {atingimento:.0%}"),
-        ("Faltam", max(0, round(alvo - realizado))),
-    )):
-        coluna.metric(rotulo, valor)
-    st.caption(
-        "Target = meta × (peso × M.O) ÷ soma do grupo, ou o valor ajustado no mês. "
-        "M.O = equipe ativa no RH (afastados fora). Semanas pelos dias úteis."
-    )
+    faltam = max(0, round(alvo - realizado))
+    tom = "alerta" if atingimento < 0.8 else "atencao" if atingimento < 1 else "bom"
+    kpis([
+        {"icone": "🎯", "rotulo": "Meta do mês", "valor": round(alvo),
+         "contexto": f"cartões em {_MESES[mes - 1]}/{ano}"},
+        {"icone": "🗂️", "rotulo": "Realizado", "valor": realizado,
+         "contexto": "equipes dos gerentes"},
+        {"icone": _farol(atingimento), "rotulo": "Atingimento", "valor": f"{atingimento:.0%}",
+         "contexto": "verde a partir de 100%, amarelo de 80%", "progresso": atingimento,
+         "tom": tom},
+        {"icone": "⏳", "rotulo": "Faltam", "valor": faltam,
+         "contexto": "para fechar a meta" if faltam else "meta atingida",
+         "tom": None if faltam else "bom"},
+    ])
     if tabela.empty:
         st.info("Nenhum gestor cadastrado na meta.")
     else:
-        for papel, aba in zip(PAPEIS, st.tabs(["Gerentes", "Líderes"])):
-            with aba:
-                grupo = tabela[tabela["Papel"] == papel].copy()
-                if grupo.empty:
-                    st.info("Nenhum gestor neste grupo.")
-                    continue
-                grupo["Farol"] = grupo["Atingimento"].map(_farol)
-                grupo["Atingimento"] = grupo["Atingimento"].map(lambda v: f"{v:.0%}")
-                grupo["Target"] = grupo.apply(
-                    lambda l: f"{l['Target']:.1f}" + (" ✎" if l["Ajustado"] else ""), axis=1
-                )
-                colunas = ["Farol", "Gestor", "Turno", "Peso", "M.O", "Target calculado",
-                           "Target", "Realizado", "Pendente", "Atingimento"]
-                semanais = [c for c in grupo.columns if c.startswith(("Target S", "Realizado S"))]
-                st.dataframe(grupo[colunas + semanais], hide_index=True, width="stretch")
-                st.caption("✎ = target ajustado manualmente neste mês.")
+        rotulos = {"Gerentes": PAPEL_GERENTE, "Líderes": PAPEL_LIDER}
+        aba = barra_abas(list(rotulos), "metas_papel")
+        with area_secao("metas_papel", aba):
+            _grupo_metas(tabela[tabela["Papel"] == rotulos[aba]])
+        if evolucao["Target"].any() or evolucao["Realizado"].any():
+            st.plotly_chart(figura_evolucao(evolucao, ano, hoje), width="stretch",
+                            config=CONFIG_PLOTLY, key="mt_fig_evolucao")
+            st.caption("Meses passados usam a M.O atual do cadastro, com os ajustes de cada mês.")
     if editar:
         _edicao_metas(usuario, ano, mes, meta, tabela)
+
+
+def _grupo_metas(grupo: pd.DataFrame) -> None:
+    if grupo.empty:
+        st.info("Nenhum gestor neste grupo.")
+        return
+    st.plotly_chart(figura_gestores(grupo), width="stretch", config=CONFIG_PLOTLY,
+                    key="mt_fig_gestores")
+    detalhe = grupo.copy()
+    detalhe["Farol"] = detalhe["Atingimento"].map(_farol)
+    detalhe["Atingimento"] = detalhe["Atingimento"].map(lambda v: f"{v:.0%}")
+    detalhe["Target"] = detalhe.apply(
+        lambda l: f"{l['Target']:.1f}" + (" ✎" if l["Ajustado"] else ""), axis=1
+    )
+    colunas = ["Farol", "Gestor", "Turno", "Peso", "M.O", "Target calculado",
+               "Target", "Realizado", "Pendente", "Atingimento"]
+    semanais = [c for c in detalhe.columns if c.startswith(("Target S", "Realizado S"))]
+    st.dataframe(detalhe[colunas + semanais], hide_index=True, width="stretch")
+    st.caption(
+        "✎ = target ajustado manualmente neste mês. Target = meta × (peso × M.O) ÷ soma do "
+        "grupo, ou o valor ajustado. M.O = equipe ativa no RH (afastados fora). Semanas pelos "
+        "dias úteis."
+    )
 
 
 def _importar_target(usuario: Mapping[str, Any]) -> None:
@@ -461,7 +617,7 @@ def _importar_target(usuario: Mapping[str, Any]) -> None:
         st.session_state["cq_mensagem"] = (
             f"Importados {resultado['gestores']} gestor(es) e {resultado['metas']} meta(s)."
         )
-        st.rerun()
+        recarregar()
 
 
 def _edicao_metas(usuario, ano, mes, meta, tabela) -> None:
@@ -523,19 +679,19 @@ def _edicao_metas(usuario, ano, mes, meta, tabela) -> None:
                       f"{pessoa['descricao']} incluído(a).", "Não foi possível incluir")
         if not gestores.empty:
             st.markdown("**Alterar peso ou retirar da meta**")
-            por_id = {int(l["id"]): l for l in gestores.to_dict("records")}
-            alvo = st.selectbox("Gestor", list(por_id), key="mt_alt_gestor",
-                                format_func=lambda i: f"{por_id[i]['Gestor']} ({por_id[i]['Papel']})"
-                                + ("" if por_id[i]["Ativo"] else " · fora da meta"))
+            gestor_por_id = {int(l["id"]): l for l in gestores.to_dict("records")}
+            alvo = st.selectbox("Gestor", list(gestor_por_id), key="mt_alt_gestor",
+                                format_func=lambda i: f"{gestor_por_id[i]['Gestor']} ({gestor_por_id[i]['Papel']})"
+                                + ("" if gestor_por_id[i]["Ativo"] else " · fora da meta"))
             c1, c2 = st.columns(2)
             novo_peso = c1.number_input("Novo peso", min_value=0.5, step=0.5,
-                                        value=float(por_id[alvo]["Peso"]), key=f"mt_alt_peso_{alvo}")
+                                        value=float(gestor_por_id[alvo]["Peso"]), key=f"mt_alt_peso_{alvo}")
             motivo = c2.text_input("Motivo (obrigatório)", key=f"mt_alt_mot_{alvo}")
             b1, b2 = st.columns(2)
             if b1.button("Salvar peso", key=f"mt_alt_btn_{alvo}", disabled=not _motivo_valido(motivo)):
                 _executar(lambda: atualizar_gestor(alvo, email, motivo=motivo, peso=novo_peso),
                           "Peso alterado.", "Não foi possível alterar")
-            ativo = bool(por_id[alvo]["Ativo"])
+            ativo = bool(gestor_por_id[alvo]["Ativo"])
             if b2.button("Retirar da meta" if ativo else "Recolocar na meta",
                          key=f"mt_alt_sit_{alvo}", disabled=not _motivo_valido(motivo)):
                 _executar(lambda: atualizar_gestor(alvo, email, motivo=motivo, ativo=not ativo),
@@ -547,28 +703,43 @@ def _edicao_metas(usuario, ano, mes, meta, tabela) -> None:
 # ---------------------------------------------------------------------------
 
 
+def secoes_cartoes(usuario: Mapping[str, Any]) -> list[str]:
+    secoes = [SECAO_PAINEL, SECAO_ACOES, SECAO_METAS]
+    if tem_permissao(usuario, PERMISSAO_EDITAR):
+        secoes.append(SECAO_LANCAR)
+    if tem_permissao(usuario, PERMISSAO_IMPORTAR):
+        secoes.append(SECAO_IMPORTAR)
+    return secoes
+
+
+_TELAS = {
+    SECAO_PAINEL: _tela_painel,
+    SECAO_ACOES: _tela_acoes,
+    SECAO_METAS: _tela_metas,
+    SECAO_LANCAR: _tela_lancar,
+    SECAO_IMPORTAR: _tela_importar,
+}
+
+
+@st.fragment
+def _conteudo_cartoes(usuario: Mapping[str, Any]) -> None:
+    mensagem = st.session_state.pop("cq_mensagem", None)
+    secao = barra_abas(secoes_cartoes(usuario), "cartoes",
+                       gestao=(SECAO_LANCAR, SECAO_IMPORTAR))
+    if mensagem:
+        st.success(mensagem)
+    with area_secao("cartoes", secao):
+        _TELAS[secao](usuario)
+
+
 def render_cartoes(usuario: Mapping[str, Any]) -> None:
     if not tem_permissao(usuario, "cartoes.ver"):
         st.error("Seu perfil não tem acesso aos Cartões Q-MAX.")
         return
-    mensagem = st.session_state.pop("cq_mensagem", None)
-    if mensagem:
-        st.success(mensagem)
-    abas = ["📋 Operacional", "🎯 Metas e Target"]
-    if tem_permissao(usuario, PERMISSAO_EDITAR):
-        abas.append("➕ Lançar cartão")
-    if tem_permissao(usuario, PERMISSAO_IMPORTAR):
-        abas.append("📥 Importar histórico")
-    secao = st.radio("Seção", abas, horizontal=True, key="cq_secao",
-                     label_visibility="collapsed")
-    if secao == "📋 Operacional":
-        _tela_operacional(usuario)
-    elif secao == "🎯 Metas e Target":
-        _tela_metas(usuario)
-    elif secao == "➕ Lançar cartão":
-        _tela_lancar(usuario)
-    else:
-        _tela_importar(usuario)
+    _conteudo_cartoes(usuario)
 
 
-__all__ = ["PAINEL_CARTOES", "filtrar_situacao", "indicadores", "render_cartoes"]
+__all__ = [
+    "PAINEL_CARTOES", "buscar_texto", "indicadores", "preparar_fila", "render_cartoes",
+    "secoes_cartoes",
+]

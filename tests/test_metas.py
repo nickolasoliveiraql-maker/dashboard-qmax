@@ -24,6 +24,7 @@ from database.metas_store import (
     calcular_target,
     definir_meta_mensal,
     distribuir,
+    evolucao_anual,
     semanas_do_mes,
 )
 from tests.test_colaboradores_sync import exportacao, pessoa
@@ -35,11 +36,8 @@ HOJE = date.today()
 
 
 def _tela(email, perfil):
-    import streamlit as st
-
     from core.qualidade_cartoes import _tela_metas
 
-    st.session_state.setdefault("cq_secao", "🎯 Metas e Target")
     _tela_metas({"email": email, "perfil": perfil, "nome": "Teste"})
 
 
@@ -196,13 +194,30 @@ class MetasTests(unittest.TestCase):
         app = AppTest.from_function(_tela, args=(QUALIDADE, "QUALIDADE"), default_timeout=30)
         app.run()
         self.assertFalse(app.exception, app.exception)
-        self.assertEqual(app.metric[0].label, "Meta do mês")
+        self.assertIn("Meta do mês", " ".join(m.value for m in app.markdown))
         self.assertIn("🎯 Ajustar target", " ".join(e.label for e in app.expander))
         leitor = AppTest.from_function(_tela, args=(LEITOR, "LEITOR"), default_timeout=30)
         leitor.run()
         self.assertFalse(leitor.exception, leitor.exception)
         self.assertEqual(len(leitor.expander), 0)
-        self.assertEqual(len(leitor.dataframe), 2)  # gerentes e líderes
+        self.assertEqual(len(leitor.dataframe), 1)
+        self.assertEqual(leitor.dataframe[0].value["Gestor"].tolist(),
+                         ["Ana Gerente", "Eva Gerente"])
+        leitor.session_state["qmax_abas_metas_papel"] = "Líderes"
+        leitor.run()
+        self.assertEqual(leitor.dataframe[0].value["Gestor"].tolist(), ["Bruno Lider"])
+
+    def test_yearly_evolution_matches_monthly_panel(self):
+        self.cartao("300")
+        self.cartao("600")
+        ajustar_target(HOJE.year, HOJE.month, self.ana, 70, QUALIDADE, motivo="Férias coletivas")
+        evolucao = evolucao_anual(LEITOR, HOJE.year).set_index("Mês")
+        for mes in (1, HOJE.month):
+            tabela = calcular_target(LEITOR, HOJE.year, mes)["tabela"]
+            gerentes = tabela[tabela["Papel"] == "GERENTE"]
+            self.assertAlmostEqual(evolucao.loc[mes, "Target"], gerentes["Target"].sum())
+            self.assertEqual(evolucao.loc[mes, "Realizado"], gerentes["Realizado"].sum())
+        self.assertEqual(evolucao.loc[HOJE.month, "Realizado"], 2)
 
 
 if __name__ == "__main__":

@@ -40,7 +40,7 @@ from sqlalchemy.exc import IntegrityError
 
 from core.auth import exigir_permissao, validar_motivo
 from core.time_utils import agora_utc
-from database.audit_store import MODULO_QUALIDADE, registrar_alteracao_conexao
+from database.audit_store import MODULO_QUALIDADE, auditoria, registrar_alteracao_conexao
 from database.engine import inicializar_esquema, metadata, obter_engine
 from database.master_data import CADASTROS
 
@@ -495,6 +495,35 @@ def listar_cartoes(
     return pd.DataFrame(registros, columns=COLUNAS_LISTAGEM)
 
 
+def versao_dados_cartoes(database_url: str | None = None) -> tuple:
+    """Assinatura barata dos dados (cartões e cadastros exibidos) para
+    invalidar caches de tela: muda a cada lançamento, ação ou cadastro."""
+    inicializar_esquema(database_url)
+    # Os horários são gravados em segundos; o id da auditoria distingue duas
+    # alterações no mesmo segundo.
+    colunas = [select(func.max(auditoria.c.id)).scalar_subquery()]
+    for tabela in (cartoes, _NCS, _SETORES, _LINHAS):
+        colunas.append(select(func.count()).select_from(tabela).scalar_subquery())
+        colunas.append(select(func.max(tabela.c.atualizado_em)).scalar_subquery())
+    with obter_engine(database_url).connect() as conexao:
+        return tuple(conexao.execute(select(*colunas)).one())
+
+
+def resumir_cartoes(
+    database_url: str | None = None, *, hoje: date | None = None
+) -> tuple[int, int]:
+    """(ações abertas, ações abertas com prazo vencido) para a Central."""
+    hoje = hoje or date.today()
+    inicializar_esquema(database_url)
+    abertos = select(func.count()).select_from(cartoes).where(
+        cartoes.c.status == STATUS_ABERTO)
+    with obter_engine(database_url).connect() as conexao:
+        return (
+            int(conexao.execute(abertos).scalar_one()),
+            int(conexao.execute(abertos.where(cartoes.c.prazo < hoje)).scalar_one()),
+        )
+
+
 def email_cobranca(
     numero: int, usuario: str, database_url: str | None = None, *, hoje: date | None = None
 ) -> dict[str, str]:
@@ -552,6 +581,8 @@ __all__ = [
     "listar_cartoes",
     "mes_e_semana",
     "registrar_cobranca",
+    "resumir_cartoes",
+    "versao_dados_cartoes",
     "registrar_resposta_setor",
     "situacao_prazo",
 ]

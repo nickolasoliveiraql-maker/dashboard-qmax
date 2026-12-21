@@ -38,6 +38,7 @@ from sqlalchemy import (
     Table,
     Text,
     UniqueConstraint,
+    func,
     insert,
     select,
     update,
@@ -45,7 +46,7 @@ from sqlalchemy import (
 
 from core.auth import exigir_permissao, validar_motivo
 from core.time_utils import agora_utc
-from database.audit_store import MODULO_QUALIDADE, registrar_alteracao_conexao
+from database.audit_store import MODULO_QUALIDADE, auditoria, registrar_alteracao_conexao
 from database.cartoes_store import STATUS_CANCELADO, cartoes
 from database.engine import inicializar_esquema, metadata, obter_engine
 from database.master_data import CADASTROS
@@ -310,16 +311,11 @@ def meta_mensal(conexao: Any, ano: int) -> int | None:
     ).scalar_one_or_none()
 
 
-def calcular_target(
-    usuario: str, ano: int, mes: int, database_url: str | None = None
+def _carregar_base(
+    usuario: str, ano: int, inicio: date, fim: date, database_url: str | None
 ) -> dict[str, Any]:
-    """Painel do mês: meta, semanas e, por gestor, M.O, fator, target
-    (calculado/ajustado), realizado por semana e no mês."""
+    """Dados do cálculo numa leitura só (cartões em [inicio, fim))."""
     inicializar_esquema(database_url)
-    inicio = date(ano, mes, 1)
-    fim = date(ano, mes, calendar.monthrange(ano, mes)[1]) + timedelta(days=1)
-    semanas = semanas_do_mes(ano, mes)
-    dias_uteis = sum(d for _, d in semanas) or 1
     with obter_engine(database_url).connect() as conexao:
         exigir_permissao(conexao, usuario, PERMISSAO_VER)
         meta = meta_mensal(conexao, ano)
@@ -336,17 +332,75 @@ def calcular_target(
                    _COLABORADORES.c.ativo)
         ).mappings().all()
         ajustes = {
-            linha.gestor_meta_id: float(linha.target)
+            (linha.mes, linha.gestor_meta_id): float(linha.target)
             for linha in conexao.execute(
-                select(metas_ajustes.c.gestor_meta_id, metas_ajustes.c.target)
-                .where(metas_ajustes.c.ano == ano, metas_ajustes.c.mes == mes)
+                select(metas_ajustes.c.mes, metas_ajustes.c.gestor_meta_id,
+                       metas_ajustes.c.target)
+                .where(metas_ajustes.c.ano == ano)
             )
         }
-        cartoes_mes = conexao.execute(
+        cartoes_periodo = conexao.execute(
             select(cartoes.c.data_observacao, cartoes.c.observador_id, cartoes.c.lider_id)
             .where(cartoes.c.data_observacao >= inicio, cartoes.c.data_observacao < fim,
                    cartoes.c.status != STATUS_CANCELADO)
         ).mappings().all()
+    return {"meta": meta, "gestores": gestores, "equipe": equipe, "ajustes": ajustes,
+            "cartoes": cartoes_periodo}
+
+
+def _limites_mes(ano: int, mes: int) -> tuple[date, date]:
+    return (date(ano, mes, 1),
+            date(ano, mes, calendar.monthrange(ano, mes)[1]) + timedelta(days=1))
+
+
+def calcular_target(
+    usuario: str, ano: int, mes: int, database_url: str | None = None
+) -> dict[str, Any]:
+    """Painel do mês: meta, semanas e, por gestor, M.O, fator, target
+    (calculado/ajustado), realizado por semana e no mês."""
+    base = _carregar_base(usuario, ano, *_limites_mes(ano, mes), database_url)
+    return _montar_painel(base, ano, mes)
+
+
+def evolucao_anual(
+    usuario: str, ano: int, database_url: str | None = None
+) -> pd.DataFrame:
+    """Target e realizado dos gerentes mês a mês, pela mesma regra do painel
+    mensal (M.O atual do cadastro; ajustes de cada mês)."""
+    base = _carregar_base(usuario, ano, date(ano, 1, 1), date(ano + 1, 1, 1), database_url)
+    linhas = []
+    for mes in range(1, 13):
+        inicio, fim = _limites_mes(ano, mes)
+        do_mes = [c for c in base["cartoes"] if inicio <= c["data_observacao"] < fim]
+        tabela = _montar_painel({**base, "cartoes": do_mes}, ano, mes)["tabela"]
+        gerentes = tabela[tabela["Papel"] == PAPEL_GERENTE] if not tabela.empty else None
+        linhas.append({
+            "Mês": mes,
+            "Target": float(gerentes["Target"].sum()) if gerentes is not None else 0.0,
+            "Realizado": int(gerentes["Realizado"].sum()) if gerentes is not None else 0,
+        })
+    return pd.DataFrame(linhas)
+
+
+def versao_metas(database_url: str | None = None) -> tuple:
+    """Assinatura barata de metas, ajustes, gestores e equipe (caches de tela)."""
+    inicializar_esquema(database_url)
+    # Os horários são gravados em segundos; o id da auditoria distingue duas
+    # alterações no mesmo segundo.
+    colunas = [select(func.max(auditoria.c.id)).scalar_subquery()]
+    for tabela in (metas_ano, metas_gestores, metas_ajustes, _COLABORADORES):
+        colunas.append(select(func.count()).select_from(tabela).scalar_subquery())
+        colunas.append(select(func.max(tabela.c.atualizado_em)).scalar_subquery())
+    with obter_engine(database_url).connect() as conexao:
+        return tuple(conexao.execute(select(*colunas)).one())
+
+
+def _montar_painel(base: dict[str, Any], ano: int, mes: int) -> dict[str, Any]:
+    meta, gestores, equipe = base["meta"], base["gestores"], base["equipe"]
+    cartoes_mes = base["cartoes"]
+    ajustes = {gestor: target for (m, gestor), target in base["ajustes"].items() if m == mes}
+    semanas = semanas_do_mes(ano, mes)
+    dias_uteis = sum(d for _, d in semanas) or 1
     supervisor_de = {p["id"]: p["supervisor_id"] for p in equipe}
     ativos_rh = [
         p for p in equipe
@@ -429,6 +483,8 @@ __all__ = [
     "calcular_target",
     "definir_meta_mensal",
     "distribuir",
+    "evolucao_anual",
     "listar_gestores",
     "semanas_do_mes",
+    "versao_metas",
 ]

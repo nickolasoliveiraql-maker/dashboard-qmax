@@ -36,7 +36,7 @@ def _pct(valor: int, total: int) -> str:
 
 
 def figura_contagem(contagens: pd.DataFrame, coluna: str, titulo: str,
-                    total: int | None = None) -> go.Figure:
+                    total: int | None = None, unidade: str = "equipamento(s)") -> go.Figure:
     """Barras horizontais de uma cor com rótulo ``n (x%)``; maior no topo."""
     total = total or int(contagens["Quantidade"].sum())
     dados = contagens.sort_values("Quantidade", ascending=True)
@@ -44,7 +44,7 @@ def figura_contagem(contagens: pd.DataFrame, coluna: str, titulo: str,
         x=dados["Quantidade"], y=dados[coluna], orientation="h", marker_color=AZUL,
         text=[f"{n} ({_pct(n, total)}%)" for n in dados["Quantidade"]],
         textposition="outside", cliponaxis=False,
-        hovertemplate="%{y}: %{x} equipamento(s)<extra></extra>",
+        hovertemplate="%{y}: %{x} " + unidade + "<extra></extra>",
     ))
     estilizar_figura(figura, titulo, max(260, 34 * len(dados) + 70), showlegend=False)
     figura.update_xaxes(visible=False, range=[0, dados["Quantidade"].max() * 1.35 or 1])

@@ -85,7 +85,8 @@ CSS_CENTRAL = """
 /* ---------- Linha do tempo ---------- */
 .qmax-fluxo-titulo { color: #9c9c9c; font-size: .78rem; font-weight: 800; letter-spacing: .16em;
   text-transform: uppercase; margin: 14px 0 2px; }
-[class*="st-key-qmax_etapa_"] { height: 270px; padding: 16px 16px 12px; border-radius: 16px;
+[class*="st-key-qmax_etapa_"] { height: 270px !important; min-height: 270px !important;
+  max-height: 270px !important; box-sizing: border-box; padding: 16px 16px 12px; border-radius: 16px;
   border: 1px solid rgba(233, 154, 43, .38);
   background: linear-gradient(160deg, rgba(23, 43, 67, .92), rgba(12, 28, 47, .92));
   justify-content: flex-start; gap: 8px !important; overflow: hidden;
@@ -124,7 +125,8 @@ CSS_CENTRAL = """
 [class*="st-key-qmax_base_"] div.stButton > button {
   min-height: 32px; padding: 2px 10px; border-radius: 9px; font-size: 13px; }
 /* Espaçador do mesmo tipo e altura do card: a linha fica reta entre colunas. */
-[class*="st-key-qmax_vazio_"] { height: 270px; }
+[class*="st-key-qmax_vazio_"] { height: 270px !important; min-height: 270px !important;
+  max-height: 270px !important; box-sizing: border-box; overflow: hidden; }
 
 .qmax-no { position: relative; height: 70px; }
 .qmax-no .qmax-linha { position: absolute; top: 50%; left: -0.75rem; right: -0.75rem;
@@ -164,7 +166,8 @@ CSS_CENTRAL = """
 @media (max-width: 640px) {
   [class*="st-key-qmax_vazio_"], .qmax-no .qmax-linha, .qmax-no .qmax-haste { display: none; }
   .qmax-no { height: 50px; }
-  [class*="st-key-qmax_etapa_"] { height: auto; }
+  [class*="st-key-qmax_etapa_"] { height: auto !important; min-height: 0 !important;
+    max-height: none !important; }
   .qmax-bv { flex-direction: column; }
 }
 </style>

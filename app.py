@@ -2334,20 +2334,14 @@ def _carregar_indicadores_central():
     indicadores = {}
 
     try:
-        historico_acoes = carregar_dataframe_cacheado("acoes_qualidade")
-        if historico_acoes.empty:
-            indicadores["grupo_qualidade"] = Indicador(0, "ações abertas", 0, "vencidas")
-        else:
-            acoes, colunas = construir_dataframe_forms(historico_acoes)
-            status = acoes[colunas["status"]].astype(str).str.upper().str.strip()
-            prazo = acoes[colunas["prazo"]].astype(str).str.upper().str.strip()
-            abertas = status.eq("ABERTO")
-            indicadores["grupo_qualidade"] = Indicador(
-                int(abertas.sum()), "ações abertas",
-                int((abertas & prazo.eq("VENCIDO")).sum()), "ações vencidas",
-            )
-    except (KeyError, ValueError, SQLAlchemyError):
-        logger.exception("Falha ao carregar indicadores de ações da qualidade.")
+        from database.cartoes_store import resumir_cartoes
+
+        abertas, vencidas = resumir_cartoes()
+        indicadores["grupo_qualidade"] = Indicador(
+            abertas, "ações abertas", vencidas, "ações vencidas"
+        )
+    except (KeyError, SQLAlchemyError):
+        logger.exception("Falha ao carregar indicadores dos Cartões Q-MAX.")
         indicadores["grupo_qualidade"] = Indicador(None, "indicador indisponível")
 
     try:
