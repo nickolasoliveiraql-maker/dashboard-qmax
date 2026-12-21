@@ -208,7 +208,24 @@ _DECLARACOES: tuple[dict[str, Any], ...] = (
         entidade="CLIENTE",
         tabela="md_clientes",
         rotulo_descricao="Nome",
-        campos=(),
+        campos=(
+            # Preenche C.Custo e REF nos lançamentos de custo da não qualidade.
+            Campo("centro_custo", "Centro de custo (não qualidade)", "texto",
+                  tamanho_maximo=10),
+        ),
+    ),
+    dict(
+        # Empresas contratadas para contenção externa. "Autorizado" responde a
+        # coluna "Contrato" da DPE; quem está fora da lista também pode ser
+        # cadastrado, sem a marcação.
+        chave="terceiros",
+        rotulo="Terceiros (contenção)",
+        entidade="TERCEIRO",
+        tabela="md_terceiros",
+        rotulo_descricao="Nome",
+        campos=(
+            Campo("autorizado", "Na lista autorizada (tem contrato)", "booleano"),
+        ),
     ),
     dict(
         # "Família" da CN: agrupamento por veículo/programa (GM BSUV, GM PKP,
@@ -470,6 +487,15 @@ def _migrar_cadastros_v2(conexao: Any) -> None:
                 f"ALTER TABLE {nome_tabela} ALTER COLUMN "
                 f"{preparador.quote(coluna.name)} DROP NOT NULL"
             )
+
+
+@migracao(
+    ordem=54,
+    versao="md_cadastros_v3",
+    descricao="Centro de custo no cadastro de clientes",
+)
+def _migrar_cadastros_v3(conexao: Any) -> None:
+    _migrar_cadastros_v2(conexao)
 
 
 def obter_cadastro(chave: str) -> Cadastro:

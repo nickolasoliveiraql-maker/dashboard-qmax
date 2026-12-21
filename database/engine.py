@@ -71,6 +71,7 @@ _MODULOS_DE_ESQUEMA = (
     "database.metas_store",
     "database.ftq_store",
     "database.organograma_store",
+    "database.cnq_store",
 )
 
 metadata = MetaData()

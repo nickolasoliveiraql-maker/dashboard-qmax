@@ -107,6 +107,9 @@ PERMISSOES: Mapping[str, frozenset[str]] = {
     # Dashboards alimentados por planilha
     "acoes.importar": _GESTAO,
     "custos.importar": _GESTAO,
+    # Custos da não Qualidade (lançamentos nativos e etapas da DPE).
+    "custos.ver": _TODOS,
+    "custos.editar": _GESTAO,
     "organograma.importar": _GESTAO,
     "organograma.ver": _TODOS,
     "organograma.editar": _GESTAO,
