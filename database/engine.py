@@ -69,6 +69,7 @@ _MODULOS_DE_ESQUEMA = (
     "database.master_data",
     "database.cartoes_store",
     "database.metas_store",
+    "database.kaizen_store",
     "database.ftq_store",
     "database.organograma_store",
     "database.cnq_store",

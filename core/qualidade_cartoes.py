@@ -24,6 +24,7 @@ from core.cartoes_visual import (
     filtrar_periodo,
     periodos,
 )
+from core.kaizen import tela_kaizen
 from core.ui_feedback import confirmar_acao_sensivel, exibir_erro_operacao
 from core.ui_kit import CONFIG_PLOTLY, area_secao, barra_abas, kpis, recarregar
 from database.cartoes_import import (
@@ -85,6 +86,7 @@ _FILTROS_SITUACAO = {
 SECAO_PAINEL = "📊 Painel"
 SECAO_ACOES = "📋 Tratar ações"
 SECAO_METAS = "🎯 Metas"
+SECAO_KAIZEN = "💡 Kaizen"
 SECAO_LANCAR = "➕ Lançar cartão"
 SECAO_IMPORTAR = "📥 Importar"
 
@@ -712,6 +714,8 @@ def _edicao_metas(usuario, ano, mes, meta, tabela) -> None:
 
 def secoes_cartoes(usuario: Mapping[str, Any]) -> list[str]:
     secoes = [SECAO_PAINEL, SECAO_ACOES, SECAO_METAS]
+    if tem_permissao(usuario, "kaizen.ver"):
+        secoes.append(SECAO_KAIZEN)
     if tem_permissao(usuario, PERMISSAO_EDITAR):
         secoes.append(SECAO_LANCAR)
     if tem_permissao(usuario, PERMISSAO_IMPORTAR):
@@ -723,6 +727,7 @@ _TELAS = {
     SECAO_PAINEL: _tela_painel,
     SECAO_ACOES: _tela_acoes,
     SECAO_METAS: _tela_metas,
+    SECAO_KAIZEN: tela_kaizen,
     SECAO_LANCAR: _tela_lancar,
     SECAO_IMPORTAR: _tela_importar,
 }

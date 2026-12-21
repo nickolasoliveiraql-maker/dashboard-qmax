@@ -99,6 +99,9 @@ PERMISSOES: Mapping[str, frozenset[str]] = {
     "cartoes.ver": _TODOS,
     "cartoes.editar": _GESTAO,
     "cartoes.importar": _ADMIN,  # importação única do histórico do Forms
+    # Kaizen da equipe da Qualidade.
+    "kaizen.ver": _TODOS,
+    "kaizen.editar": _GESTAO,
     # FTQ (exportação do sistema de teste).
     "ftq.ver": _TODOS,
     "ftq.importar": _GESTAO,  # recorrente, com deduplicação

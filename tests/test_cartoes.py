@@ -16,6 +16,7 @@ from core.auth import aprovar_solicitacao, criar_usuario, provisionar_administra
 from core.cartoes_visual import PERIODO_12_MESES, filtrar_periodo, periodos, rotulo_mes
 from core.qualidade_cartoes import (
     SECAO_ACOES,
+    SECAO_KAIZEN,
     SECAO_LANCAR,
     SECAO_METAS,
     SECAO_PAINEL,
@@ -258,7 +259,7 @@ class CartoesTests(unittest.TestCase):
         leitor.run()
         self.assertFalse(leitor.exception, leitor.exception)
         self.assertEqual(secoes_cartoes({"perfil": "LEITOR"}),
-                         [SECAO_PAINEL, SECAO_ACOES, SECAO_METAS])
+                         [SECAO_PAINEL, SECAO_ACOES, SECAO_METAS, SECAO_KAIZEN])
         self.assertIn("Ações abertas", " ".join(m.value for m in leitor.markdown))
         leitor.session_state["qmax_abas_cartoes"] = SECAO_ACOES
         leitor.run()
