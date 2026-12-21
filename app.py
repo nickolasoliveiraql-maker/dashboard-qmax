@@ -7,7 +7,6 @@ from difflib import get_close_matches
 
 import openpyxl
 import pandas as pd
-import plotly.graph_objects as go
 import streamlit as st
 from sqlalchemy.exc import SQLAlchemyError
 from openpyxl.utils.exceptions import InvalidFileException
@@ -37,9 +36,7 @@ from core.home_navigation import (
 from core.text_utils import chave_coluna, limpar_texto, normalizar_mes
 from core.dashboard_imports import (
     tentar_ler_conteudo_do_arquivo,
-    ler_excel_bruto,
     letra_coluna_excel,
-    validar_planilha_upload,
 )
 from core.observability import medir_tempo
 from core.ui_feedback import mensagem_erro_operacao
@@ -581,102 +578,6 @@ def construir_dataframe_forms(df_bruto, mapa_equipe=None):
     }
 
 
-def construir_dataframe_custos(arquivo):
-    if arquivo is None:
-        raise ValueError("Carregue a planilha de custos para visualizar o painel.")
-
-    validar_planilha_upload(arquivo)
-    nome = str(arquivo.name or "").lower()
-    if not nome.endswith((".xlsx", ".xlsm")):
-        raise ValueError("A planilha de custos deve estar no formato .xlsx ou .xlsm.")
-
-    workbook = ler_excel_bruto(arquivo, "openpyxl")
-    aliases = {
-        "Projeto": ["PROJETO"],
-        "Valor": ["VALOR"],
-        "Período Serviço": ["PERIODO SERVICO", "PERIODO", "MES"],
-        "EMPRESA": ["EMPRESA"],
-        "CUSTO COM": ["CUSTO COM", "CUSTO"],
-    }
-    df = None
-
-    for nome_aba in workbook.sheet_names:
-        dados_sem_cabecalho = workbook.parse(nome_aba, header=None)
-        linha_cabecalho = None
-        for idx, linha in dados_sem_cabecalho.iterrows():
-            cabecalhos = {chave_coluna(valor) for valor in linha if pd.notna(valor)}
-            if "PROJETO" in cabecalhos and "VALOR" in cabecalhos:
-                linha_cabecalho = idx
-                break
-        if linha_cabecalho is not None:
-            df = workbook.parse(nome_aba, skiprows=linha_cabecalho)
-            break
-
-    workbook.close()
-    if df is None or df.empty:
-        raise ValueError("Não foi encontrado cabeçalho com as colunas Projeto e Valor.")
-
-    colunas_encontradas = {}
-    lookup = {chave_coluna(coluna): coluna for coluna in df.columns}
-    for coluna_canonica, nomes in aliases.items():
-        original = next(
-            (lookup[chave_coluna(nome)] for nome in nomes if chave_coluna(nome) in lookup),
-            None,
-        )
-        if original is None:
-            raise ValueError(
-                f"A planilha de custos precisa conter a coluna '{coluna_canonica}'."
-            )
-        colunas_encontradas[original] = coluna_canonica
-
-    colunas_reconhecidas = set(colunas_encontradas)
-    colunas_adicionais = [
-        {
-            "Localização": letra_coluna_excel(indice),
-            "Cabeçalho encontrado": str(coluna),
-            "Diagnóstico": "coluna não utilizada pelo painel",
-        }
-        for indice, coluna in enumerate(df.columns)
-        if coluna not in colunas_reconhecidas
-    ]
-    df = df.rename(columns=colunas_encontradas)
-    df = df[list(aliases)].copy()
-    df = df.dropna(how="all")
-
-    def converter_valor(valor):
-        if pd.isna(valor):
-            return float("nan")
-        if isinstance(valor, (int, float)):
-            return float(valor)
-
-        texto = str(valor).strip().replace("R$", "").replace("\u00a0", "").replace(" ", "")
-        if not texto:
-            return float("nan")
-        if "," in texto:
-            texto = texto.replace(".", "").replace(",", ".")
-        try:
-            return float(texto)
-        except ValueError as erro:
-            raise ValueError(
-                f"Valor monetário inválido na planilha de custos: '{valor}'."
-            ) from erro
-
-    df["Valor"] = df["Valor"].apply(converter_valor)
-    df = df.dropna(subset=["Projeto", "Valor"])
-    if df.empty:
-        raise ValueError("A planilha de custos não contém lançamentos válidos.")
-
-    for coluna in ["Projeto", "Período Serviço", "EMPRESA", "CUSTO COM"]:
-        df[coluna] = df[coluna].fillna("").astype(str).str.strip()
-
-    return df, pd.DataFrame(colunas_adicionais)
-
-
-def formatar_reais(valor):
-    formatado = f"{valor:,.2f}"
-    return "R$ " + formatado.replace(",", "X").replace(".", ",").replace("X", ".")
-
-
 def invalidar_cache_dados() -> None:
     carregar_dataframe_cacheado.clear()
     _carregar_indicadores_central.clear()
@@ -696,134 +597,6 @@ def salvar_upload_se_necessario(arquivo, tabela, dataframe):
 @st.cache_data(ttl=30, show_spinner=False)
 def carregar_dataframe_cacheado(tabela):
     return carregar_dataframe(tabela).copy()
-
-
-def exibir_painel_custos(df_custos, colunas_adicionais=None):
-    colunas_adicionais = (
-        colunas_adicionais
-        if colunas_adicionais is not None
-        else pd.DataFrame()
-    )
-    with st.container(border=True):
-        st.subheader("Histórico de custos da qualidade")
-        st.success(f"✓ {len(df_custos)} lançamento(s) carregado(s) do banco de dados")
-        if colunas_adicionais.empty:
-            st.success("✓ Nenhuma coluna adicional detectada")
-        else:
-            st.warning(
-                f"⚠️ {len(colunas_adicionais)} coluna(s) fora do modelo; "
-                "não são utilizadas pelo painel."
-            )
-            with st.expander("Ver localização das colunas adicionais"):
-                st.dataframe(
-                    colunas_adicionais,
-                    hide_index=True,
-                    use_container_width=True,
-                )
-    st.subheader("Custos da não Qualidade Cliente")
-    filtro_empresa, filtro_periodo, filtro_custo = st.columns(3)
-
-    with filtro_empresa:
-        empresa = st.selectbox(
-            "Empresa",
-            ["Todos"] + sorted(df_custos["EMPRESA"].replace("", "(Sem empresa)").unique()),
-            key="custos_empresa",
-        )
-    with filtro_periodo:
-        periodo = st.selectbox(
-            "Período Serviço",
-            ["Todos"]
-            + sorted(df_custos["Período Serviço"].replace("", "(Sem período)").unique()),
-            key="custos_periodo",
-        )
-    with filtro_custo:
-        tipo_custo = st.selectbox(
-            "Custo com",
-            ["Todos"] + sorted(df_custos["CUSTO COM"].replace("", "(Sem tipo)").unique()),
-            key="custos_tipo",
-        )
-
-    df_filtrado = df_custos.copy()
-    for coluna, valor in [
-        ("EMPRESA", empresa),
-        ("Período Serviço", periodo),
-        ("CUSTO COM", tipo_custo),
-    ]:
-        if valor != "Todos":
-            valor_real = "" if valor.startswith("(Sem ") else valor
-            df_filtrado = df_filtrado[df_filtrado[coluna] == valor_real]
-
-    maior_custo = df_filtrado["Valor"].max() if not df_filtrado.empty else 0.0
-    metrica_total, metrica_registros, metrica_maior = st.columns(3)
-    metrica_total.metric("Custo total acumulado", formatar_reais(df_filtrado["Valor"].sum()))
-    metrica_registros.metric("Ocorrências / lançamentos", f"{len(df_filtrado)} itens")
-    metrica_maior.metric("Maior despesa registrada", formatar_reais(maior_custo))
-
-    if df_filtrado.empty:
-        st.info("Não há lançamentos para os filtros selecionados.")
-        return
-
-    por_projeto = (
-        df_filtrado.groupby("Projeto", as_index=False)["Valor"]
-        .sum()
-        .sort_values("Valor", ascending=True)
-    )
-    figura = go.Figure(
-        go.Bar(
-            y=por_projeto["Projeto"],
-            x=por_projeto["Valor"],
-            orientation="h",
-            marker_color="#e99a2b",
-            text=[formatar_reais(valor) for valor in por_projeto["Valor"]],
-            textposition="inside",
-            textfont=dict(color="#172b43", size=12),
-        )
-    )
-    figura.update_layout(
-        title="Custos acumulados por projeto",
-        xaxis_title="Custo acumulado",
-        paper_bgcolor="rgba(0,0,0,0)",
-        plot_bgcolor="rgba(0,0,0,0)",
-        font=dict(color="#f7f9fc"),
-        xaxis=dict(gridcolor="rgba(247,249,252,.18)", zerolinecolor="rgba(247,249,252,.18)"),
-        margin=dict(l=100, r=20, t=50, b=20),
-        height=max(300, 80 * len(por_projeto)),
-    )
-    st.plotly_chart(figura, width="stretch")
-
-
-def exibir_custos_da_planilha() -> None:
-    """Painel de custos lido do Excel; sai quando a importação nativa entrar (C3)."""
-    st.caption("Consulta aos envios antigos da planilha. Os lançamentos novos ficam nas "
-               "outras abas; enviar a planilha aqui não altera esses números.")
-    try:
-        colunas_adicionais = None
-        if tem_permissao(usuario_logado, "custos.importar"):
-            arquivo = st.file_uploader(
-                "Carregue a planilha de custos da não qualidade",
-                type=["xlsx", "xlsm"],
-                max_upload_size=MAX_SPREADSHEET_FILE_MB,
-                key="arquivo_custos",
-            )
-            if arquivo is not None:
-                df_upload, colunas_adicionais = construir_dataframe_custos(arquivo)
-                if salvar_upload_se_necessario(arquivo, "custos_qualidade", df_upload):
-                    st.success(f"✓ {len(df_upload)} lançamento(s) adicionados ao histórico.")
-                else:
-                    st.info("Este conteúdo já está no histórico compartilhado; "
-                            "nenhuma linha duplicada foi adicionada.")
-        historico = carregar_dataframe_cacheado("custos_qualidade")
-        if historico.empty:
-            st.info("Nenhuma planilha de custos foi enviada.")
-        else:
-            exibir_painel_custos(historico, colunas_adicionais)
-    except SQLAlchemyError:
-        logger.exception("Falha de banco ao processar a planilha de custos.")
-        st.error("Não foi possível acessar o histórico de custos. "
-                 "Tente novamente ou contate o suporte.")
-    except (ValueError, PermissionError, KeyError, TypeError, OSError, ImportError,
-            zipfile.BadZipFile) as erro:
-        st.error(mensagem_erro_operacao("Erro ao processar a planilha de custos", erro))
 
 
 @medir_tempo("indicadores_central")
@@ -985,7 +758,7 @@ elif tipo_painel == PAINEL_CARTOES:
 elif tipo_painel == PAINEL_FTQ:
     render_ftq(usuario_logado)
 elif tipo_painel == PAINEL_CUSTOS:
-    render_custos(usuario_logado, painel_antigo=exibir_custos_da_planilha)
+    render_custos(usuario_logado)
 elif tipo_painel == "Target Gerência":
     try:
         if arquivo_target is None:

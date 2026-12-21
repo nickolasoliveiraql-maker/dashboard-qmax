@@ -7,7 +7,6 @@ from core.auth import aprovar_solicitacao, criar_usuario
 from core.custos import (
     FILTRO_CANCELADOS,
     FILTRO_REVISAR,
-    SECAO_ANTIGO,
     SECAO_DPE,
     SECAO_LANCAMENTOS,
     dias_parado,
@@ -39,13 +38,10 @@ from tests.test_cnq_store import ADMIN, LEITOR, MOTIVO, QUALIDADE, BancoTests
 ANO = date.today().year
 
 
-def _tela(email, perfil, antigo):
-    import streamlit as st
-
+def _tela(email, perfil):
     from core.custos import render_custos
 
-    render_custos({"email": email, "perfil": perfil, "nome": "Teste"},
-                  painel_antigo=(lambda: st.write("painel do Excel")) if antigo else None)
+    render_custos({"email": email, "perfil": perfil, "nome": "Teste"})
 
 
 class FormatoTests(unittest.TestCase):
@@ -93,8 +89,8 @@ class TelaCustosTests(BancoTests):
                                      mes=2, valor="7.000,00", descricao="Garantia GM",
                                      referencia="")
 
-    def _app(self, email=QUALIDADE, perfil="QUALIDADE", secao=None, antigo=False):
-        app = AppTest.from_function(_tela, args=(email, perfil, antigo), default_timeout=30)
+    def _app(self, email=QUALIDADE, perfil="QUALIDADE", secao=None):
+        app = AppTest.from_function(_tela, args=(email, perfil), default_timeout=30)
         if secao:
             app.session_state["qmax_abas_custos"] = secao
         return self._run(app)
@@ -243,10 +239,6 @@ class TelaCustosTests(BancoTests):
         self._run(app)
         self._selecionar(app, "cnq_dpe_tabela")
         self.assertEqual([b.key for b in app.button], [])
-
-    def test_old_panel_is_a_separate_tab(self):
-        app = self._app(secao=SECAO_ANTIGO, antigo=True)
-        self.assertIn("painel do Excel", [m.value for m in app.markdown])
 
 
 if __name__ == "__main__":

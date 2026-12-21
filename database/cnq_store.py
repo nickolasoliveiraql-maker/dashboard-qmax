@@ -10,6 +10,7 @@ pelo usuário:
 - "Contrato" = SIM quando o terceiro está na lista autorizada. O valor é
   gravado no lançamento: mudar a lista depois não reescreve o histórico;
 - as 6 etapas da DPE valem só para terceiros e exigem data e responsável;
+- DPE concluída antes do sistema é encerrada com motivo, sem inventar datas;
 - ADMIN e QUALIDADE editam; LEITOR só consulta;
 - nada é apagado: lançamento sai por cancelamento, com motivo.
 """
@@ -19,7 +20,7 @@ from __future__ import annotations
 from datetime import date, datetime
 from decimal import Decimal, InvalidOperation
 import re
-from typing import Any, Mapping
+from typing import Any, Iterable, Mapping
 
 from sqlalchemy import (
     Boolean,
@@ -46,7 +47,13 @@ from core.text_utils import normalizar_codigo
 from core.time_utils import agora_utc, converter_para_horario_local
 from database.audit_store import MODULO_QUALIDADE, auditoria, registrar_alteracao_conexao
 from database.cn_store import cn_registros
-from database.engine import inicializar_esquema, metadata, migracao, obter_engine
+from database.engine import (
+    colunas_da_tabela,
+    inicializar_esquema,
+    metadata,
+    migracao,
+    obter_engine,
+)
 from database.master_data import (
     CADASTROS,
     alterar_registro_conexao,
@@ -112,6 +119,10 @@ cnq_lancamentos = Table(
     Column("ref", String(10), nullable=False),
     # O que ainda precisa ser conferido por uma pessoa; vazio = conferido.
     Column("pendencia", Text, nullable=False, default=""),
+    # Motivo de a DPE ter sido encerrada sem as datas (concluída antes do sistema).
+    Column("dpe_encerrada", Text),
+    # Identifica a linha da planilha de origem; não muda quando o custo é editado.
+    Column("chave_importacao", String(64)),
     Column("ativo", Boolean, nullable=False, default=True),
     Column("motivo_cancelamento", Text),
     Column("criado_em", DateTime(timezone=True), nullable=False),
@@ -164,6 +175,18 @@ def _migrar_cadastros_iniciais(conexao: Any) -> None:
         if existe is None:
             inserir_registro_conexao(conexao, "terceiros", nome, nome, {"autorizado": True},
                                      "sistema", motivo=motivo)
+
+
+@migracao(
+    ordem=62,
+    versao="cnq_importacao_e_encerramento_v1",
+    descricao="Origem da importação e encerramento de DPE antiga nos custos",
+)
+def _migrar_importacao_e_encerramento(conexao: Any) -> None:
+    existentes = colunas_da_tabela(conexao, "cnq_lancamentos")
+    for coluna, tipo in (("dpe_encerrada", "TEXT"), ("chave_importacao", "VARCHAR(64)")):
+        if coluna not in existentes:
+            conexao.exec_driver_sql(f"ALTER TABLE cnq_lancamentos ADD COLUMN {coluna} {tipo}")
 
 
 # ---------------------------------------------------------------------------
@@ -268,7 +291,7 @@ def _validar_cn(conexao, cn_id: Any, atual_id: Any) -> int | None:
     return linha.id
 
 
-def _normalizar(
+def normalizar_lancamento_conexao(
     conexao, dados: Mapping[str, Any], atual: Mapping[str, Any] | None = None
 ) -> dict[str, Any]:
     """Valida um lançamento completo e preenche contas e contrato."""
@@ -371,15 +394,16 @@ def _exigir_campos_conhecidos(dados: Mapping[str, Any]) -> None:
 
 
 def inserir_lancamento_conexao(
-    conexao: Any, dados: Mapping[str, Any], email: str, *, pendencia: str = ""
+    conexao: Any, dados: Mapping[str, Any], email: str, *, pendencia: str = "",
+    chave_importacao: str | None = None,
 ) -> int:
     """Primitiva sem checagem de permissão (o chamador verifica)."""
     _exigir_campos_conhecidos(dados)
-    novo = _normalizar(conexao, dados)
+    novo = normalizar_lancamento_conexao(conexao, dados)
     _recusar_repetido(conexao, novo)
     agora = agora_utc()
     lancamento_id = conexao.execute(insert(cnq_lancamentos).values(
-        **novo, pendencia=pendencia, ativo=True, criado_em=agora, criado_por=email,
+        **novo, pendencia=pendencia, chave_importacao=chave_importacao, ativo=True, criado_em=agora, criado_por=email,
         atualizado_em=agora, atualizado_por=email,
     )).inserted_primary_key[0]
     resumo = " · ".join((
@@ -424,11 +448,12 @@ def atualizar_lancamento(
             for campo in ("centro_custo", "ref"):
                 if campo not in alteracoes:
                     dados[campo] = None
-        novo = _normalizar(conexao, dados, atual)
+        novo = normalizar_lancamento_conexao(conexao, dados, atual)
         mudancas = {campo: valor for campo, valor in novo.items() if atual[campo] != valor}
         if not mudancas:
             return 0
-        if novo["terceiro_id"] is None and _etapas_do(conexao, atual["id"]):
+        if novo["terceiro_id"] is None and (
+                atual["dpe_encerrada"] or _etapas_do(conexao, atual["id"])):
             raise ValueError("Já há etapas da DPE registradas; desfaça-as antes de retirar "
                              "o terceiro.")
         _recusar_repetido(conexao, novo, atual["id"])
@@ -510,6 +535,8 @@ def registrar_etapa(
         lancamento = _lancamento_ativo(conexao, lancamento_id)
         if lancamento["terceiro_id"] is None:
             raise ValueError("A DPE vale só para serviço de terceiros.")
+        if lancamento["dpe_encerrada"]:
+            raise ValueError("A DPE foi encerrada; reabra antes de registrar etapas.")
         feitas = _etapas_do(conexao, lancamento["id"])
         if etapa > 1 and etapa - 1 not in feitas:
             raise ValueError(f"Registre antes a etapa {etapa - 1}: {ETAPAS_DPE[etapa - 2]}.")
@@ -553,6 +580,44 @@ def desfazer_ultima_etapa(
                  f"DPE {ultima['etapa']}: {ETAPAS_DPE[ultima['etapa'] - 1]}",
                  _etapa_texto(ultima["data"], ultima["responsavel"]), "Desfeita", "DPE", motivo)
         return ultima["etapa"]
+
+
+def encerrar_dpes(
+    lancamentos: Iterable[int], usuario: str, database_url: str | None = None, *, motivo: str
+) -> int:
+    """Encerra DPEs concluídas antes do sistema, sem datas. É tudo ou nada."""
+    motivo = validar_motivo(motivo)
+    ids = list(dict.fromkeys(int(i) for i in lancamentos))
+    if not ids:
+        raise ValueError("Escolha pelo menos uma DPE para encerrar.")
+    inicializar_esquema(database_url)
+    with obter_engine(database_url).begin() as conexao:
+        ator = exigir_permissao(conexao, usuario, PERMISSAO_EDITAR)
+        for lancamento_id in ids:
+            atual = _lancamento_ativo(conexao, lancamento_id)
+            feitas = _etapas_do(conexao, atual["id"])
+            if (atual["terceiro_id"] is None or atual["dpe_encerrada"]
+                    or len(feitas) == len(ETAPAS_DPE)):
+                raise ValueError(f"O custo nº {lancamento_id} não tem DPE em andamento.")
+            _gravar(conexao, atual["id"], ator["email"], dpe_encerrada=motivo)
+            _auditar(conexao, ator["email"], atual["id"], "DPE", f"{len(feitas)} etapa(s)",
+                     "Encerrada", "DPE", motivo)
+    return len(ids)
+
+
+def reabrir_dpe(
+    lancamento_id: int, usuario: str, database_url: str | None = None, *, motivo: str
+) -> None:
+    motivo = validar_motivo(motivo)
+    inicializar_esquema(database_url)
+    with obter_engine(database_url).begin() as conexao:
+        ator = exigir_permissao(conexao, usuario, PERMISSAO_EDITAR)
+        atual = _lancamento_ativo(conexao, lancamento_id)
+        if not atual["dpe_encerrada"]:
+            raise ValueError("Esta DPE não está encerrada.")
+        _gravar(conexao, atual["id"], ator["email"], dpe_encerrada=None)
+        _auditar(conexao, ator["email"], atual["id"], "DPE", "Encerrada", "Reaberta", "DPE",
+                 motivo)
 
 
 # ---------------------------------------------------------------------------
@@ -599,7 +664,8 @@ def listar_lancamentos(
         linha["etapas"] = feitas
         proxima = len(feitas) + 1
         linha["proxima_etapa"] = (
-            proxima if linha["terceiro_id"] is not None and proxima <= len(ETAPAS_DPE) else None)
+            proxima if linha["terceiro_id"] is not None and not linha["dpe_encerrada"]
+            and proxima <= len(ETAPAS_DPE) else None)
     return linhas
 
 
@@ -665,9 +731,12 @@ __all__ = [
     "converter_valor",
     "criar_lancamento",
     "desfazer_ultima_etapa",
+    "encerrar_dpes",
     "inserir_lancamento_conexao",
     "listar_lancamentos",
+    "normalizar_lancamento_conexao",
     "opcoes_lancamento",
+    "reabrir_dpe",
     "registrar_etapa",
     "resumir_custos",
     "versao_custos",

@@ -1,4 +1,4 @@
-"""Tela dos Custos da não Qualidade — ciclo C2.
+"""Tela dos Custos da não Qualidade — ciclos C2 e C3.
 
 Visão geral (quanto, de quem e por quê), Lançamentos (cadastro, edição e
 revisão) e DPE (etapas da nota de terceiros). As regras e as permissões ficam
@@ -18,7 +18,9 @@ import plotly.graph_objects as go
 import streamlit as st
 from sqlalchemy.exc import SQLAlchemyError
 
+from config.settings import MAX_SPREADSHEET_FILE_MB
 from core.auth import tem_permissao
+from core.custos_formulario import gerar_formulario
 from core.text_utils import normalizar_codigo
 from core.ui_feedback import confirmar_acao_sensivel, exibir_erro_operacao
 from core.ui_kit import (
@@ -33,6 +35,12 @@ from core.ui_kit import (
     estilizar_figura,
     kpis,
     recarregar,
+)
+from database.cnq_import import (
+    PERMISSAO_IMPORTAR,
+    ano_do_arquivo,
+    executar_importacao,
+    planejar_importacao,
 )
 from database.cnq_store import (
     CONTA_PADRAO,
@@ -51,8 +59,10 @@ from database.cnq_store import (
     concluir_revisao,
     criar_lancamento,
     desfazer_ultima_etapa,
+    encerrar_dpes,
     listar_lancamentos,
     opcoes_lancamento,
+    reabrir_dpe,
     registrar_etapa,
     versao_custos,
 )
@@ -65,7 +75,7 @@ PAINEL_CUSTOS = "Custos da não Qualidade"
 SECAO_VISAO = "📊 Visão geral"
 SECAO_LANCAMENTOS = "📋 Lançamentos"
 SECAO_DPE = "🧾 DPE"
-SECAO_ANTIGO = "🗄️ Painel antigo"
+SECAO_IMPORTAR = "📥 Importar planilha"
 
 TODOS = "Todos"
 NOMES_TIPO = {
@@ -166,7 +176,8 @@ def tabela_lancamentos(linhas: Iterable[Mapping[str, Any]]) -> pd.DataFrame:
         "Custo com": NOMES_TIPO[x["tipo"]], "Empresa": x["empresa"], "Valor": x["valor"],
         "Descrição": x["descricao"], "KPM / nota": x["referencia"],
         "Contrato": "SIM" if x["contrato"] else "NÃO",
-        "DPE": f"{len(x['etapas'])} de {len(ETAPAS_DPE)}" if x["terceiro_id"] else "—",
+        "DPE": ("—" if not x["terceiro_id"] else "Encerrada" if x["dpe_encerrada"]
+                else f"{len(x['etapas'])} de {len(ETAPAS_DPE)}"),
         "Situação": ("✖ Cancelado" if not x["ativo"]
                      else "⚠ A revisar" if x["pendencia"] else "✔ Lançado"),
     } for x in linhas], columns=colunas)
@@ -544,8 +555,10 @@ def _detalhe(linha: Mapping[str, Any], opcoes: Mapping[str, Any], email: str) ->
 
 
 def _tela_lancamentos(
-    linhas: list[Mapping[str, Any]], opcoes: Mapping[str, Any] | None, email: str
+    linhas: list[Mapping[str, Any]], opcoes: Mapping[str, Any] | None,
+    usuario: Mapping[str, Any],
 ) -> None:
+    email, nome = usuario["email"], usuario.get("nome") or usuario["email"]
     if opcoes is not None:
         with st.expander("➕ Novo lançamento", expanded=not linhas):
             _novo_lancamento(opcoes, email)
@@ -587,10 +600,20 @@ def _tela_lancamentos(
             if escolhida["observacao"]:
                 st.caption("Observações")
                 st.text(escolhida["observacao"])
-    st.download_button(
+    c1, c2, _ = st.columns([1, 1.3, 1.7])
+    c1.download_button(
         "⬇️ Exportar lista (CSV)",
         tabela_exportacao(visiveis).to_csv(index=False, sep=";").encode("utf-8-sig"),
-        file_name=f"custos_nao_qualidade_{ano}.csv", mime="text/csv", key="cnq_exportar")
+        file_name=f"custos_nao_qualidade_{ano}.csv", mime="text/csv", key="cnq_exportar",
+        width="stretch")
+    ativos = [x for x in reversed(visiveis) if x["ativo"]]
+    if ativos:
+        c2.download_button(
+            "⬇️ Formulário em Excel", gerar_formulario(ativos, nome),
+            file_name=f"Custos da não Qualidade Cliente {ano}.xlsx", key="cnq_formulario",
+            mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+            width="stretch", help="Formulário Regime de Competência: as linhas da lista acima, "
+                                  "no layout da planilha original.")
 
 
 # ---------------------------------------------------------------------------
@@ -607,7 +630,8 @@ def tabela_dpe(linhas: Iterable[Mapping[str, Any]], hoje: date) -> pd.DataFrame:
         "Valor": x["valor"], "Descrição": x["descricao"],
         "Parada há": dias_parado(x, hoje) if x["proxima_etapa"] else None,
         "Aguardando": (f"{x['proxima_etapa']}. {ETAPAS_DPE[x['proxima_etapa'] - 1]}"
-                       if x["proxima_etapa"] else "Concluída"),
+                       if x["proxima_etapa"] else
+                       "Concluída antes do sistema" if x["dpe_encerrada"] else "Concluída"),
         "Último responsável": ultimo(x),
     } for x in linhas])
 
@@ -621,6 +645,8 @@ def _passos_html(linha: Mapping[str, Any]) -> str:
             detalhe = f"{feita['data']:%d/%m/%Y} · {escape(feita['responsavel'])}"
         elif numero == linha["proxima_etapa"]:
             marca, cor, detalhe = "➜", "#e99a2b", "próxima etapa"
+        elif linha["dpe_encerrada"]:
+            marca, cor, detalhe = "–", TINTA_2, "concluída antes do sistema, sem data"
         else:
             marca, cor, detalhe = "○", TINTA_2, ""
         itens.append(f"<div style='margin:3px 0'><span style='color:{cor};font-weight:700;"
@@ -635,6 +661,15 @@ def _detalhe_dpe(linha: Mapping[str, Any], usuario: Mapping[str, Any], pode_edit
         st.markdown(f"#### DPE do custo nº {numero} · {reais(linha['valor'])}")
         st.markdown(_passos_html(linha), unsafe_allow_html=True)
         if not pode_editar:
+            return
+        if linha["dpe_encerrada"]:
+            st.caption("Motivo do encerramento:")
+            st.text(linha["dpe_encerrada"])
+            motivo = st.text_input("Motivo para reabrir *", max_chars=500,
+                                   key=f"cnq_dpe_reabrir_motivo_{numero}")
+            if st.button("Reabrir DPE", key=f"cnq_dpe_reabrir_{numero}"):
+                _executar(lambda: reabrir_dpe(numero, email, motivo=motivo),
+                          f"DPE do custo nº {numero} reaberta.")
             return
         proxima, hoje = linha["proxima_etapa"], date.today()
         if proxima:
@@ -673,6 +708,30 @@ def _detalhe_dpe(linha: Mapping[str, Any], usuario: Mapping[str, Any], pode_edit
                          key=f"cnq_dpe_desfazer_{chave}"):
                 _executar(lambda: desfazer_ultima_etapa(numero, email, motivo=motivo),
                           lambda e: f"Etapa {e} do custo nº {numero} desfeita.")
+
+
+def _encerrar_antigas(abertas: list[Mapping[str, Any]], email: str) -> None:
+    """Encerra de uma vez o que terminou antes de o sistema existir."""
+    st.caption("Para serviços cuja nota já foi concluída fora do sistema. Nenhuma data é "
+               "inventada: eles saem da fila com o motivo e podem ser reabertos.")
+    periodos = sorted({(x["ano"], x["mes"]) for x in abertas})
+    c1, c2 = st.columns([1, 3])
+    ate = c1.selectbox("Serviços até", periodos, key="cnq_enc_ate",
+                       format_func=lambda p: f"{MESES[p[1] - 1][:3].capitalize()}/{p[0]}")
+    alvo = {x["id"]: x for x in abertas if (x["ano"], x["mes"]) <= ate}
+    manter = c2.multiselect(
+        "Menos estes (continuam em andamento)", list(alvo), key="cnq_enc_manter",
+        placeholder="Opcional",
+        format_func=lambda i: f"nº {i} · {alvo[i]['empresa']} · {alvo[i]['descricao'][:50]}")
+    ids = [i for i in alvo if i not in manter]
+    motivo = st.text_input("Motivo *", max_chars=500, key="cnq_enc_motivo",
+                           placeholder="Ex.: notas concluídas antes do sistema")
+    valor = reais(sum(alvo[i]["valor"] for i in ids))
+    confirmado = confirmar_acao_sensivel(
+        "cnq_enc_conf", f"o encerramento de {len(ids)} DPE(s), somando {valor}")
+    if st.button("Encerrar DPEs", key="cnq_enc_gravar", disabled=not (confirmado and ids)):
+        _executar(lambda: encerrar_dpes(ids, email, motivo=motivo),
+                  lambda n: f"{n} DPE(s) encerrada(s).")
 
 
 def _tela_dpe(
@@ -728,6 +787,75 @@ def _tela_dpe(
                    + (" e registrar a próxima." if pode_editar else "."))
     else:
         _detalhe_dpe(escolhida, usuario, pode_editar)
+    if pode_editar and abertas:
+        with st.expander("🗃️ Encerrar DPEs concluídas antes do sistema"):
+            _encerrar_antigas(abertas, usuario["email"])
+
+
+# ---------------------------------------------------------------------------
+# Importação da planilha
+# ---------------------------------------------------------------------------
+
+
+@st.cache_data(show_spinner="Lendo a planilha…", max_entries=4)
+def _plano_em_cache(url: str, versao: tuple, email: str, conteudo: bytes, nome: str, ano: int):
+    return planejar_importacao(conteudo, nome, email, ano)
+
+
+def _tela_importar(usuario: Mapping[str, Any], versao: tuple) -> None:
+    st.caption("Traz os lançamentos da planilha “Custos da não Qualidade Cliente”. Pode enviar a "
+               "planilha atualizada quantas vezes quiser: só entra o que ainda não foi lançado.")
+    arquivo = st.file_uploader("Planilha de custos (.xlsx ou .xlsm)", type=["xlsx", "xlsm"],
+                               key="cnq_importar_arquivo",
+                               max_upload_size=MAX_SPREADSHEET_FILE_MB)
+    if arquivo is None:
+        return
+    prefixo = f"cnq_importar_{getattr(arquivo, 'file_id', arquivo.name)}"
+    coluna, _ = st.columns([1, 3])
+    ano = int(coluna.number_input("Ano dos serviços", 2000, 2100, ano_do_arquivo(arquivo.name),
+                                  key=f"{prefixo}_ano",
+                                  help="A planilha só traz o mês. Confira o ano."))
+    try:
+        plano = _plano_em_cache(url_configurada(), versao, usuario["email"], arquivo.getvalue(),
+                                arquivo.name, ano)
+    except _ERROS as erro:
+        exibir_erro_operacao(logger, "Falha ao ler a planilha de custos.",
+                             "Não foi possível ler a planilha", erro)
+        return
+    kpis([
+        {"icone": "📄", "rotulo": "Total da planilha", "valor": f"R$ {reais_curto(plano.total_planilha)}",
+         "contexto": reais(plano.total_planilha), "dica": "Soma de todas as linhas com valor."},
+        {"icone": "➕", "rotulo": "Novos", "valor": len(plano.itens),
+         "contexto": reais(sum(i["valor"] for i in plano.itens))},
+        {"icone": "✔", "rotulo": "Já lançados", "valor": plano.ja_lancados,
+         "contexto": "serão ignorados"},
+        {"icone": "⚠", "rotulo": "Pendências", "valor": len(plano.pendencias),
+         "contexto": "não entram" if plano.pendencias else "nenhuma",
+         "tom": "atencao" if plano.pendencias else "bom"},
+    ])
+    if plano.pendencias:
+        st.dataframe(plano.tabela_pendencias(), hide_index=True, width="stretch")
+    if not plano.itens:
+        st.success("Nada novo para importar.")
+        return
+    tabela = plano.tabela()
+    tabela["Valor"] = [reais(v)[3:] for v in tabela["Valor"]]
+    editada = st.data_editor(
+        tabela, hide_index=True, width="stretch", num_rows="fixed",
+        disabled=[c for c in tabela.columns if c != "Importar"], key=f"{prefixo}_{ano}_{versao[0]}",
+        column_config={"Importar": st.column_config.CheckboxColumn(width=100),
+                       "Linha": st.column_config.NumberColumn(width="small"),
+                       "Valor": st.column_config.TextColumn("Valor (R$)", alignment="right"),
+                       "Descrição": st.column_config.TextColumn(width="medium"),
+                       "Atenção": st.column_config.TextColumn(width="large")})
+    if any(i["parecido"] for i in plano.itens):
+        st.warning("As linhas desmarcadas são parecidas com custos já lançados. Se for uma "
+                   "correção, edite o lançamento existente em vez de importar.")
+    linhas = editada.loc[editada["Importar"], "Linha"].tolist()
+    if st.button(f"Importar {len(linhas)} lançamento(s)", type="primary",
+                 key="cnq_importar_gravar", disabled=not linhas):
+        _executar(lambda: executar_importacao(plano, linhas, usuario["email"]),
+                  lambda n: f"{n} lançamento(s) importado(s) de {arquivo.name}.")
 
 
 # ---------------------------------------------------------------------------
@@ -736,19 +864,16 @@ def _tela_dpe(
 
 
 @st.fragment
-def _conteudo(usuario: Mapping[str, Any], painel_antigo: Callable[[], None] | None) -> None:
+def _conteudo(usuario: Mapping[str, Any]) -> None:
     """Só os Custos rodam de novo ao trocar de aba ou filtro (não o app inteiro)."""
     secoes = [SECAO_VISAO, SECAO_LANCAMENTOS, SECAO_DPE]
-    if painel_antigo is not None:
-        secoes.append(SECAO_ANTIGO)
-    secao = barra_abas(secoes, "custos", gestao=[SECAO_ANTIGO])
+    if tem_permissao(usuario, PERMISSAO_IMPORTAR):
+        secoes.append(SECAO_IMPORTAR)
+    secao = barra_abas(secoes, "custos", gestao=[SECAO_IMPORTAR])
     mensagem = st.session_state.pop(_MENSAGEM, None)
     if mensagem:
         st.success(mensagem)
     with area_secao("custos", secao):
-        if secao == SECAO_ANTIGO:
-            painel_antigo()
-            return
         pode_editar = tem_permissao(usuario, PERMISSAO_EDITAR)
         email, url = usuario["email"], url_configurada()
         try:
@@ -761,26 +886,26 @@ def _conteudo(usuario: Mapping[str, Any], painel_antigo: Callable[[], None] | No
                                  "Não foi possível carregar os custos", erro)
             return
         if secao == SECAO_LANCAMENTOS:
-            _tela_lancamentos(linhas, opcoes, email)
+            _tela_lancamentos(linhas, opcoes, usuario)
         elif secao == SECAO_DPE:
             _tela_dpe(linhas, usuario, pode_editar)
+        elif secao == SECAO_IMPORTAR:
+            _tela_importar(usuario, versao)
         else:
             _tela_visao(linhas, pode_editar)
 
 
-def render_custos(
-    usuario: Mapping[str, Any], *, painel_antigo: Callable[[], None] | None = None
-) -> None:
+def render_custos(usuario: Mapping[str, Any]) -> None:
     if not tem_permissao(usuario, PERMISSAO_VER):
         st.error("Seu perfil não tem acesso aos custos da não qualidade.")
         return
-    _conteudo(usuario, painel_antigo)
+    _conteudo(usuario)
 
 
 __all__ = [
     "PAINEL_CUSTOS",
-    "SECAO_ANTIGO",
     "SECAO_DPE",
+    "SECAO_IMPORTAR",
     "SECAO_LANCAMENTOS",
     "SECAO_VISAO",
     "dias_parado",
