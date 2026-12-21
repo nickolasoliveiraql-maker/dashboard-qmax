@@ -1,29 +1,5 @@
 PAINEIS = [
     (
-        "Dashboard Operacional",
-        "📋",
-        "Dashboard Operacional",
-        "Acompanhe metas, andamento mensal e ações da qualidade.",
-    ),
-    (
-        "Visão Executiva Q-MAX",
-        "🎯",
-        "Visão Executiva Q-MAX",
-        "Indicadores essenciais para uma leitura executiva rápida.",
-    ),
-    (
-        "Relatórios",
-        "📊",
-        "Relatórios",
-        "Consulte relatórios de ações abertas e vencidas.",
-    ),
-    (
-        "Target Gerência",
-        "🎯",
-        "Target Gerência",
-        "Acompanhe a distribuição ponderada da meta e o realizado semanal.",
-    ),
-    (
         "Custos da não Qualidade",
         "💰",
         "Custos da não Qualidade",
@@ -81,18 +57,6 @@ PAINEIS = [
 
 PAINEIS_POR_NOME = {painel[0]: painel for painel in PAINEIS}
 GRUPOS_FERRAMENTAS = {
-    "grupo_qualidade": {
-        "titulo": "Conectados com a qualidade",
-        "icone": "✅",
-        "descricao": "Ações, acompanhamento e melhoria contínua da qualidade.",
-        "paineis": (
-            "Cartões Q-MAX",
-            "Dashboard Operacional",
-            "Visão Executiva Q-MAX",
-            "Relatórios",
-            "Target Gerência",
-        ),
-    },
     "grupo_confiabilidade": {
         "titulo": "Confiabilidade",
         "icone": "🏭",
@@ -106,52 +70,17 @@ GRUPOS_FERRAMENTAS = {
         "paineis": ("Gestão de Calibração", "Certificados de Calibração"),
     },
 }
-CARDS_CENTRAL = (
-    (
-        GRUPOS_FERRAMENTAS["grupo_qualidade"]["titulo"],
-        "✅",
-        GRUPOS_FERRAMENTAS["grupo_qualidade"]["descricao"],
-        "grupo_qualidade",
-    ),
-    (
-        "Custos da não Qualidade",
-        "💰",
-        "Explore lançamentos históricos, despesas por projeto e indicadores de custo.",
-        "Custos da não Qualidade",
-    ),
-    (
-        "Confiabilidade",
-        "🏭",
-        GRUPOS_FERRAMENTAS["grupo_confiabilidade"]["descricao"],
-        "grupo_confiabilidade",
-    ),
-    (
-        "Calibração",
-        "📏",
-        GRUPOS_FERRAMENTAS["grupo_calibracao"]["descricao"],
-        "grupo_calibracao",
-    ),
-    (
-        "FTQ — First Time Quality",
-        "🔎",
-        "Defeitos do teste elétrico: Pareto, engenharia do chicote, surtos e "
-        "tempo até detecção.",
-        "FTQ",
-    ),
-    (
-        "Cadastros Mestres",
-        "🗂️",
-        "Base única de clientes, projetos, part numbers, linhas, postos, "
-        "turnos e defeitos usada por todos os módulos.",
-        "Cadastros Mestres",
-    ),
-    (
-        "Administração",
-        "⚙️",
-        "Gerencie cadastros mestres compartilhados e responsáveis.",
-        "⚙ Administração",
-    ),
-)
+# Painéis de Excel substituídos pelos Cartões Q-MAX (Painel e Metas). Saíram do
+# menu, mas o código segue em app.py; quem tiver um destino antigo na sessão cai
+# na tela atual. Para reativar um deles: tirar daqui e recolocar em PAINEIS.
+REDIRECIONAMENTOS = {
+    "Ações da Qualidade": "Cartões Q-MAX",
+    "Dashboard Operacional": "Cartões Q-MAX",
+    "Visão Executiva Q-MAX": "Cartões Q-MAX",
+    "Relatórios": "Cartões Q-MAX",
+    "Target Gerência": "Cartões Q-MAX",
+    "grupo_qualidade": "Cartões Q-MAX",
+}
 
 DESTINOS_VALIDOS = {
     *(painel[0] for painel in PAINEIS),

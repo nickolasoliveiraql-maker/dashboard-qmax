@@ -40,6 +40,7 @@ from core.time_utils import agora_utc, converter_para_horario_local
 from core.home_navigation import (
     DESTINOS_VALIDOS,
     GRUPOS_FERRAMENTAS,
+    REDIRECIONAMENTOS,
     PAINEIS_POR_NOME,
 )
 from core.text_utils import chave_coluna, limpar_texto, normalizar_mes
@@ -2337,12 +2338,12 @@ def _carregar_indicadores_central():
         from database.cartoes_store import resumir_cartoes
 
         abertas, vencidas = resumir_cartoes()
-        indicadores["grupo_qualidade"] = Indicador(
+        indicadores[PAINEL_CARTOES] = Indicador(
             abertas, "ações abertas", vencidas, "ações vencidas"
         )
     except (KeyError, SQLAlchemyError):
         logger.exception("Falha ao carregar indicadores dos Cartões Q-MAX.")
-        indicadores["grupo_qualidade"] = Indicador(None, "indicador indisponível")
+        indicadores[PAINEL_CARTOES] = Indicador(None, "indicador indisponível")
 
     try:
         from database.cn_store import resumir_cns
@@ -2381,8 +2382,8 @@ def _carregar_indicadores_central():
     return indicadores
 
 
-if st.session_state.get("painel_ativo") == "Ações da Qualidade":
-    st.session_state.painel_ativo = "Dashboard Operacional"
+if st.session_state.get("painel_ativo") in REDIRECIONAMENTOS:
+    st.session_state.painel_ativo = REDIRECIONAMENTOS[st.session_state.painel_ativo]
 elif st.session_state.get("painel_ativo") not in DESTINOS_VALIDOS:
     st.session_state.painel_ativo = "Home"
 
@@ -2442,29 +2443,11 @@ if tipo_painel in GRUPOS_FERRAMENTAS:
                     st.rerun()
     st.stop()
 
-if tipo_painel in GRUPOS_FERRAMENTAS["grupo_qualidade"]["paineis"]:
-    botao_central, botao_area = st.columns(2)
-    if botao_central.button(
-        "⬅️ Voltar à Central de Cards",
-        key="voltar_central_cards",
-        use_container_width=True,
-    ):
-        st.session_state.painel_ativo = "Home"
-        st.rerun()
-    if botao_area.button(
-        "⬅️ Voltar às Ferramentas da Área",
-        key="voltar_ferramentas_qualidade",
-        use_container_width=True,
-    ):
-        st.session_state.painel_ativo = "grupo_qualidade"
-        st.rerun()
-elif st.button("⬅️ Voltar à Central de Cards", key="voltar_central_cards"):
+if st.button("⬅️ Voltar à Central de Cards", key="voltar_central_cards"):
     st.session_state.painel_ativo = "Home"
     st.rerun()
 titulo_painel = (
-    "Ações da Qualidade"
-    if tipo_painel == "Dashboard Operacional"
-    else tipo_painel
+    "✅ Conectados com a qualidade" if tipo_painel == PAINEL_CARTOES else tipo_painel
 )
 st.markdown(
     f"<div class='header-blue'>{titulo_painel}</div>",

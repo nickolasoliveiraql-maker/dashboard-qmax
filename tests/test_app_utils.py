@@ -9,10 +9,12 @@ from core.import_validation import (
     validar_valores_obrigatorios,
 )
 
+from core.central_visual import ETAPAS
 from core.home_navigation import (
     DESTINOS_VALIDOS,
     GRUPOS_FERRAMENTAS,
     PAINEIS,
+    REDIRECIONAMENTOS,
     PAINEIS_POR_NOME,
 )
 from core.text_utils import chave_coluna, limpar_texto, normalizar_mes
@@ -34,6 +36,10 @@ class AppUtilityTests(unittest.TestCase):
             ("Gestão de Calibração", "Certificados de Calibração"),
         )
         self.assertEqual(set(PAINEIS_POR_NOME), {painel[0] for painel in PAINEIS})
+        # Painéis substituídos saem do menu e levam a um destino que existe.
+        self.assertFalse(set(REDIRECIONAMENTOS) & DESTINOS_VALIDOS)
+        self.assertLessEqual(set(REDIRECIONAMENTOS.values()), DESTINOS_VALIDOS)
+        self.assertLessEqual({e.destino for e in ETAPAS}, DESTINOS_VALIDOS)
         self.assertTrue(
             {"grupo_confiabilidade", "grupo_calibracao"}.issubset(DESTINOS_VALIDOS)
         )

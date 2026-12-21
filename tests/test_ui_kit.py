@@ -102,7 +102,7 @@ class CentralTests(unittest.TestCase):
         rotulos = [b.key for b in app.button]
         self.assertEqual(len([k for k in rotulos if k.startswith("qmax_ir_base_")]), 1)
         app.button(key="qmax_ir_3").click().run()
-        self.assertEqual(app.session_state["destino"], "grupo_qualidade")
+        self.assertEqual(app.session_state["destino"], "Cartões Q-MAX")
 
 
 if __name__ == "__main__":

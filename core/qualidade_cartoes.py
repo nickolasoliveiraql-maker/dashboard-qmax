@@ -178,14 +178,21 @@ def _tela_painel(usuario: Mapping[str, Any]) -> None:
     n = indicadores(tabela)
     vencidas = tabela[tabela["Situação"] == "VENCIDA"]
     conclusao = n["concluidos"] / n["total"]
-    sem_cobranca = int((vencidas["Cobranças"] == 0).sum())
+    cobradas = int((vencidas["Cobranças"] > 0).sum())
+    cobranca = cobradas / len(vencidas) if len(vencidas) else 0.0
     kpis([
         {"icone": "🗂️", "rotulo": "Cartões", "valor": n["total"], "contexto": periodo.lower()},
         {"icone": "📂", "rotulo": "Ações abertas", "valor": n["abertos"],
          "contexto": "ainda sem conclusão"},
         {"icone": "🔴", "rotulo": "Vencidas", "valor": n["vencidos"],
-         "contexto": f"{sem_cobranca} nunca cobradas" if n["vencidos"] else "nenhuma em atraso",
+         "contexto": "prazo já passou" if n["vencidos"] else "nenhuma em atraso",
          "tom": "alerta" if n["vencidos"] else "bom"},
+        {"icone": "✉️", "rotulo": "Vencidas cobradas",
+         "valor": f"{cobranca:.0%}" if n["vencidos"] else "—",
+         "contexto": f"{cobradas} de {n['vencidos']} com cobrança" if n["vencidos"]
+         else "nada a cobrar",
+         "progresso": cobranca if n["vencidos"] else None,
+         "dica": "Ações vencidas com pelo menos uma cobrança registrada ao setor."},
         {"icone": "⚪", "rotulo": "Sem prazo", "valor": n["sem_prazo"],
          "contexto": "definir o prazo com o setor", "tom": "atencao" if n["sem_prazo"] else None},
         {"icone": "✅", "rotulo": "Concluídas", "valor": f"{conclusao:.0%}",
