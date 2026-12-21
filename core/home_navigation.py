@@ -6,12 +6,6 @@ PAINEIS = [
         "Explore lançamentos históricos, despesas por projeto e indicadores de custo.",
     ),
     (
-        "Organograma Semanal",
-        "🗓️",
-        "Organograma Semanal",
-        "Visualize a capacidade semanal, atividades e distribuição das horas.",
-    ),
-    (
         "Gestão de Calibração",
         "📏",
         "Gestão de Calibração",
@@ -49,15 +43,6 @@ PAINEIS = [
     ),
 ]
 
-PAINEIS_POR_NOME = {painel[0]: painel for painel in PAINEIS}
-GRUPOS_FERRAMENTAS = {
-    "grupo_confiabilidade": {
-        "titulo": "Confiabilidade",
-        "icone": "🏭",
-        "descricao": "Ferramentas independentes para capacidade e gestão de CNs.",
-        "paineis": ("Organograma Semanal", "Gestão de CN's"),
-    },
-}
 # Painéis de Excel substituídos pelos Cartões Q-MAX (Painel e Metas). Saíram do
 # menu, mas o código segue em app.py; quem tiver um destino antigo na sessão cai
 # na tela atual. Para reativar um deles: tirar daqui e recolocar em PAINEIS.
@@ -71,9 +56,9 @@ REDIRECIONAMENTOS = {
     # A análise de PDF virou a aba Certificados da Gestão de Calibração.
     "Certificados de Calibração": "Gestão de Calibração",
     "grupo_calibracao": "Gestão de Calibração",
+    # O Organograma virou uma aba da Gestão de CN's.
+    "Organograma Semanal": "Gestão de CN's",
+    "grupo_confiabilidade": "Gestão de CN's",
 }
 
-DESTINOS_VALIDOS = {
-    *(painel[0] for painel in PAINEIS),
-    *GRUPOS_FERRAMENTAS,
-}
+DESTINOS_VALIDOS = {painel[0] for painel in PAINEIS}

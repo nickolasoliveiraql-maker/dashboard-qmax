@@ -262,3 +262,17 @@ def tentar_ler_conteudo_do_arquivo(arquivo):
     raise ValueError(
         "Formato de arquivo não suportado. Envie CSV, TXT ou Excel (.xlsx/.xlsm)."
     )
+
+
+def letra_coluna_excel(indice):
+    letra = ""
+    while indice >= 0:
+        indice, resto = divmod(indice, 26)
+        letra = chr(ord("A") + resto) + letra
+        indice -= 1
+    return letra
+
+
+def ler_excel_bruto(arquivo, engine):
+    conteudo = arquivo.getvalue()
+    return pd.ExcelFile(io.BytesIO(conteudo), engine=engine)

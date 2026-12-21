@@ -116,12 +116,6 @@ button:active { transform: translateY(1px) scale(.99); }
 @keyframes qmax-entrada { from { opacity: 0; transform: translateY(6px); } to { opacity: 1; transform: none; } }
 @keyframes qmax-sobe { from { opacity: 0; transform: translateY(8px); } to { opacity: 1; transform: none; } }
 
-/* ---------- Central de cards: entrada em cascata ---------- */
-.hub-card, .welcome-hero { animation: qmax-sobe .4s ease-out both; }
-[data-testid="stColumn"]:nth-child(2) .hub-card { animation-delay: .06s; }
-[data-testid="stColumn"]:nth-child(3) .hub-card { animation-delay: .12s; }
-[data-testid="stColumn"]:nth-child(4) .hub-card { animation-delay: .18s; }
-
 /* ---------- Selos e destaques ---------- */
 .qmax-foco { display: inline-block; background: rgba(51, 140, 237, .16);
   border: 1px solid rgba(51, 140, 237, .55); color: #efefef; border-radius: 999px;

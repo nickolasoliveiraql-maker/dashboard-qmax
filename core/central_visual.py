@@ -43,7 +43,7 @@ class Indicador:
 ETAPAS = (
     Etapa(1, "Detectar", "FTQ — First Time Quality", "🔎", "FTQ",
           "Defeitos do teste elétrico: Pareto, engenharia do chicote e surtos."),
-    Etapa(2, "Tratar", "Confiabilidade", "🏭", "grupo_confiabilidade",
+    Etapa(2, "Tratar", "Confiabilidade", "🏭", "Gestão de CN's",
           "CNs, etapas, prazos e capacidade semanal da equipe."),
     Etapa(3, "Agir", "Conectados com a qualidade", "✅", "Cartões Q-MAX",
           "Cartões Q-MAX: painel, ações, cobranças e metas."),

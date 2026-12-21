@@ -55,7 +55,7 @@ class CentralTests(unittest.TestCase):
 
     def test_banner_lists_only_lit_alerts(self):
         indicadores = {
-            "grupo_confiabilidade": Indicador(43, "CNs ativas", 18, "CNs atrasadas"),
+            "Gestão de CN's": Indicador(43, "CNs ativas", 18, "CNs atrasadas"),
             "Gestão de Calibração": Indicador(586, "equipamentos", 0, "calibrações vencidas"),
             "FTQ": Indicador(None, "indicador indisponível"),
         }

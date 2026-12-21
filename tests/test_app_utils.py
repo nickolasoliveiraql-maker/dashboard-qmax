@@ -12,10 +12,8 @@ from core.import_validation import (
 from core.central_visual import ETAPAS
 from core.home_navigation import (
     DESTINOS_VALIDOS,
-    GRUPOS_FERRAMENTAS,
     PAINEIS,
     REDIRECIONAMENTOS,
-    PAINEIS_POR_NOME,
 )
 from core.text_utils import chave_coluna, limpar_texto, normalizar_mes
 
@@ -27,16 +25,12 @@ class AppUtilityTests(unittest.TestCase):
         self.assertEqual(normalizar_mes("jan"), "JANEIRO")
 
     def test_home_navigation_groups_keep_their_existing_destinations(self):
-        self.assertEqual(
-            GRUPOS_FERRAMENTAS["grupo_confiabilidade"]["paineis"],
-            ("Organograma Semanal", "Gestão de CN's"),
-        )
-        self.assertEqual(set(PAINEIS_POR_NOME), {painel[0] for painel in PAINEIS})
+        self.assertEqual(DESTINOS_VALIDOS, {painel[0] for painel in PAINEIS})
         # Painéis substituídos saem do menu e levam a um destino que existe.
         self.assertFalse(set(REDIRECIONAMENTOS) & DESTINOS_VALIDOS)
         self.assertLessEqual(set(REDIRECIONAMENTOS.values()), DESTINOS_VALIDOS)
         self.assertLessEqual({e.destino for e in ETAPAS}, DESTINOS_VALIDOS)
-        self.assertIn("grupo_confiabilidade", DESTINOS_VALIDOS)
+        self.assertEqual(REDIRECIONAMENTOS["grupo_confiabilidade"], "Gestão de CN's")
         self.assertEqual(REDIRECIONAMENTOS["grupo_calibracao"], "Gestão de Calibração")
 
     def test_import_validation_reports_missing_duplicate_and_empty_columns(self):
