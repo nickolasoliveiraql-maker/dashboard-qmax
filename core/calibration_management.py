@@ -44,6 +44,7 @@ from core.calibracao_visual import (
     figura_vencimentos,
     resumo_certificados,
 )
+from core.certificate_analysis import render_analisador, render_criterios
 from core.text_utils import normalizar_codigo
 from core.ui_kit import CONFIG_PLOTLY, area_secao, barra_abas, kpis, numero_br
 from database.calibration_store import (
@@ -1269,7 +1270,27 @@ def _gerar_tela_importacao(usuario: dict[str, Any]) -> None:
         )
 
 
+ABA_CERT_RESULTADOS = "📊 Resultados"
+ABA_CERT_ANALISAR = "🔬 Analisar PDF"
+ABA_CERT_CRITERIOS = "📐 Critérios"
+
+
 def _gerar_tela_certificados(usuario: dict[str, Any]) -> None:
+    abas = [ABA_CERT_RESULTADOS]
+    if tem_permissao(usuario, "certificados.analisar"):
+        abas.append(ABA_CERT_ANALISAR)
+    abas.append(ABA_CERT_CRITERIOS)
+    aba = barra_abas(abas, "cal_certificados")
+    with area_secao("cal_certificados", aba):
+        if aba == ABA_CERT_ANALISAR:
+            render_analisador(usuario)
+        elif aba == ABA_CERT_CRITERIOS:
+            render_criterios()
+        else:
+            _resultados_certificados(usuario)
+
+
+def _resultados_certificados(usuario: dict[str, Any]) -> None:
     try:
         resumo = _certificados_em_cache(url_configurada(), _versao(), usuario["email"])
     except (SQLAlchemyError, PermissionError) as erro:
@@ -1281,8 +1302,9 @@ def _gerar_tela_certificados(usuario: dict[str, Any]) -> None:
         )
         return
     if resumo.empty:
-        st.info("Ainda não há certificados analisados. A análise de PDFs fica no painel "
-                "“Certificados de Calibração”.")
+        st.info("Ainda não há certificados analisados."
+                + (f" Envie os PDFs em “{ABA_CERT_ANALISAR}”."
+                   if tem_permissao(usuario, "certificados.analisar") else ""))
         return
     contagem = resumo["Categoria"].value_counts()
     total = len(resumo)
@@ -1321,7 +1343,7 @@ def _gerar_tela_certificados(usuario: dict[str, Any]) -> None:
     )
     linhas = evento.selection.rows if evento is not None else []
     if not linhas:
-        st.caption("Selecione uma linha para baixar o PDF analisado.")
+        st.caption("Selecione uma linha para ver a análise completa e baixar o PDF.")
         return
     escolhido = tabela.iloc[linhas[0]]
     try:
@@ -1337,6 +1359,8 @@ def _gerar_tela_certificados(usuario: dict[str, Any]) -> None:
         mime="application/pdf",
         key="cal_cert_baixar",
     )
+    with st.expander("Resultado completo da análise"):
+        st.json(analise["resultado"])
     if not analise["medicoes"].empty:
         with st.expander("Medições extraídas"):
             st.dataframe(analise["medicoes"], hide_index=True, width="stretch")

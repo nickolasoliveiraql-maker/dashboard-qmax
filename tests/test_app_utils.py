@@ -31,18 +31,13 @@ class AppUtilityTests(unittest.TestCase):
             GRUPOS_FERRAMENTAS["grupo_confiabilidade"]["paineis"],
             ("Organograma Semanal", "Gestão de CN's"),
         )
-        self.assertEqual(
-            GRUPOS_FERRAMENTAS["grupo_calibracao"]["paineis"],
-            ("Gestão de Calibração", "Certificados de Calibração"),
-        )
         self.assertEqual(set(PAINEIS_POR_NOME), {painel[0] for painel in PAINEIS})
         # Painéis substituídos saem do menu e levam a um destino que existe.
         self.assertFalse(set(REDIRECIONAMENTOS) & DESTINOS_VALIDOS)
         self.assertLessEqual(set(REDIRECIONAMENTOS.values()), DESTINOS_VALIDOS)
         self.assertLessEqual({e.destino for e in ETAPAS}, DESTINOS_VALIDOS)
-        self.assertTrue(
-            {"grupo_confiabilidade", "grupo_calibracao"}.issubset(DESTINOS_VALIDOS)
-        )
+        self.assertIn("grupo_confiabilidade", DESTINOS_VALIDOS)
+        self.assertEqual(REDIRECIONAMENTOS["grupo_calibracao"], "Gestão de Calibração")
 
     def test_import_validation_reports_missing_duplicate_and_empty_columns(self):
         dataframe = pd.DataFrame([["A-1", None], [None, "x"]], columns=["Status", "Status"])

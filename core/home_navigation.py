@@ -12,12 +12,6 @@ PAINEIS = [
         "Visualize a capacidade semanal, atividades e distribuição das horas.",
     ),
     (
-        "Certificados de Calibração",
-        "🔬",
-        "Certificados de Calibração",
-        "Analise certificados PDF com os critérios internos de calibração.",
-    ),
-    (
         "Gestão de Calibração",
         "📏",
         "Gestão de Calibração",
@@ -63,12 +57,6 @@ GRUPOS_FERRAMENTAS = {
         "descricao": "Ferramentas independentes para capacidade e gestão de CNs.",
         "paineis": ("Organograma Semanal", "Gestão de CN's"),
     },
-    "grupo_calibracao": {
-        "titulo": "Calibração",
-        "icone": "📏",
-        "descricao": "Gestão dos equipamentos e análise de certificados.",
-        "paineis": ("Gestão de Calibração", "Certificados de Calibração"),
-    },
 }
 # Painéis de Excel substituídos pelos Cartões Q-MAX (Painel e Metas). Saíram do
 # menu, mas o código segue em app.py; quem tiver um destino antigo na sessão cai
@@ -80,6 +68,9 @@ REDIRECIONAMENTOS = {
     "Relatórios": "Cartões Q-MAX",
     "Target Gerência": "Cartões Q-MAX",
     "grupo_qualidade": "Cartões Q-MAX",
+    # A análise de PDF virou a aba Certificados da Gestão de Calibração.
+    "Certificados de Calibração": "Gestão de Calibração",
+    "grupo_calibracao": "Gestão de Calibração",
 }
 
 DESTINOS_VALIDOS = {

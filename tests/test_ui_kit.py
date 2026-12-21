@@ -56,7 +56,7 @@ class CentralTests(unittest.TestCase):
     def test_banner_lists_only_lit_alerts(self):
         indicadores = {
             "grupo_confiabilidade": Indicador(43, "CNs ativas", 18, "CNs atrasadas"),
-            "grupo_calibracao": Indicador(586, "equipamentos", 0, "calibrações vencidas"),
+            "Gestão de Calibração": Indicador(586, "equipamentos", 0, "calibrações vencidas"),
             "FTQ": Indicador(None, "indicador indisponível"),
         }
         html = banner_html("maria <b>silva</b>", datetime(2026, 12, 18, 9), indicadores)

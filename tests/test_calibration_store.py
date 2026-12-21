@@ -782,6 +782,37 @@ class CalibrationStoreTests(unittest.TestCase):
         app.run()
         self.assertIn("Reprovados", " ".join(m.value for m in app.markdown))
 
+        # Análise de PDF dentro da aba: grava no histórico uma vez só.
+        from core.calibration_management import (
+            ABA_CERT_ANALISAR,
+            ABA_CERT_CRITERIOS,
+            _pdf_calibracao,
+        )
+        from core.pdf_batch import ArquivoCertificado
+
+        app.session_state["qmax_abas_cal_certificados"] = ABA_CERT_CRITERIOS
+        app.run()
+        self.assertFalse(app.exception, app.exception)
+        self.assertGreater(len(app.dataframe[0].value), 60)
+        self.assertEqual(len(listar_analises_certificados("admin@example.com")), 1)
+        pdf = ArquivoCertificado("novo.pdf", _pdf_calibracao(dataframe_equipamentos()))
+        app.session_state["qmax_abas_cal_certificados"] = ABA_CERT_ANALISAR
+        with patch("core.certificate_analysis.st.file_uploader", return_value=[pdf]):
+            app.run()
+            self.assertFalse(app.exception, app.exception)
+            self.assertIn("Análise concluída", app.success[0].value)
+            with patch("core.certificate_analysis.salvar_analise_certificado") as salvar:
+                app.run()
+                salvar.assert_not_called()
+        self.assertEqual(len(listar_analises_certificados("admin@example.com")), 2)
+        visao_leitor = AppTest.from_function(tela, args=("LEITOR",), default_timeout=60)
+        visao_leitor.session_state["qmax_abas_calibracao"] = SECAO_CERTIFICADOS
+        visao_leitor.session_state["qmax_abas_cal_certificados"] = ABA_CERT_ANALISAR
+        visao_leitor.run()
+        self.assertFalse(visao_leitor.exception, visao_leitor.exception)
+        self.assertNotEqual(visao_leitor.session_state["qmax_abas_cal_certificados"],
+                            ABA_CERT_ANALISAR)
+
         leitor = secoes_calibracao({"email": "x", "perfil": "LEITOR"})
         self.assertNotIn(SECAO_IMPORTAR, leitor)
         self.assertNotIn(SECAO_AUDITORIA, leitor)

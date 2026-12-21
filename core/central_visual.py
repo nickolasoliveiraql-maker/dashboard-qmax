@@ -47,7 +47,7 @@ ETAPAS = (
           "CNs, etapas, prazos e capacidade semanal da equipe."),
     Etapa(3, "Agir", "Conectados com a qualidade", "✅", "Cartões Q-MAX",
           "Cartões Q-MAX: painel, ações, cobranças e metas."),
-    Etapa(4, "Medir", "Calibração", "📏", "grupo_calibracao",
+    Etapa(4, "Medir", "Calibração", "📏", "Gestão de Calibração",
           "Equipamentos, vencimentos e análise de certificados."),
     Etapa(5, "Custear", "Custos da não Qualidade", "💰", "Custos da não Qualidade",
           "Despesas por projeto e indicadores de custo."),
