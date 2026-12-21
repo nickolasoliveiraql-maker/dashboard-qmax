@@ -35,11 +35,9 @@ SECAO_PERFIS = "🔑 Perfis e permissões"
 SECAO_AUDITORIA = "🧾 Auditoria geral"
 SECAO_NOTIFICACOES = "🔔 Notificações"
 SECAO_CADASTROS_CN = "🗂️ Cadastros CN"
-SECAO_LOGS = "Logs"
-SECAO_CONFIGURACOES = "Configurações"
 SECOES = [
     SECAO_USUARIOS, SECAO_SOLICITACOES, SECAO_PERFIS, SECAO_AUDITORIA,
-    SECAO_NOTIFICACOES, SECAO_CADASTROS_CN, SECAO_LOGS, SECAO_CONFIGURACOES,
+    SECAO_NOTIFICACOES, SECAO_CADASTROS_CN,
 ]
 _MENSAGEM = "adm_mensagem"
 
@@ -384,7 +382,7 @@ def render_administracao_global(usuario: dict[str, Any]) -> None:
         st.error("Somente o perfil ADMIN pode acessar a Administração.")
         return
 
-    secao = barra_abas(SECOES, "administracao", gestao=[SECAO_LOGS, SECAO_CONFIGURACOES])
+    secao = barra_abas(SECOES, "administracao")
     mensagem = st.session_state.pop(_MENSAGEM, None)
     if mensagem:
         st.success(mensagem)
@@ -431,12 +429,6 @@ def _render_secao(secao: str, usuario: dict[str, Any]) -> None:
                     width="stretch",
                 )
             exibir_controles_paginacao(chave_paginacao, tem_proxima)
-    elif secao == SECAO_LOGS:
-        st.subheader("Logs")
-        st.info("Não há um repositório de logs de aplicação configurado.")
-    elif secao == SECAO_CONFIGURACOES:
-        st.subheader("Configurações")
-        st.info("Não há configurações globais persistidas para administrar.")
     else:
         from core.cn_management import render_administracao_cadastros_mestres
 
