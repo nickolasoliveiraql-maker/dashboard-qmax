@@ -13,12 +13,18 @@ import pandas as pd
 from sqlalchemy import func, inspect, insert, select
 from streamlit.testing.v1 import AppTest
 
+from core.gantt_visual import (
+    carga_semanal,
+    etapas_da_semana,
+    figura_cn,
+    figura_gantt,
+    resumo_cns,
+)
 from core.cn_management import (
     _acoes_prioritarias,
     _contagens_status,
     _codigo_linha_para_familia,
     _dados_gantt_cns,
-    _figura_gantt_cns,
     _pendencias_cns,
     _formatar_identificador_cn,
     _formatar_data_hora_local,
@@ -1745,10 +1751,40 @@ class CNManagementTests(unittest.TestCase):
         self.assertEqual(tarefas.iloc[0]["Conclusão real"], date(2026, 1, 12))
         self.assertEqual(tarefas.iloc[1]["Início"], date(2026, 1, 15))
         self.assertEqual(tarefas.iloc[1]["Prazo"], date(2026, 2, 10))
-        figura = _figura_gantt_cns(tarefas, 2026)
-        self.assertTrue(any(trace.name == "Conclusão real" for trace in figura.data))
-        self.assertEqual(figura.layout.xaxis.range[0], date(2026, 1, 1))
-        self.assertEqual(figura.layout.xaxis.range[1], date(2027, 1, 1))
+
+    def test_gantt_weekly_load_counts_open_stages(self):
+        hoje = date(2026, 3, 18)  # quarta-feira
+        def etapa(cn, nome, inicio, prazo, conclusao, status):
+            return {"CN": cn, "Etapa": nome, "Início": inicio, "Prazo": prazo,
+                    "Conclusão real": conclusao, "Status": status, "Responsável": "a@x.com",
+                    "Família": "F", "Ordem etapa": 0}
+        tarefas = pd.DataFrame([
+            # concluída com atraso: aberta de 02/03 a 12/03, prazo 06/03
+            etapa("A", "E1", date(2026, 3, 2), date(2026, 3, 6), date(2026, 3, 12), "CONCLUÍDO"),
+            # vencida e ainda aberta: conta até a semana de hoje
+            etapa("A", "E2", date(2026, 3, 6), date(2026, 3, 13), None, "ATRASADO"),
+            # futura: conta pelo planejado
+            etapa("B", "E1", date(2026, 3, 16), date(2026, 3, 27), None, "EM ANDAMENTO"),
+            etapa("C", "E1", date(2026, 3, 3), date(2026, 3, 5), date(2026, 3, 4), "CONCLUÍDO"),
+        ])
+        carga = carga_semanal(tarefas, hoje).set_index("Semana")
+        self.assertEqual(carga.index.tolist(), [date(2026, 3, 2), date(2026, 3, 9),
+                                                date(2026, 3, 16), date(2026, 3, 23)])
+        self.assertEqual(carga["Total"].tolist(), [3, 2, 2, 1])
+        self.assertEqual(carga["Em atraso"].tolist(), [1, 2, 1, 0])
+        for semana, linha in carga.iterrows():
+            abertas = etapas_da_semana(tarefas, semana, hoje)
+            self.assertEqual((len(abertas), int(abertas["Em atraso"].sum())),
+                             (linha["Total"], linha["Em atraso"]))
+        resumo = resumo_cns(tarefas, hoje)
+        self.assertEqual(resumo["CN"].tolist()[0], "A")  # mais atrasada no topo
+        self.assertEqual(resumo.set_index("CN")["Atraso"].to_dict(), {"A": 5, "B": 0, "C": 0})
+        figura = figura_gantt(tarefas, resumo, carga.reset_index(), hoje)
+        barras = [tr for tr in figura.data if tr.type == "bar" and tr.orientation == "h"]
+        self.assertEqual({y for tr in barras for y in tr.y},
+                         {"A  ·  1/2", "B  ·  0/1", "C  ·  1/1"})  # uma linha por CN
+        nomes = {tr.name for tr in figura_cn(tarefas[tarefas["CN"] == "A"], "A", hoje).data}
+        self.assertEqual(nomes, {"Planejado", "Atraso", "Conclusão real"})
 
     def _primeira_cn_importada(self):
         registros, _ = analisar_planilha_cns(criar_planilha_cns())
@@ -1868,6 +1904,16 @@ class CNManagementTests(unittest.TestCase):
         self.assertEqual(
             app.dataframe[0].value["Etapa"].tolist(), [ETAPAS_CN[0], ETAPAS_CN[1]]
         )
+        app.selectbox(key="gantt_cns_detalhe").select_index(1).run()
+        self.assertFalse(app.exception, app.exception)
+        self.assertEqual(len(app.get("plotly_chart")), 2)
+        semanas = app.selectbox(key="gantt_cns_semana")
+        semanas.select_index(len(semanas.options) - 1).run()  # primeira semana
+        self.assertFalse(app.exception, app.exception)
+        self.assertIn("1 etapa(s) aberta(s)", " ".join(m.value for m in app.markdown))
+        self.assertEqual(app.dataframe[0].value["Etapa"].tolist(), [ETAPAS_CN[0]])
+        app.pills(key="gantt_cns_grupo").set_value("Concluídas").run()
+        self.assertFalse(app.exception, app.exception)
 
     def test_dashboard_ignores_missing_conclusion_dates(self):
         # Dado legado: etapa dada como concluída sem data de conclusão (NaN no

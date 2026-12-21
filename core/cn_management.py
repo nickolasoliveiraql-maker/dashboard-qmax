@@ -9,7 +9,6 @@ import zipfile
 
 import openpyxl
 import pandas as pd
-import plotly.express as px
 import plotly.graph_objects as go
 import streamlit as st
 from sqlalchemy.exc import SQLAlchemyError
@@ -35,7 +34,6 @@ from core.business_rules import (
 )
 from core.time_utils import converter_para_horario_local
 from core.ui_feedback import (
-    STATUS_CORES,
     exibir_erro_operacao,
     formatar_status,
     mensagem_erro_operacao,
@@ -51,10 +49,18 @@ from database.calibration_store import (
     exportar_dataframe_csv,
     exportar_dataframe_excel,
 )
+from core.gantt_visual import (
+    MAX_CNS,
+    carga_semanal,
+    etapas_da_semana,
+    figura_cn,
+    figura_gantt,
+    resumo_cns,
+    rotulo_semana,
+)
 from core.ui_kit import (
     AZUL,
     CONFIG_PLOTLY,
-    OURO,
     area_secao,
     barra_abas,
     estilizar_figura,
@@ -618,7 +624,12 @@ def _dados_gantt_cns(dataframe: pd.DataFrame, ano: int) -> pd.DataFrame:
                 etapa.get("data_conclusao") or etapa.get("data_recebimento")
             )
             if prazo is not None:
-                if prazo.year == ano:
+                # No ano atual entram também as etapas ainda abertas de anos
+                # anteriores: na virada do ano o atraso não some da tela.
+                pendente_antiga = (
+                    ano == date.today().year and prazo.year < ano and conclusao is None
+                )
+                if prazo.year == ano or pendente_antiga:
                     inicio = data_anterior or date(prazo.year, 1, 1)
                     if inicio >= prazo:
                         inicio = prazo - timedelta(days=1)
@@ -734,12 +745,17 @@ def _render_gantt_anual(dataframe: pd.DataFrame) -> None:
         ).sum()
     )
     concluidas = int(tarefas["Conclusão real"].notna().sum())
+    carga = carga_semanal(tarefas, hoje)
+    pico = carga.loc[carga["Total"].idxmax()]
     kpis([
         {"icone": "📋", "rotulo": "CNs no período", "valor": int(tarefas["CN"].nunique()),
          "contexto": f"com prazo em {ano}"},
         {"icone": "🧩", "rotulo": "Etapas visíveis", "valor": len(tarefas),
          "contexto": f"{concluidas} concluída(s)",
          "progresso": concluidas / len(tarefas) if len(tarefas) else 0, "tom": "bom"},
+        {"icone": "📈", "rotulo": "Pico de acúmulo", "valor": int(pico["Total"]),
+         "contexto": f"abertas de {rotulo_semana(pico['Semana'])}",
+         "dica": "Semana com mais etapas abertas ao mesmo tempo."},
         {"icone": "🔴", "rotulo": "Etapas atrasadas", "valor": atrasadas,
          "contexto": f"{atrasadas / len(tarefas):.0%} das visíveis" if len(tarefas) else "",
          "tom": "alerta" if atrasadas else None},
@@ -747,13 +763,47 @@ def _render_gantt_anual(dataframe: pd.DataFrame) -> None:
          "contexto": "etapas abertas vencendo",
          "tom": "atencao" if proximos_30_dias else None},
     ])
-    st.caption(
-        "Cada barra é a janela entre o cadastro (ou o prazo anterior) e o prazo "
-        "planejado da etapa. ◆ dourado = conclusão real; vermelho = atraso."
-    )
-    st.plotly_chart(_figura_gantt_cns(tarefas, ano), width="stretch", config=CONFIG_PLOTLY)
+    cns = resumo_cns(tarefas, hoje)
+    grupos = {"Em aberto": cns[cns["Aberta"]], "Concluídas": cns[~cns["Aberta"]], "Todas": cns}
+    escolha = st.pills(
+        "CNs exibidas", list(grupos), default="Em aberto", key="gantt_cns_grupo",
+        label_visibility="collapsed", format_func=lambda g: f"{g} · {len(grupos[g])}",
+    ) or "Todas"
+    exibidas = grupos[escolha]
+    semana_clicada = cn_clicada = None
+    if exibidas.empty:
+        st.info(f"Nenhuma CN em “{escolha}” para estes filtros.")
+    else:
+        if len(exibidas) > MAX_CNS:
+            st.caption(f"Mostrando as {MAX_CNS} CNs mais atrasadas de {len(exibidas)}. "
+                       "Use os filtros para ver as demais.")
+            exibidas = exibidas.head(MAX_CNS)
+        semana_clicada, cn_clicada = _grafico_gantt(tarefas, exibidas, carga, hoje)
+        st.caption(
+            "O gráfico de cima conta as etapas abertas em cada semana, de todas as CNs dos "
+            "filtros, inclusive as já concluídas; depois de hoje, só o planejado. Embaixo, cada "
+            "linha é uma CN (etapas concluídas/total). Clique numa semana ou numa CN para "
+            "detalhar."
+        )
 
-    tabela = tarefas.copy()
+    col_semana, col_cn = st.columns(2)
+    semana = col_semana.selectbox(
+        "Detalhar uma semana", [None, *reversed(carga["Semana"].tolist())],
+        format_func=lambda s: "—" if s is None else rotulo_semana(s), key="gantt_cns_semana",
+    ) or semana_clicada
+    cn = col_cn.selectbox(
+        "Abrir o cronograma de uma CN", [None, *sorted(cns["CN"])],
+        format_func=lambda n: n or "—", key="gantt_cns_detalhe",
+    ) or cn_clicada
+    if cn in set(cns["CN"]):
+        st.plotly_chart(figura_cn(tarefas[tarefas["CN"] == cn], cn, hoje), width="stretch",
+                        config=CONFIG_PLOTLY, key="gantt_cns_fig_cn")
+    if semana is not None:
+        _tabela_semana_gantt(tarefas, semana, hoje)
+        return
+    base = tarefas[tarefas["CN"] == cn] if cn in set(cns["CN"]) else (
+        tarefas[tarefas["CN"].isin(grupos[escolha]["CN"])])
+    tabela = base.copy()
 
     def calcular_dias_atraso(linha: pd.Series) -> int:
         conclusao = linha["Conclusão real"]
@@ -763,6 +813,8 @@ def _render_gantt_anual(dataframe: pd.DataFrame) -> None:
             return (hoje - linha["Prazo"]).days
         return 0
 
+    if tabela.empty:
+        return
     tabela["Dias de atraso"] = tabela.apply(calcular_dias_atraso, axis=1)
     # Ordena antes de escolher as colunas: "Ordem etapa" não é exibida.
     tabela = tabela.sort_values(["CN", "Ordem etapa", "Prazo"])
@@ -775,73 +827,55 @@ def _render_gantt_anual(dataframe: pd.DataFrame) -> None:
         ],
         width="stretch",
         hide_index=True,
+        column_config=_DATAS_GANTT,
     )
 
 
-def _figura_gantt_cns(tarefas: pd.DataFrame, ano: int) -> go.Figure:
-    figura = px.timeline(
-        tarefas,
-        x_start="Início",
-        x_end="Prazo",
-        y="Atividade",
-        color="Status",
-        color_discrete_map=STATUS_CORES,
-        hover_data={
-            "CN": True,
-            "Etapa": True,
-            "Família": True,
-            "Responsável": True,
-            "Início": "|%d/%m/%Y",
-            "Prazo": "|%d/%m/%Y",
-            "Conclusão real": "|%d/%m/%Y",
-            "Status": True,
-            "Atividade": False,
-        },
-        title=f"Etapas planejadas em {ano}",
+_DATAS_GANTT = {
+    coluna: st.column_config.DateColumn(format="DD/MM/YYYY")
+    for coluna in ("Início", "Prazo", "Conclusão real")
+}
+
+
+def _grafico_gantt(tarefas: pd.DataFrame, exibidas: pd.DataFrame, carga: pd.DataFrame,
+                   hoje: date) -> tuple[date | None, str | None]:
+    """Desenha o gráfico e devolve a semana ou a CN clicada."""
+    evento = st.plotly_chart(
+        figura_gantt(tarefas, exibidas, carga, hoje), width="stretch", config=CONFIG_PLOTLY,
+        on_select="rerun", selection_mode="points", key="gantt_cns_fig",
     )
-    concluidas = tarefas[tarefas["Conclusão real"].notna()]
-    if not concluidas.empty:
-        figura.add_trace(
-            go.Scatter(
-                x=concluidas["Conclusão real"],
-                y=concluidas["Atividade"],
-                mode="markers",
-                name="Conclusão real",
-                marker={
-                    "symbol": "diamond",
-                    "size": 10,
-                    "color": OURO,
-                    "line": {"color": "#0c1c2f", "width": 2},
-                },
-                customdata=concluidas[["CN", "Etapa"]],
-                hovertemplate=(
-                    "%{customdata[0]} · %{customdata[1]}"
-                    "<br>Concluída em %{x|%d/%m/%Y}<extra></extra>"
-                ),
-            )
-        )
-    categorias = tarefas.sort_values(["CN", "Ordem etapa", "Prazo"])["Atividade"].drop_duplicates().tolist()
-    estilizar_figura(figura, f"Etapas planejadas em {ano}",
-                     max(420, min(1000, 30 * len(tarefas) + 140)), hovermode="closest")
-    figura.update_layout(xaxis_title=None, yaxis_title=None)
-    hoje = date.today()
-    if date(ano, 1, 1) <= hoje <= date(ano, 12, 31):
-        figura.add_vline(
-            x=hoje.isoformat(),
-            line_width=2,
-            line_dash="dot",
-            line_color="#f8fafc",
-            annotation_text="Hoje",
-            annotation_position="top left",
-        )
-    figura.update_xaxes(
-        range=[date(ano, 1, 1), date(ano + 1, 1, 1)],
-        dtick="M1",
-        tickformat="%b",
-        showgrid=True,
+    try:
+        pontos = evento["selection"]["points"]
+    except (KeyError, TypeError):
+        return None, None
+    for ponto in pontos:
+        dados = list(ponto.get("customdata") or [])
+        if len(dados) >= 2 and dados[0] == "semana":
+            return date.fromisoformat(dados[1]), None
+        if len(dados) >= 2 and dados[0] == "cn":
+            return None, dados[1]
+    return None, None
+
+
+def _tabela_semana_gantt(tarefas: pd.DataFrame, semana: date, hoje: date) -> None:
+    abertas = etapas_da_semana(tarefas, semana, hoje)
+    st.markdown(f"##### 📌 {len(abertas)} etapa(s) aberta(s) de {rotulo_semana(semana)}")
+    if abertas.empty:
+        return
+    por_etapa = abertas["Etapa"].value_counts().head(3)
+    por_pessoa = abertas["Responsável"].value_counts().head(3)
+    st.caption(
+        "Mais acumuladas: " + ", ".join(f"{e} ({n})" for e, n in por_etapa.items())
+        + " · Responsáveis com mais etapas: "
+        + ", ".join(f"{p} ({n})" for p, n in por_pessoa.items())
     )
-    figura.update_yaxes(categoryorder="array", categoryarray=categorias, autorange="reversed")
-    return figura
+    abertas["Situação na semana"] = abertas["Em atraso"].map({True: "🔴 Em atraso",
+                                                              False: "🔵 No prazo"})
+    st.dataframe(
+        abertas[["CN", "Etapa", "Situação na semana", "Responsável", "Família", "Prazo",
+                 "Conclusão real"]],
+        width="stretch", hide_index=True, column_config=_DATAS_GANTT,
+    )
 
 
 def _filtrar_cns(dataframe: pd.DataFrame) -> pd.DataFrame:
