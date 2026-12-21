@@ -108,6 +108,8 @@ PERMISSOES: Mapping[str, frozenset[str]] = {
     "acoes.importar": _GESTAO,
     "custos.importar": _GESTAO,
     "organograma.importar": _GESTAO,
+    "organograma.ver": _TODOS,
+    "organograma.editar": _GESTAO,
     "target.importar": _GESTAO,
 }
 
