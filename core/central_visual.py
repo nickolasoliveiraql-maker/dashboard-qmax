@@ -50,7 +50,7 @@ ETAPAS = (
     Etapa(4, "Medir", "Calibração", "📏", "Gestão de Calibração",
           "Equipamentos, vencimentos e análise de certificados."),
     Etapa(5, "Custear", "Custos da não Qualidade", "💰", "Custos da não Qualidade",
-          "Despesas por projeto e indicadores de custo."),
+          "Garantia, chargeback e contenção por cliente, e as etapas da DPE."),
 )
 BASE = (
     Etapa(0, "Base", "Cadastros Mestres", "🗂️", "Cadastros Mestres",

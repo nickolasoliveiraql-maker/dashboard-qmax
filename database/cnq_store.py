@@ -603,6 +603,39 @@ def listar_lancamentos(
     return linhas
 
 
+def opcoes_lancamento(usuario: str, database_url: str | None = None) -> dict[str, Any]:
+    """Clientes, terceiros e CNs para preencher o formulário de lançamento."""
+    inicializar_esquema(database_url)
+    cn = cn_registros.c
+    with obter_engine(database_url).connect() as conexao:
+        exigir_permissao(conexao, usuario, PERMISSAO_VER)
+
+        def cadastro(tabela: Table) -> dict[int, dict[str, Any]]:
+            consulta = select(tabela).order_by(tabela.c.codigo)
+            return {linha["id"]: dict(linha) for linha in conexao.execute(consulta).mappings()}
+
+        cns = {linha.id: f"{linha.numero_cn} — {linha.descricao}" for linha in conexao.execute(
+            select(cn.id, cn.numero_cn, cn.descricao).where(cn.excluido_em.is_(None))
+            .order_by(cn.id.desc()))}
+        return {"clientes": cadastro(_CLIENTES), "terceiros": cadastro(_TERCEIROS), "cns": cns}
+
+
+def resumir_custos(database_url: str | None = None) -> tuple[int | None, float, int]:
+    """(ano mais recente, total desse ano, lançamentos a revisar) para a Central."""
+    c = cnq_lancamentos.c
+    inicializar_esquema(database_url)
+    with obter_engine(database_url).connect() as conexao:
+        ano = conexao.execute(select(func.max(c.ano)).where(c.ativo.is_(True))).scalar()
+        if ano is None:
+            return None, 0.0, 0
+        total = conexao.execute(
+            select(func.sum(c.valor)).where(c.ativo.is_(True), c.ano == ano)).scalar_one()
+        revisar = conexao.execute(
+            select(func.count()).select_from(cnq_lancamentos)
+            .where(c.ativo.is_(True), c.pendencia != "")).scalar_one()
+    return int(ano), float(total), int(revisar)
+
+
 def versao_custos(database_url: str | None = None) -> tuple:
     """Assinatura barata para os caches de tela: toda gravação é auditada."""
     entidades = (ENTIDADE_CUSTO, CADASTROS["clientes"].entidade, CADASTROS["terceiros"].entidade)
@@ -634,6 +667,8 @@ __all__ = [
     "desfazer_ultima_etapa",
     "inserir_lancamento_conexao",
     "listar_lancamentos",
+    "opcoes_lancamento",
     "registrar_etapa",
+    "resumir_custos",
     "versao_custos",
 ]

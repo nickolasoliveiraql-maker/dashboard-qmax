@@ -25,6 +25,7 @@ from core.administration import render_administracao_global
 from core.master_data_management import PAINEL_CADASTROS, render_cadastros_mestres
 from core.qualidade_cartoes import PAINEL_CARTOES, render_cartoes
 from core.ftq import PAINEL_FTQ, render_ftq
+from core.custos import PAINEL_CUSTOS, render_custos
 from core.ui_kit import CSS_GLOBAL, css_entrada_painel
 from core.central_visual import Indicador, render_central
 from core.marca import css_logo_cabecalho
@@ -197,7 +198,6 @@ render_barra_lateral_usuario(usuario_logado)
 # Permissão necessária para enviar a planilha de cada painel (LEITOR só consulta).
 PERMISSAO_UPLOAD_PAINEL = {
     "Dashboard Operacional": "acoes.importar",
-    "Custos da não Qualidade": "custos.importar",
     "Target Gerência": "target.importar",
 }
 
@@ -792,6 +792,40 @@ def exibir_painel_custos(df_custos, colunas_adicionais=None):
     st.plotly_chart(figura, width="stretch")
 
 
+def exibir_custos_da_planilha() -> None:
+    """Painel de custos lido do Excel; sai quando a importação nativa entrar (C3)."""
+    st.caption("Consulta aos envios antigos da planilha. Os lançamentos novos ficam nas "
+               "outras abas; enviar a planilha aqui não altera esses números.")
+    try:
+        colunas_adicionais = None
+        if tem_permissao(usuario_logado, "custos.importar"):
+            arquivo = st.file_uploader(
+                "Carregue a planilha de custos da não qualidade",
+                type=["xlsx", "xlsm"],
+                max_upload_size=MAX_SPREADSHEET_FILE_MB,
+                key="arquivo_custos",
+            )
+            if arquivo is not None:
+                df_upload, colunas_adicionais = construir_dataframe_custos(arquivo)
+                if salvar_upload_se_necessario(arquivo, "custos_qualidade", df_upload):
+                    st.success(f"✓ {len(df_upload)} lançamento(s) adicionados ao histórico.")
+                else:
+                    st.info("Este conteúdo já está no histórico compartilhado; "
+                            "nenhuma linha duplicada foi adicionada.")
+        historico = carregar_dataframe_cacheado("custos_qualidade")
+        if historico.empty:
+            st.info("Nenhuma planilha de custos foi enviada.")
+        else:
+            exibir_painel_custos(historico, colunas_adicionais)
+    except SQLAlchemyError:
+        logger.exception("Falha de banco ao processar a planilha de custos.")
+        st.error("Não foi possível acessar o histórico de custos. "
+                 "Tente novamente ou contate o suporte.")
+    except (ValueError, PermissionError, KeyError, TypeError, OSError, ImportError,
+            zipfile.BadZipFile) as erro:
+        st.error(mensagem_erro_operacao("Erro ao processar a planilha de custos", erro))
+
+
 @medir_tempo("indicadores_central")
 @st.cache_data(ttl=15, show_spinner=False)
 def _carregar_indicadores_central():
@@ -844,6 +878,18 @@ def _carregar_indicadores_central():
         logger.exception("Falha ao carregar indicadores do FTQ.")
         indicadores[PAINEL_FTQ] = Indicador(None, "indicador indisponível")
 
+    try:
+        from database.cnq_store import resumir_custos
+
+        ano, total, revisar = resumir_custos()
+        if ano is not None:
+            indicadores[PAINEL_CUSTOS] = Indicador(
+                round(total / 1000), f"mil reais em {ano}", revisar, "custos a revisar"
+            )
+    except (KeyError, SQLAlchemyError):
+        logger.exception("Falha ao carregar indicadores de custos.")
+        indicadores[PAINEL_CUSTOS] = Indicador(None, "indicador indisponível")
+
     return indicadores
 
 
@@ -886,20 +932,12 @@ if tipo_painel in PERMISSAO_UPLOAD_PAINEL and not pode_enviar_planilha(tipo_pain
         "🔒 Seu perfil permite apenas consulta. O envio de planilhas é "
         "restrito aos perfis ADMIN e QUALIDADE."
     )
-elif tipo_painel in {
-    "Dashboard Operacional",
-    "Custos da não Qualidade",
-}:
+elif tipo_painel == "Dashboard Operacional":
     configuracao_upload = {
         "Dashboard Operacional": (
             "Carregue a planilha de dados",
             ["csv", "txt", "xlsx", "xlsm"],
             "arquivo_forms",
-        ),
-        "Custos da não Qualidade": (
-            "Carregue a planilha de custos da não qualidade",
-            ["xlsx", "xlsm"],
-            "arquivo_custos",
         ),
     }
     rotulo_upload, extensoes_upload, chave_upload = configuracao_upload[tipo_painel]
@@ -946,50 +984,8 @@ elif tipo_painel == PAINEL_CARTOES:
     render_cartoes(usuario_logado)
 elif tipo_painel == PAINEL_FTQ:
     render_ftq(usuario_logado)
-elif tipo_painel == "Custos da não Qualidade":
-    try:
-        colunas_adicionais = None
-        if arquivo_usuario is not None:
-            df_custos_upload, colunas_adicionais = construir_dataframe_custos(
-                arquivo_usuario
-            )
-            if salvar_upload_se_necessario(
-                arquivo_usuario,
-                "custos_qualidade",
-                df_custos_upload,
-            ):
-                st.success(
-                    f"✓ {len(df_custos_upload)} lançamento(s) adicionados ao histórico."
-                )
-            else:
-                    st.info(
-                        "Este conteúdo já está no histórico compartilhado; "
-                        "nenhuma linha duplicada foi adicionada."
-                    )
-
-        df_custos_historico = carregar_dataframe_cacheado("custos_qualidade")
-        if df_custos_historico.empty:
-            st.info("Ainda não há custos salvos. Carregue uma planilha para iniciar o histórico.")
-        else:
-            exibir_painel_custos(df_custos_historico, colunas_adicionais)
-    except (
-        ValueError,
-        PermissionError,
-        KeyError,
-        TypeError,
-        OSError,
-        ImportError,
-        SQLAlchemyError,
-        zipfile.BadZipFile,
-    ) as erro:
-        if isinstance(erro, SQLAlchemyError):
-            logger.exception("Falha de banco ao processar a planilha de custos.")
-            st.error(
-                "Não foi possível acessar o histórico de custos. "
-                "Tente novamente ou contate o suporte."
-            )
-        else:
-            st.error(mensagem_erro_operacao("Erro ao processar a planilha de custos", erro))
+elif tipo_painel == PAINEL_CUSTOS:
+    render_custos(usuario_logado, painel_antigo=exibir_custos_da_planilha)
 elif tipo_painel == "Target Gerência":
     try:
         if arquivo_target is None:
