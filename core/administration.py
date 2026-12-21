@@ -22,11 +22,32 @@ from core.pagination import (
     separar_pagina,
 )
 from core.ui_feedback import confirmar_acao_sensivel, exibir_erro_operacao
+from core.ui_kit import area_secao, barra_abas, recarregar
 from database.audit_queries import carregar_auditoria_geral
 from database.audit_store import MODULOS_AUDITORIA
 
 
 logger = logging.getLogger(__name__)
+
+SECAO_USUARIOS = "👥 Usuários"
+SECAO_SOLICITACOES = "📨 Solicitações de acesso"
+SECAO_PERFIS = "🔑 Perfis e permissões"
+SECAO_AUDITORIA = "🧾 Auditoria geral"
+SECAO_NOTIFICACOES = "🔔 Notificações"
+SECAO_CADASTROS_CN = "🗂️ Cadastros CN"
+SECAO_LOGS = "Logs"
+SECAO_CONFIGURACOES = "Configurações"
+SECOES = [
+    SECAO_USUARIOS, SECAO_SOLICITACOES, SECAO_PERFIS, SECAO_AUDITORIA,
+    SECAO_NOTIFICACOES, SECAO_CADASTROS_CN, SECAO_LOGS, SECAO_CONFIGURACOES,
+]
+_MENSAGEM = "adm_mensagem"
+
+
+def _concluir(mensagem: str) -> None:
+    """Guarda a confirmação para depois da recarga (senão ela some na hora)."""
+    st.session_state[_MENSAGEM] = mensagem
+    recarregar()
 
 
 def _gerar_tela_solicitacoes_acesso(usuario: dict[str, Any]) -> None:
@@ -42,7 +63,7 @@ def _gerar_tela_solicitacoes_acesso(usuario: dict[str, Any]) -> None:
             st.dataframe(
                 pendentes[["nome", "email", "criado_em"]],
                 hide_index=True,
-                use_container_width=True,
+                width="stretch",
             )
             rotulos = {
                 f"{linha.id} — {linha.nome} ({linha.email})": int(linha.id)
@@ -67,7 +88,7 @@ def _gerar_tela_solicitacoes_acesso(usuario: dict[str, Any]) -> None:
                 "Aprovar solicitação",
                 type="primary",
                 key="aprovar_usuario_cal",
-                use_container_width=True,
+                width="stretch",
                 disabled=not confirmar_decisao,
             ):
                 aprovar_solicitacao(
@@ -75,17 +96,15 @@ def _gerar_tela_solicitacoes_acesso(usuario: dict[str, Any]) -> None:
                     usuario["email"],
                     perfil,
                 )
-                st.success("Usuário aprovado.")
-                st.rerun()
+                _concluir("Usuário aprovado.")
             if rejeitar.button(
                 "Rejeitar solicitação",
                 key="rejeitar_usuario_cal",
-                use_container_width=True,
+                width="stretch",
                 disabled=not confirmar_decisao,
             ):
                 rejeitar_solicitacao(rotulos[escolha], usuario["email"])
-                st.success("Solicitação rejeitada.")
-                st.rerun()
+                _concluir("Solicitação rejeitada.")
     except (SQLAlchemyError, ValueError, PermissionError) as erro:
         exibir_erro_operacao(
             logger,
@@ -134,7 +153,7 @@ def _gerar_tela_usuarios(usuario: dict[str, Any]) -> None:
         st.dataframe(
             ativos[["nome", "email", "perfil", "aprovado_em"]],
             hide_index=True,
-            use_container_width=True,
+            width="stretch",
         )
         desativaveis = ativos[ativos["email"] != usuario["email"]]
         if not desativaveis.empty:
@@ -172,15 +191,14 @@ def _gerar_tela_usuarios(usuario: dict[str, Any]) -> None:
                             erro,
                         )
                     else:
-                        st.success("Acesso desativado.")
-                        st.rerun()
+                        _concluir("Acesso desativado.")
 
     if not inativos.empty:
         st.markdown("#### Usuários inativos")
         st.dataframe(
             inativos[["nome", "email", "perfil"]],
             hide_index=True,
-            use_container_width=True,
+            width="stretch",
         )
         with st.expander("Reativar acesso de um usuário"):
             opcoes_inativos = {
@@ -214,8 +232,7 @@ def _gerar_tela_usuarios(usuario: dict[str, Any]) -> None:
                         erro,
                     )
                 else:
-                    st.success("Acesso reativado.")
-                    st.rerun()
+                    _concluir("Acesso reativado.")
 
 
 def _gerar_tela_perfis_permissoes(usuario: dict[str, Any]) -> None:
@@ -263,8 +280,7 @@ def _gerar_tela_perfis_permissoes(usuario: dict[str, Any]) -> None:
                 novo_perfil,
                 motivo_perfil,
             )
-            st.success("Perfil atualizado.")
-            st.rerun()
+            _concluir("Perfil atualizado.")
     except (SQLAlchemyError, ValueError, PermissionError) as erro:
         exibir_erro_operacao(
             logger,
@@ -357,41 +373,35 @@ def _gerar_tela_auditoria_geral(usuario: dict[str, Any]) -> None:
         st.dataframe(
             auditoria_geral,
             hide_index=True,
-            use_container_width=True,
+            width="stretch",
         )
     exibir_controles_paginacao(chave_paginacao, tem_proxima)
 
 
+@st.fragment
 def render_administracao_global(usuario: dict[str, Any]) -> None:
     if not tem_permissao(usuario, "usuarios.administrar"):
         st.error("Somente o perfil ADMIN pode acessar a Administração.")
         return
 
-    st.markdown("## ⚙ Administração")
-    secao = st.selectbox(
-        "Seção da administração",
-        [
-            "Usuários",
-            "Solicitações de Acesso",
-            "Perfis e Permissões",
-            "Auditoria Geral",
-            "Notificações",
-            "Logs",
-            "Configurações",
-            "Cadastros CN",
-        ],
-        key="secao_administracao_global",
-    )
-    st.caption(f"Q-MAX › Administração › {secao}")
-    if secao == "Usuários":
+    secao = barra_abas(SECOES, "administracao", gestao=[SECAO_LOGS, SECAO_CONFIGURACOES])
+    mensagem = st.session_state.pop(_MENSAGEM, None)
+    if mensagem:
+        st.success(mensagem)
+    with area_secao("administracao", secao):
+        _render_secao(secao, usuario)
+
+
+def _render_secao(secao: str, usuario: dict[str, Any]) -> None:
+    if secao == SECAO_USUARIOS:
         _gerar_tela_usuarios(usuario)
-    elif secao == "Solicitações de Acesso":
+    elif secao == SECAO_SOLICITACOES:
         _gerar_tela_solicitacoes_acesso(usuario)
-    elif secao == "Perfis e Permissões":
+    elif secao == SECAO_PERFIS:
         _gerar_tela_perfis_permissoes(usuario)
-    elif secao == "Auditoria Geral":
+    elif secao == SECAO_AUDITORIA:
         _gerar_tela_auditoria_geral(usuario)
-    elif secao == "Notificações":
+    elif secao == SECAO_NOTIFICACOES:
         st.subheader("Notificações")
         try:
             from database.cn_store import carregar_todas_notificacoes_administracao
@@ -418,13 +428,13 @@ def render_administracao_global(usuario: dict[str, Any]) -> None:
                 st.dataframe(
                     notificacoes_cns,
                     hide_index=True,
-                    use_container_width=True,
+                    width="stretch",
                 )
             exibir_controles_paginacao(chave_paginacao, tem_proxima)
-    elif secao == "Logs":
+    elif secao == SECAO_LOGS:
         st.subheader("Logs")
         st.info("Não há um repositório de logs de aplicação configurado.")
-    elif secao == "Configurações":
+    elif secao == SECAO_CONFIGURACOES:
         st.subheader("Configurações")
         st.info("Não há configurações globais persistidas para administrar.")
     else:

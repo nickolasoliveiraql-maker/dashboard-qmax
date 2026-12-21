@@ -35,7 +35,7 @@ CONFIG_PLOTLY = {"displaylogo": False, "modeBarButtonsToRemove": ["lasso2d", "se
 CSS_GLOBAL = """
 <style>
 /* ---------- Ritmo geral ---------- */
-section[data-testid="stMain"] .block-container { padding-top: 3.4rem !important; }
+[data-testid="stMainBlockContainer"] { padding-top: 4.2rem !important; padding-bottom: 2rem; }
 .header-blue { padding: 8px 14px !important; font-size: 19px !important;
   margin-bottom: 10px !important; letter-spacing: 1.5px !important; }
 /* Sem o conteúdo "apagado" enquanto o Streamlit processa. */
@@ -94,22 +94,35 @@ button:active { transform: translateY(1px) scale(.99); }
 @keyframes qmax-conta { from { --qmax-n: 0; } }
 
 /* ---------- Barra de abas (segmented control) ---------- */
-[class*="st-key-qmax_abas_"] [data-testid="stButtonGroup"] { width: 100%; }
-[class*="st-key-qmax_abas_"] div:has(> button[data-testid^="stBaseButton-segmented"]) {
+[class*="st-key-qmax_abas_"], [class*="st-key-qmax_abas_"] [data-testid="stButtonGroup"] {
+  width: 100% !important; }
+[class*="st-key-qmax_abas_"] div:has(> button[data-variant="segmented_control"]) {
   display: flex; flex-wrap: wrap; gap: 4px; width: 100%;
+  max-width: none !important;
   background: rgba(12, 28, 47, .88); border: 1px solid rgba(233, 154, 43, .28);
   border-radius: 12px; padding: 4px; }
-[class*="st-key-qmax_abas_"] button[data-testid^="stBaseButton-segmented"] {
+[class*="st-key-qmax_abas_"] button[data-variant="segmented_control"] {
   border: none !important; border-radius: 9px !important; background: transparent !important;
   color: #c9d3df !important; font-weight: 600; min-height: 38px; padding: 0 14px !important;
   box-shadow: none !important; transition: background-color .18s ease, color .18s ease; }
-[class*="st-key-qmax_abas_"] button[data-testid^="stBaseButton-segmented"]:hover {
+[class*="st-key-qmax_abas_"] button[data-variant="segmented_control"]:hover {
   background: rgba(233, 154, 43, .12) !important; color: #ffffff !important; }
-[class*="st-key-qmax_abas_"] button[data-testid="stBaseButton-segmented_controlActive"] {
+[class*="st-key-qmax_abas_"] button[data-variant="segmented_control"][aria-checked="true"] {
   background: #e99a2b !important; color: #0c1c2f !important;
   box-shadow: 0 4px 14px rgba(233, 154, 43, .28) !important; }
-[class*="st-key-qmax_abas_"] button[data-testid^="stBaseButton-segmented"] p {
+[class*="st-key-qmax_abas_"] button[data-variant="segmented_control"] p {
   color: inherit !important; }
+
+/* ---------- Abas internas (st.tabs) e pílulas ---------- */
+[data-testid="stTab"]:hover, [data-testid="stTab"]:hover p { color: #ffffff !important; }
+[data-testid="stTab"][aria-selected="true"], [data-testid="stTab"][aria-selected="true"] p {
+  color: #e99a2b !important; font-weight: 650; }
+[data-testid="stTabs"] .react-aria-SelectionIndicator { background-color: #e99a2b !important; }
+button[data-variant="pills"]:hover { border-color: #e99a2b !important; color: #ffffff !important; }
+button[data-variant="pills"][aria-checked="true"], button[data-variant="pills"][aria-pressed="true"] {
+  background: rgba(233, 154, 43, .18) !important; border-color: #e99a2b !important;
+  color: #ffffff !important; }
+button[data-variant="pills"] p { color: inherit !important; }
 
 /* ---------- Seção nova entra com fade curto ---------- */
 [class*="st-key-qmax_sec_"] { animation: qmax-entrada .22s ease-out; }
@@ -192,7 +205,8 @@ def kpis(itens: Iterable[dict[str, Any]]) -> None:
 
 def barra_abas(secoes: list[str], chave: str, *, gestao: Iterable[str] = ()) -> str:
     """Navegação por abas. Clicar de novo na aba ativa não a desmarca; as
-    abas em ``gestao`` vão para a direita, depois de um divisor."""
+    abas em ``gestao`` vão para a direita, depois de um divisor (só quando
+    a barra cabe em uma linha; quebrada em duas, o grupo ficaria partido)."""
     chave_widget = f"qmax_abas_{chave}"
     ultima = f"_qmax_abas_{chave}_ultima"
     if st.session_state.get(chave_widget) not in secoes:
@@ -200,13 +214,15 @@ def barra_abas(secoes: list[str], chave: str, *, gestao: Iterable[str] = ()) -> 
         st.session_state[chave_widget] = anterior if anterior in secoes else secoes[0]
     gestao = [s for s in secoes if s in set(gestao)]
     if gestao and len(gestao) < len(secoes):
+        # Largura estimada das abas + menu lateral e margens da página.
+        largura = int(sum(len(s) * 7.6 + 36 for s in secoes)) + 480
         posicao = secoes.index(gestao[0]) + 1
-        seletor = (f".st-key-{chave_widget} button[data-testid^=\"stBaseButton-segmented\"]"
+        seletor = (f".st-key-{chave_widget} button[data-variant=\"segmented_control\"]"
                    f":nth-of-type({posicao})")
         st.markdown(
-            f"<style>{seletor} {{ margin-left: auto; position: relative; }}"
+            f"<style>@media (min-width: {largura}px) {{ {seletor} {{ margin-left: auto; position: relative; }}"
             f"{seletor}::before {{ content: ''; position: absolute; left: -6px; top: 8px; "
-            "bottom: 8px; border-left: 1px solid rgba(233, 154, 43, .35); }</style>",
+            "bottom: 8px; border-left: 1px solid rgba(233, 154, 43, .35); } }</style>",
             unsafe_allow_html=True,
         )
     secao = st.segmented_control("Seção", secoes, key=chave_widget,

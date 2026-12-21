@@ -120,12 +120,16 @@ class TelaCadastrosTests(unittest.TestCase):
         self.assertFalse(app.exception, app.exception)
         return app
 
+    def _abrir(self, app, chave):
+        app.session_state["qmax_abas_cadastros"] = CADASTROS[chave].rotulo
+        app.run()
+
     def _botao(self, app, rotulo):
         return next(botao for botao in app.button if botao.label == rotulo)
 
     def test_reader_sees_list_without_cost_and_without_edit_forms(self):
         app = self._app(LEITOR, "LEITOR")
-        app.selectbox(key="md_cadastro_ativo").set_value("part_numbers").run()
+        self._abrir(app, "part_numbers")
         self.assertFalse(app.exception, app.exception)
         tabela = app.dataframe[0].value
         self.assertEqual(tabela["Part Number"].tolist(), ["PN-1"])
@@ -136,7 +140,7 @@ class TelaCadastrosTests(unittest.TestCase):
 
     def test_quality_creates_edits_and_deactivates_through_screen(self):
         app = self._app(QUALIDADE, "QUALIDADE")
-        app.selectbox(key="md_cadastro_ativo").set_value("familias").run()
+        self._abrir(app, "familias")
         app.text_input(key="md_novo_familias_codigo").input("painel")
         app.text_input(key="md_novo_familias_descricao").input("Chicote do painel")
         self._botao(app, "Cadastrar").click().run()
@@ -148,7 +152,7 @@ class TelaCadastrosTests(unittest.TestCase):
         self.assertIn("PAINEL cadastrado", app.success[0].value)
 
         # Edição exige motivo: sem motivo, erro de validação e nada muda.
-        app.selectbox(key="md_cadastro_ativo").set_value("part_numbers").run()
+        self._abrir(app, "part_numbers")
         prefixo = f"md_editar_part_numbers_{self.pn}"
         app.text_input(key=f"{prefixo}_revisao").input("B")
         app.text_input(key=f"{prefixo}_custo_padrao").input("12,5")
@@ -180,7 +184,7 @@ class TelaCadastrosTests(unittest.TestCase):
 
     def test_blocked_deactivation_shows_business_message(self):
         app = self._app(ADMIN, "ADMIN")
-        app.selectbox(key="md_cadastro_ativo").set_value("clientes").run()
+        self._abrir(app, "clientes")
         app.text_input(key="md_desativar_motivo_clientes").input("Cliente encerrado")
         cliente_id = listar_registros("clientes", ADMIN)[0]["id"]
         app.checkbox(key=f"md_desativar_confirma_clientes_{cliente_id}").check().run()
@@ -194,7 +198,7 @@ class TelaCadastrosTests(unittest.TestCase):
         self.assertIn("Nenhum registro encontrado.", [i.value for i in app.info])
         self._botao(app, "Ver em Part Numbers (1)").click().run()
         self.assertFalse(app.exception, app.exception)
-        self.assertEqual(app.selectbox(key="md_cadastro_ativo").value, "part_numbers")
+        self.assertEqual(app.session_state["qmax_abas_cadastros"], "Part Numbers")
         self.assertEqual(app.text_input(key="md_busca").value, "pn-1")
         self.assertEqual(app.dataframe[0].value["Part Number"].tolist(), ["PN-1"])
 
@@ -202,11 +206,11 @@ class TelaCadastrosTests(unittest.TestCase):
         rotulo = "🔄 Sincronizar com a exportação do RH"
         app = self._app(QUALIDADE, "QUALIDADE")
         self.assertNotIn(rotulo, [e.label for e in app.expander])
-        app.selectbox(key="md_cadastro_ativo").set_value("colaboradores").run()
+        self._abrir(app, "colaboradores")
         self.assertFalse(app.exception, app.exception)
         self.assertIn(rotulo, [e.label for e in app.expander])
         leitor = self._app(LEITOR, "LEITOR")
-        leitor.selectbox(key="md_cadastro_ativo").set_value("colaboradores").run()
+        self._abrir(leitor, "colaboradores")
         self.assertNotIn(rotulo, [e.label for e in leitor.expander])
 
     def test_initial_load_section_is_admin_only(self):
@@ -226,7 +230,7 @@ class TelaCadastrosTests(unittest.TestCase):
             registro = next(r for r in listar_registros(chave, ADMIN) if r["codigo"] == codigo)
             desativar_registro(chave, registro["id"], ADMIN, motivo=motivo)
         app = self._app(ADMIN, "ADMIN")
-        app.selectbox(key="md_cadastro_ativo").set_value("projetos").run()
+        self._abrir(app, "projetos")
         self.assertIn("Clientes", " ".join(info.value for info in app.info))
 
 

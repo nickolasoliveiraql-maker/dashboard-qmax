@@ -78,10 +78,6 @@ st.markdown(
     .stApp [data-testid="stCaptionContainer"], .stApp [data-testid="stMetricLabel"] {
         color: var(--qmax-white);
     }
-    section[data-testid="stMain"] .block-container {
-        padding-top: 5rem !important;
-        padding-bottom: 2rem;
-    }
     [data-testid="stSidebar"] {
         background-color: rgba(12, 28, 47, .92);
         border-right: 1px solid rgba(233, 154, 43, .25);
@@ -95,11 +91,6 @@ st.markdown(
         color: var(--qmax-white);
         border-color: var(--qmax-gold);
         background-color: rgba(233, 154, 43, .16);
-    }
-    [data-testid="stVerticalBlockBorderWrapper"] {
-        background-color: rgba(23, 43, 67, .72);
-        border-color: rgba(233, 154, 43, .45);
-        border-radius: 1rem;
     }
     .welcome-hero {
         min-height: 22rem;
@@ -191,33 +182,6 @@ st.markdown(
     .meta-box {
         background-color: rgba(12, 28, 47, .88); border: 1px dashed #e99a2b; padding: 8px;
         border-radius: 6px; text-align: center; margin-top: 10px;
-    }
-    div[data-baseweb="tab-list"] {
-        gap: 0.65rem;
-        border-bottom: 1px solid rgba(128, 128, 128, 0.25);
-        padding: 0.35rem 0 0.7rem 0;
-    }
-    button[data-baseweb="tab"] {
-        height: 2.8rem;
-        padding: 0 1.25rem;
-        color: var(--qmax-white);
-        border: 1px solid rgba(233, 154, 43, 0.35);
-        border-radius: 0.7rem;
-        background-color: rgba(12, 28, 47, 0.72);
-        font-weight: 650;
-        transition: background-color 120ms ease, border-color 120ms ease;
-    }
-    button[data-baseweb="tab"]:hover {
-        background-color: rgba(233, 154, 43, 0.14);
-        border-color: #e99a2b;
-    }
-    button[data-baseweb="tab"][aria-selected="true"] {
-        color: #172b43;
-        background-color: #e99a2b;
-        border-color: #e99a2b;
-    }
-    div[data-baseweb="tab-highlight"] {
-        display: none;
     }
     </style>
     """,

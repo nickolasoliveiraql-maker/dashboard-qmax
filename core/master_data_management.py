@@ -21,6 +21,7 @@ from sqlalchemy.exc import SQLAlchemyError
 from core.auth import TAMANHO_MINIMO_MOTIVO, tem_permissao
 from core.time_utils import converter_para_horario_local
 from core.ui_feedback import confirmar_acao_sensivel, exibir_erro_operacao
+from core.ui_kit import area_secao, barra_abas, recarregar
 from database.master_data import (
     CADASTROS,
     PERMISSAO_EDITAR,
@@ -248,7 +249,7 @@ def _formulario_novo(cadastro: Cadastro, usuario: Mapping[str, Any]) -> None:
             st.session_state["md_mensagem"] = (
                 f"{cadastro.rotulo}: {str(dados['codigo']).strip().upper()} cadastrado."
             )
-            st.rerun()
+            recarregar()
 
 
 def _formulario_editar(
@@ -308,7 +309,7 @@ def _formulario_editar(
                 st.session_state["md_mensagem"] = (
                     f"{registro['codigo']}: {alterados} campo(s) atualizado(s)."
                 )
-                st.rerun()
+                recarregar()
 
 
 def _situacao(
@@ -353,7 +354,7 @@ def _situacao(
                     st.session_state["md_mensagem"] = (
                         f"{ativos[escolha]['codigo']} desativado."
                     )
-                    st.rerun()
+                    recarregar()
     with coluna_reativar:
         st.markdown("**Reativar**")
         if not inativos:
@@ -385,7 +386,7 @@ def _situacao(
                     st.session_state["md_mensagem"] = (
                         f"{inativos[escolha_inativo]['codigo']} reativado."
                     )
-                    st.rerun()
+                    recarregar()
 
 
 def _carga_inicial(usuario: Mapping[str, Any]) -> None:
@@ -463,7 +464,7 @@ def _carga_inicial(usuario: Mapping[str, Any]) -> None:
             f"{quantidade} {CADASTROS[chave].rotulo.lower()}"
             for chave, quantidade in criados.items()
         ) + "."
-        st.rerun()
+        recarregar()
 
 
 def _sincronizar_colaboradores(usuario: Mapping[str, Any]) -> None:
@@ -526,11 +527,11 @@ def _sincronizar_colaboradores(usuario: Mapping[str, Any]) -> None:
             "{hierarquias_alteradas} com hierarquia alterada, {reativados} "
             "reativados, {desativados} desativados.".format(**resultado)
         )
-        st.rerun()
+        recarregar()
 
 
 def _ir_para_cadastro(chave: str) -> None:
-    st.session_state["md_cadastro_ativo"] = chave
+    st.session_state["qmax_abas_cadastros"] = CADASTROS[chave].rotulo
 
 
 def _sugerir_outros_cadastros(
@@ -565,20 +566,21 @@ def _sugerir_outros_cadastros(
 # ---------------------------------------------------------------------------
 
 
+@st.fragment
 def render_cadastros_mestres(usuario: Mapping[str, Any]) -> None:
     if not tem_permissao(usuario, "cadastros.ver"):
         st.error("Seu perfil não tem acesso aos cadastros mestres.")
         return
     pode_editar = tem_permissao(usuario, PERMISSAO_EDITAR)
 
-    chave = st.selectbox(
-        "Cadastro",
-        list(CADASTROS),
-        format_func=lambda item: CADASTROS[item].rotulo,
-        key="md_cadastro_ativo",
-    )
+    por_rotulo = {cadastro.rotulo: chave for chave, cadastro in CADASTROS.items()}
+    chave = por_rotulo[barra_abas(list(por_rotulo), "cadastros")]
+    with area_secao("cadastros", chave):
+        _render_cadastro(chave, usuario, pode_editar)
+
+
+def _render_cadastro(chave: str, usuario: Mapping[str, Any], pode_editar: bool) -> None:
     cadastro = CADASTROS[chave]
-    st.caption(f"Q-MAX › Cadastros Mestres › {cadastro.rotulo}")
     if not pode_editar:
         st.caption("🔒 Seu perfil permite apenas consulta dos cadastros.")
 
