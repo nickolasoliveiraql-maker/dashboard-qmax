@@ -46,7 +46,7 @@ from core.auth import (
     listar_usuarios_para_responsaveis,
     tem_permissao,
 )
-from core.organograma import render_organograma
+from core.organograma_semanal import render_organograma_semanal
 from database.calibration_store import (
     exportar_dataframe_csv,
     exportar_dataframe_excel,
@@ -2798,7 +2798,7 @@ _SECOES_GESTAO_CNS = ("Nova CN", "Importar planilha", "📜 Auditoria CN", "⚙ 
 
 def secoes_cns(usuario: dict[str, Any]) -> list[str]:
     opcoes = ["Dashboard", "Minhas pendências", "Acompanhamento", "Gantt anual"]
-    if tem_permissao(usuario, "organograma.importar"):  # sem envio não há o que ver
+    if tem_permissao(usuario, "organograma.ver"):
         opcoes.append(SECAO_ORGANOGRAMA)
     opcoes.append("Notificações")
     if usuario["perfil"] in PAPEIS_AUDITORIA:
@@ -2824,7 +2824,7 @@ def _conteudo_cns(usuario: dict[str, Any]) -> None:
 
 def _secao_cns(usuario: dict[str, Any], menu: str) -> None:
     if menu == SECAO_ORGANOGRAMA:
-        render_organograma()
+        render_organograma_semanal(usuario)
         return
     precisa_dataframe = menu in {
         "Dashboard",

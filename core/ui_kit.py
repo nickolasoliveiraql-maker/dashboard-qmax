@@ -123,6 +123,8 @@ button[data-variant="pills"][aria-checked="true"], button[data-variant="pills"][
   background: rgba(233, 154, 43, .18) !important; border-color: #e99a2b !important;
   color: #ffffff !important; }
 button[data-variant="pills"] p { color: inherit !important; }
+[data-testid="stMultiSelect"] [data-tag] { background: rgba(233, 154, 43, .22) !important;
+  border: 1px solid rgba(233, 154, 43, .65) !important; color: #f7f9fc !important; }
 
 /* ---------- Seção nova entra com fade curto ---------- */
 [class*="st-key-qmax_sec_"] { animation: qmax-entrada .22s ease-out; }
@@ -215,7 +217,7 @@ def barra_abas(secoes: list[str], chave: str, *, gestao: Iterable[str] = ()) -> 
     gestao = [s for s in secoes if s in set(gestao)]
     if gestao and len(gestao) < len(secoes):
         # Largura estimada das abas + menu lateral e margens da página.
-        largura = int(sum(len(s) * 7.6 + 36 for s in secoes)) + 480
+        largura = int(sum(len(s) * 6.9 + 32 for s in secoes)) + 480
         posicao = secoes.index(gestao[0]) + 1
         seletor = (f".st-key-{chave_widget} button[data-variant=\"segmented_control\"]"
                    f":nth-of-type({posicao})")

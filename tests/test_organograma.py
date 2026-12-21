@@ -5,7 +5,6 @@ from unittest.mock import patch
 import openpyxl
 from streamlit.testing.v1 import AppTest
 
-from core.cn_management import SECAO_ORGANOGRAMA, secoes_cns
 from core.pdf_batch import ArquivoCertificado as Arquivo
 
 
@@ -16,11 +15,6 @@ def _tela():
 
 
 class OrganogramaTests(unittest.TestCase):
-    def test_tab_only_for_profiles_that_can_upload(self):
-        for perfil in ("ADMIN", "QUALIDADE"):
-            self.assertIn(SECAO_ORGANOGRAMA, secoes_cns({"perfil": perfil}))
-        self.assertNotIn(SECAO_ORGANOGRAMA, secoes_cns({"perfil": "LEITOR"}))
-
     def test_screen_handles_missing_and_incompatible_files(self):
         app = AppTest.from_function(_tela, default_timeout=30)
         app.run()
