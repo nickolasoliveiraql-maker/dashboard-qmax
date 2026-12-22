@@ -4,7 +4,8 @@ from decimal import Decimal
 
 from core.arranque_calculo import (
     ATENDE, COEFICIENTES, DIAS_POR_CURVA, FATORES, NAO_ATENDE, SEM_PRODUCAO, arredondar,
-    curva_por_dias, curva_real, curva_teorica, decimal_exato, dia_produtivo, fator, ftq_ppm,
+    curva_por_dias, curva_real, curva_teorica, decimal_exato, dia_produtivo, fator, ftq_plan,
+    ftq_ppm,
     melhoria, valor_final, valor_inicial, valores_da_curva)
 
 # Valores exibidos pelo Excel na folha EAEW_0-3_CS_POR_00-51-F01 (aba Dados,
@@ -177,6 +178,38 @@ class CurvaRealTest(unittest.TestCase):
         self.assertTrue(all(d.situacao == ATENDE and d.ftq == 0 for d in dias))
         with self.assertRaises(ValueError):
             curva_real(self.teorica, inicio, {inicio: -1}, {})
+
+
+class FtqPlanTest(unittest.TestCase):
+    """Coluna M da curva da engenharia: defeitos permitidos no turno."""
+
+    def setUp(self):
+        self.teorica = curva_teorica(50000, "A.2", "B.3", "C.1", "D.3", 1)  # 360 000 → 32 500
+        self.d = [date(2027, 1, 4) + timedelta(days=i) for i in range(5)]
+
+    def test_plan_follows_real_days_then_planned_days(self):
+        d = self.d
+        planejado = {d[0]: Decimal(100), d[1]: Decimal("93.15"), d[2]: Decimal(0),
+                     d[3]: Decimal(200), d[4]: None}
+        # d1 teve produção real 0 (não avança); depois de d1 vale o planejado
+        linhas = ftq_plan(self.teorica, d[0], {d[0]: 50, d[1]: 0}, planejado)
+        self.assertEqual([(l.dia, l.ftq_plan) for l in linhas], [
+            (1, Decimal(36)),                       # 360 000 × 100 ÷ 10⁶
+            (None, None),                           # produção real zero
+            (None, None),                           # planejado zero
+            (2, Decimal("68.725")),                 # 343 625 × 200 ÷ 10⁶
+            (None, None),                           # planejado inválido (#REF!)
+        ])
+        self.assertEqual(linhas[3].meta, Decimal(343625))
+
+    def test_plan_without_real_production_uses_planned_days(self):
+        d = self.d
+        linhas = ftq_plan(self.teorica, d[0], {}, {d[0]: Decimal("93.15"), d[1]: Decimal("153.9")})
+        self.assertEqual([l.dia for l in linhas], [1, 2])
+        self.assertEqual(linhas[0].ftq_plan, Decimal("33.534"))       # 360 000 × 93,15 ÷ 10⁶
+        self.assertEqual(linhas[1].ftq_plan, Decimal("52.8838875"))   # 343 625 × 153,9 ÷ 10⁶
+        # datas antes do início não entram
+        self.assertEqual(ftq_plan(self.teorica, d[1], {}, {d[0]: Decimal(1)}), [])
 
 
 class ValidacaoTest(unittest.TestCase):

@@ -1,5 +1,5 @@
 """Aba "Curva de arranque" do FTQ — ciclos A2 (cadastro e curva teórica) e
-A3 (produção, FTQ real e farol).
+A3 (produção, FTQ real e farol) e A4 (FTQ Plan da curva da engenharia).
 
 As contas ficam em ``core.arranque_calculo`` (exatas, em Decimal); o banco em
 ``database.arranque_store``. Esta tela só arredonda na exibição, como a
@@ -11,6 +11,7 @@ from __future__ import annotations
 from datetime import date
 from decimal import Decimal
 import logging
+import re
 from typing import Any, Callable, Mapping
 
 import plotly.graph_objects as go
@@ -30,11 +31,12 @@ from core.arranque_calculo import (
     curva_por_dias,
     curva_real,
     decimal_exato,
+    ftq_plan,
 )
 from core.auth import TAMANHO_MINIMO_MOTIVO, tem_permissao
 from core.ui_feedback import exibir_erro_operacao
 from core.ui_kit import AZUL, CONFIG_PLOTLY, OURO, estilizar_figura, kpis, recarregar
-from database.arranque_import import TURNOS, turno_do_nome
+from database.arranque_import import TURNOS, planilha_ftq_plan, turno_do_nome
 from database.arranque_store import (
     CONDICOES,
     PERMISSAO_EDITAR,
@@ -384,9 +386,9 @@ def _farol(real: list[DiaReal]) -> None:
                    "da meta do dia; a comparação é feita sem arredondar.")
 
 
-def _importar(usuario: Mapping[str, Any], projeto: Mapping[str, Any]) -> None:
+def _importar(usuario: Mapping[str, Any], projeto: Mapping[str, Any], dados) -> None:
     email, n = usuario["email"], st.session_state.get("arr_form_n", 0)
-    with st.expander("📥 Importar relatório da engenharia"):
+    with st.expander("📥 Relatório da engenharia (produção real e FTQ Plan)"):
         arquivo = st.file_uploader(
             "Relatório de curva da engenharia (.xlsm ou .xlsx)", type=["xlsm", "xlsx"],
             key=f"arr_up_{projeto['id']}_{n}",
@@ -425,6 +427,39 @@ def _importar(usuario: Mapping[str, Any], projeto: Mapping[str, Any]) -> None:
             _executar(lambda: gravar_producao(plano, email),
                       f"Produção do {turno} turno gravada ({arquivo.name}).",
                       "Não foi possível gravar a produção")
+        _ftq_plan(projeto, plano, dados, arquivo.name)
+
+
+def _ftq_plan(projeto: Mapping[str, Any], plano, dados, arquivo: str) -> None:
+    """FTQ Plan da curva da engenharia (coluna M) para o turno do relatório."""
+    st.markdown(f"**📤 FTQ Plan para a engenharia — coluna M, {plano.turno} turno**")
+    if not plano.planejado:
+        st.caption('O relatório não tem a coluna "Planned production"; sem ela não há FTQ Plan.')
+        return
+    linhas = ftq_plan(teorica_de(projeto), projeto["data_inicio"],
+                      (dados or {}).get("pecas") or {}, plano.planejado)
+    invalidos = sum(item.planejado is None for item in linhas)
+    st.dataframe(
+        {"Data": [f"{i.data:%d/%m/%Y}" for i in linhas],
+         "Dia da curva": ["—" if i.dia is None else str(i.dia) for i in linhas],
+         "Produção planejada": ["—" if i.planejado is None else fator_br(i.planejado)
+                                for i in linhas],
+         "Meta (PPM)": ["—" if i.meta is None else ppm_br(i.meta, 2) for i in linhas],
+         "FTQ Plan (defeitos)": ["—" if i.ftq_plan is None else ppm_br(i.ftq_plan, 2)
+                                 for i in linhas]},
+        hide_index=True, width="stretch", height=min(38 + 35 * len(linhas), 320))
+    st.caption(
+        "FTQ Plan = meta do dia (PPM) × produção planejada do turno ÷ 1.000.000. O dia da curva "
+        "segue a produção real já gravada (todos os turnos) e, depois dela, os dias planejados."
+        + (f" {invalidos} dia(s) com produção planejada inválida no relatório (ex.: #REF!) "
+           "ficaram sem FTQ Plan." if invalidos else ""))
+    nome = re.sub(r"[^\w\- ]+", "", projeto["nome"]).strip() or "projeto"
+    st.download_button(
+        "⬇️ FTQ Plan em Excel", planilha_ftq_plan(linhas, plano.turno, projeto["nome"]),
+        file_name=f"FTQ Plan {nome} {plano.turno} turno.xlsx",
+        mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        key=f"arr_plan_down_{projeto['id']}",
+        help=f"Para colar na coluna M de {arquivo} (a planilha da engenharia não é alterada).")
 
 
 def _manual(usuario: Mapping[str, Any], projeto: Mapping[str, Any], dados) -> None:
@@ -488,7 +523,7 @@ def tela_curva_arranque(usuario: Mapping[str, Any]) -> None:
         dados = _curva(usuario, projeto)
         if editar:
             if projeto["ativo"]:
-                _importar(usuario, projeto)
+                _importar(usuario, projeto, dados)
                 _manual(usuario, projeto, dados)
             _gestao(usuario, projeto, pns_ftq)
     if editar:

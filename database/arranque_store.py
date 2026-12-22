@@ -326,6 +326,7 @@ class PlanoProducao:
     iguais: int = 0
     antes_do_inicio: int = 0
     sem_valor: int = 0
+    planejado: dict[date, Decimal | None] = field(default_factory=dict)  # para o FTQ Plan
 
 
 def _turno(turno: Any) -> str:
@@ -350,7 +351,9 @@ def planejar_producao(projeto_id: int, conteudo: bytes, arquivo: str, turno: Any
         projeto = _projeto(conexao, projeto_id)
         atual = _producao_atual(conexao, projeto["id"], turno)
     plano = PlanoProducao(projeto["id"], turno, str(arquivo or "")[:200], {},
-                          sem_valor=relatorio.sem_valor)
+                          sem_valor=relatorio.sem_valor,
+                          planejado={d: v for d, v in relatorio.planejado.items()
+                                     if d >= projeto["data_inicio"]})
     for data, pecas in sorted(relatorio.producao.items()):
         if data < projeto["data_inicio"]:
             plano.antes_do_inicio += 1

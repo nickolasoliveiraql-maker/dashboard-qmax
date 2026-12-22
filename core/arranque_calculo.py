@@ -265,6 +265,46 @@ def curva_real(teorica: CurvaTeorica, inicio: date, pecas_por_dia: dict[date, in
     return resultado
 
 
+@dataclass(frozen=True)
+class LinhaPlano:
+    data: date
+    dia: int | None             # dia da curva; None quando o dia não produz
+    planejado: Decimal | None   # produção planejada do turno (None = inválida no relatório)
+    meta: Decimal | None        # PPM
+    ftq_plan: Decimal | None    # defeitos permitidos no turno = meta × planejado ÷ 10⁶
+
+
+def ftq_plan(teorica: CurvaTeorica, inicio: date, pecas_reais: dict[date, int],
+             planejado: dict[date, Decimal | None]) -> list[LinhaPlano]:
+    """FTQ Plan da curva da engenharia (coluna M): defeitos permitidos por dia
+    e turno. Até a última data com produção real lançada, o dia da curva só
+    avança nos dias que produziram (todos os turnos); depois, nos dias com
+    produção planejada maior que zero."""
+    reais = {d: p for d, p in pecas_reais.items() if d >= inicio}
+    ultima_real = max(reais) if reais else None
+    linhas, contador = [], 0
+    for data in sorted(d for d in set(planejado) | set(reais) if d >= inicio):
+        plano = planejado.get(data)
+        if ultima_real is not None and data <= ultima_real:
+            produz = reais.get(data, 0) > 0
+        else:
+            produz = plano is not None and plano > 0
+        dia = None
+        if produz:
+            contador += 1
+            dia = contador
+        if data not in planejado:
+            continue
+        meta = teorica.meta_do_dia(dia) if dia else None
+        valor = None
+        if meta is not None and plano is not None:
+            with localcontext() as contexto:
+                contexto.prec = 60
+                valor = meta * plano / MILHAO
+        linhas.append(LinhaPlano(data, dia, plano, meta, valor))
+    return linhas
+
+
 def _ftq_semelhante(valor) -> Decimal:
     numero = decimal_exato(valor, "FTQ do processo semelhante")
     if numero <= 0:

@@ -13,6 +13,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 from datetime import date, datetime
+from decimal import Decimal
 from io import BytesIO
 import re
 import unicodedata
@@ -26,6 +27,10 @@ TAMANHO_MAXIMO = 15 * 1024 * 1024
 _LINHAS_CABECALHO = 300
 _COLUNA_DATA = "data"
 _COLUNA_REAL = "real production"
+_COLUNA_PLANEJADA = "planned production"
+# Ruído binário do Excel (11,5 × 8,1 = 93,14999999999999): 6 casas bastam para
+# peças por turno e devolvem o valor que a planilha mostra.
+_CASAS_PLANEJADO = Decimal("0.000001")
 
 
 @dataclass
@@ -35,6 +40,8 @@ class Relatorio:
     producao: dict[date, int] = field(default_factory=dict)  # só dias preenchidos
     sem_valor: int = 0                                        # dias ainda sem produção real
     veiculo: str = ""
+    # Produção planejada por data (None = célula com erro, ex.: #REF!)
+    planejado: dict[date, Decimal | None] = field(default_factory=dict)
 
 
 def _texto(valor) -> str:
@@ -104,15 +111,26 @@ def _ler_aba(aba) -> Relatorio | None:
                 veiculo = texto.split(":", 1)[1].strip().upper()
         if _COLUNA_DATA in textos and _COLUNA_REAL in textos:
             relatorio = Relatorio(aba.title, numero, veiculo=veiculo)
+            col_plan = textos.index(_COLUNA_PLANEJADA) if _COLUNA_PLANEJADA in textos else None
             _ler_tabela(relatorio, linhas, numero, textos.index(_COLUNA_DATA),
-                        textos.index(_COLUNA_REAL))
+                        textos.index(_COLUNA_REAL), col_plan)
             if not relatorio.producao and not relatorio.sem_valor:
                 raise ValueError("A tabela diária do relatório não tem nenhuma data.")
             return relatorio
     return None
 
 
-def _ler_tabela(relatorio: Relatorio, linhas, cabecalho: int, col_data: int, col_real: int):
+def _planejado(valor) -> Decimal | None:
+    """Produção planejada do turno; ``None`` para erro do Excel ou vazio."""
+    if isinstance(valor, bool) or not isinstance(valor, (int, float)) or valor != valor:
+        return None
+    if valor < 0:
+        return None
+    return Decimal(repr(valor)).quantize(_CASAS_PLANEJADO).normalize()
+
+
+def _ler_tabela(relatorio: Relatorio, linhas, cabecalho: int, col_data: int, col_real: int,
+                col_plan: int | None = None):
     iniciou, vistas = False, set()
     for numero, valores in enumerate(linhas, start=cabecalho + 1):
         data = valores[col_data] if col_data < len(valores) else None
@@ -129,10 +147,53 @@ def _ler_tabela(relatorio: Relatorio, linhas, cabecalho: int, col_data: int, col
         if data in vistas:
             raise ValueError(f"Linha {numero}: a data {data:%d/%m/%Y} aparece duas vezes.")
         vistas.add(data)
+        if col_plan is not None:
+            relatorio.planejado[data] = _planejado(
+                valores[col_plan] if col_plan < len(valores) else None)
         if pecas is None:
             relatorio.sem_valor += 1
         else:
             relatorio.producao[data] = pecas
 
 
-__all__ = ["Relatorio", "TAMANHO_MAXIMO", "TURNOS", "ler_relatorio", "turno_do_nome"]
+def planilha_ftq_plan(linhas, turno: str, projeto: str) -> bytes:
+    """Tabela do FTQ Plan (coluna M da curva da engenharia) em .xlsx.
+    ``linhas``: ``core.arranque_calculo.LinhaPlano``. Os valores saem
+    arredondados (meio para cima) só aqui: meta com 2 casas, FTQ Plan com 4."""
+    from openpyxl import Workbook
+    from openpyxl.styles import Font
+
+    from core.arranque_calculo import arredondar
+
+    livro = Workbook()
+    aba = livro.active
+    aba.title = f"FTQ Plan {turno} turno"
+    aba.append([f"FTQ Plan — {projeto} — {turno} turno"])
+    aba.append(["FTQ Plan = meta da curva da qualidade (PPM) × produção planejada ÷ 1.000.000"])
+    aba.append([])
+    aba.append(["Data", "Dia da curva", "Turno", "Produção planejada", "Meta (PPM)",
+                "FTQ Plan (defeitos)"])
+    for celula in aba[4]:
+        celula.font = Font(bold=True)
+    aba["A1"].font = Font(bold=True, size=13)
+    for item in linhas:
+        aba.append([
+            item.data, item.dia, turno,
+            None if item.planejado is None else float(item.planejado),
+            None if item.meta is None else float(arredondar(item.meta, 2)),
+            None if item.ftq_plan is None else float(arredondar(item.ftq_plan, 4)),
+        ])
+    for linha in aba.iter_rows(min_row=5):
+        linha[0].number_format = "DD/MM/YYYY"
+        linha[3].number_format = "0.00"
+        linha[4].number_format = "#,##0.00"
+        linha[5].number_format = "0.0000"
+    for coluna, largura in zip("ABCDEF", (12, 13, 8, 19, 13, 19)):
+        aba.column_dimensions[coluna].width = largura
+    saida = BytesIO()
+    livro.save(saida)
+    return saida.getvalue()
+
+
+__all__ = ["Relatorio", "TAMANHO_MAXIMO", "TURNOS", "ler_relatorio", "planilha_ftq_plan",
+           "turno_do_nome"]

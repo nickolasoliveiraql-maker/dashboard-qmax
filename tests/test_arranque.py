@@ -12,7 +12,7 @@ import pandas as pd
 from streamlit.testing.v1 import AppTest
 
 from core.auth import aprovar_solicitacao, criar_usuario, provisionar_administrador
-from database.arranque_import import ler_relatorio, turno_do_nome
+from database.arranque_import import ler_relatorio, planilha_ftq_plan, turno_do_nome
 from database.arranque_store import (
     atualizar_projeto,
     carregar_arranque,
@@ -61,7 +61,7 @@ def relatorio(dias, *, extra=None, cabecalho=("Data", "Real production")) -> byt
     aba["K5"], aba["L5"] = "Planned", "Real"
     for linha, (quando, pecas) in enumerate(dias, start=6):
         aba.cell(linha, 1, datetime.combine(quando, time()))
-        aba.cell(linha, 7, 93.15)
+        aba.cell(linha, 7, 93.15)  # G: Planned production
         if pecas is not None:
             aba.cell(linha, 8, pecas)
     for celula, valor in (extra or {}).items():
@@ -96,6 +96,25 @@ class RelatorioEngenhariaTests(unittest.TestCase):
         for trecho, conteudo in casos.items():
             with self.subTest(trecho), self.assertRaisesRegex(ValueError, trecho):
                 ler_relatorio(conteudo)
+
+    def test_planned_production_and_ftq_plan_sheet(self):
+        from core.arranque_calculo import curva_teorica, ftq_plan
+
+        d = date(2027, 1, 4)
+        conteudo = relatorio([(d, None), (d + timedelta(days=1), None)],
+                             extra={"G6": 11.5 * 8.1, "G7": "#REF!"})
+        lido = ler_relatorio(conteudo)
+        self.assertEqual(lido.planejado, {d: Decimal("93.15"), d + timedelta(days=1): None})
+        teorica = curva_teorica(50000, "A.2", "B.3", "C.1", "D.3", 1)
+        linhas = ftq_plan(teorica, d, {}, lido.planejado)
+        livro = openpyxl.load_workbook(BytesIO(planilha_ftq_plan(linhas, "1º", "Body 01")))
+        aba = livro.active
+        self.assertEqual([c.value for c in aba[4]],
+                         ["Data", "Dia da curva", "Turno", "Produção planejada", "Meta (PPM)",
+                          "FTQ Plan (defeitos)"])
+        self.assertEqual([c.value for c in aba[5]][1:],
+                         [1, "1º", 93.15, 360000.0, 33.534])
+        self.assertEqual([c.value for c in aba[6]][1:], [None, "1º", None, None, None])
 
     def test_shift_from_file_name(self):
         self.assertEqual(turno_do_nome(
@@ -292,6 +311,28 @@ class ArranqueTests(unittest.TestCase):
         farol = app.dataframe[0].value
         self.assertEqual(list(farol["Situação"]), ["🟢 Atende"])
         self.assertEqual(list(farol["Meta (PPM)"]), ["360.000,00"])
+
+    def test_ftq_plan_section(self):
+        def tela(projeto):
+            from datetime import timedelta
+            from decimal import Decimal
+            from types import SimpleNamespace
+
+            from core.arranque import _ftq_plan
+
+            plano = SimpleNamespace(turno="2º", planejado={
+                projeto["data_inicio"]: Decimal("124.8"),
+                projeto["data_inicio"] + timedelta(days=1): None})
+            _ftq_plan(projeto, plano, {"pecas": {}}, "02-Curva 2º T.xlsm")
+
+        criar_projeto(EXEMPLO, QUALIDADE)
+        app = AppTest.from_function(tela, args=(self.projeto(),), default_timeout=30)
+        app.run()
+        self.assertFalse(app.exception, app.exception)
+        tabela = app.dataframe[0].value
+        self.assertEqual(list(tabela["FTQ Plan (defeitos)"]), ["44,93", "—"])
+        self.assertIn("1 dia(s) com produção planejada inválida", app.caption[0].value)
+        self.assertEqual(len(app.get("download_button")), 1)
 
     def test_reader_sees_red_light_and_alert(self):
         projeto_id = self._projeto_hoje()
