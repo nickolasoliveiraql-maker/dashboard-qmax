@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 import hashlib
 import json
 import logging
@@ -306,6 +306,138 @@ def importar_equipamentos(dataframe: pd.DataFrame, usuario: str) -> dict[str, in
         "atualizados": atualizados,
         "inalterados": inalterados,
     }
+
+
+# ---------------------------------------------------------------------------
+# Cadastro e edição nativos (um equipamento por vez)
+# ---------------------------------------------------------------------------
+
+PERMISSAO_EDITAR = "calibracao.editar"
+STATUS_EQUIPAMENTO = ("ATIVO", "ENVIADO CALIBRAÇÃO EXTERNA", "RETIRADO DE USO", "EXTRAVIADO")
+FREQUENCIA_MAXIMA_DIAS = 3650
+_CAMPOS_LIVRES = ("unidade", "capacidade", "valor_divisao_resolucao", "faixa_uso",
+                  "local_uso", "setor", "fabricante")
+
+
+def proxima_calibracao(data_calibracao: date | None, dias: int) -> date | None:
+    """Próxima calibração = data da calibração + validade em dias (como o Excel)."""
+    return None if data_calibracao is None else data_calibracao + timedelta(days=dias)
+
+
+def _texto_campo(valor: Any) -> str:
+    return " ".join(str(valor if valor is not None else "").split())
+
+
+def _valores_equipamento(dados: Mapping[str, Any]) -> dict[str, str]:
+    """Valida o formulário e devolve as colunas gravadas (texto, como a importação).
+    A próxima calibração e o status são sempre calculados, nunca digitados."""
+    from core.calibration_management import classificar_vencimento
+
+    numero = _texto_campo(dados.get("numero_equipamento"))
+    if not normalizar_codigo(numero):
+        raise ValueError("Informe o número do equipamento.")
+    descricao = _texto_campo(dados.get("descricao")).upper()
+    if not descricao:
+        raise ValueError("Informe a descrição (tipo) do equipamento.")
+    status = _texto_campo(dados.get("status_equipamento")).upper()
+    if status not in STATUS_EQUIPAMENTO:
+        raise ValueError("Status do equipamento inválido.")
+    try:
+        dias = int(dados.get("frequencia_calibracao"))
+    except (TypeError, ValueError):
+        raise ValueError("Informe a validade da calibração em dias.") from None
+    if not 1 <= dias <= FREQUENCIA_MAXIMA_DIAS:
+        raise ValueError(f"A validade deve ficar entre 1 e {FREQUENCIA_MAXIMA_DIAS} dias.")
+    data = dados.get("data_calibracao")
+    if isinstance(data, datetime):
+        data = data.date()
+    if data is not None and not isinstance(data, date):
+        raise ValueError("Data da calibração inválida.")
+    if data is not None and data > date.today():
+        raise ValueError("A data da calibração não pode ser futura.")
+    proxima = proxima_calibracao(data, dias)
+    valores = {campo: _texto_campo(dados.get(campo)) for campo in _CAMPOS_LIVRES}
+    if not valores["fabricante"] or valores["fabricante"] == "-":
+        valores["fabricante"] = "Não Definido"
+    return {
+        "numero_equipamento": numero,
+        "descricao": descricao,
+        **valores,
+        "status_equipamento": status,
+        "frequencia_calibracao": str(dias),
+        "data_calibracao": datetime.combine(data, datetime.min.time()).isoformat() if data else "",
+        "proxima_calibracao": (datetime.combine(proxima, datetime.min.time()).isoformat()
+                               if proxima else ""),
+        "status_calibracao": classificar_vencimento(proxima),
+    }
+
+
+def criar_equipamento(dados: Mapping[str, Any], usuario: str,
+                      database_url: str | None = None) -> str:
+    """Cadastra um equipamento novo. Retorna o número gravado."""
+    valores = _valores_equipamento(dados)
+    codigo = normalizar_codigo(valores["numero_equipamento"])
+    inicializar_esquema(database_url)
+    with obter_engine(database_url).begin() as conexao:
+        actor = exigir_permissao(conexao, usuario, PERMISSAO_EDITAR)
+        existente = conexao.execute(select(equipamentos.c.numero_equipamento).where(
+            equipamentos.c.codigo_normalizado == codigo)).scalar()
+        if existente is not None:
+            raise ValueError(f"O equipamento {existente} já está cadastrado.")
+        conexao.execute(insert(equipamentos).values(
+            codigo_normalizado=codigo, **valores, atualizado_em=agora_utc()))
+        _registrar_alteracao(conexao, actor["email"], valores["numero_equipamento"],
+                             "Cadastro", "", "Equipamento cadastrado.", "CADASTRO")
+        _registrar_evento(conexao, actor["email"], "Equipamento cadastrado",
+                          "Equipamento incluído pelo cadastro do sistema.",
+                          valores["numero_equipamento"])
+    return valores["numero_equipamento"]
+
+
+def atualizar_equipamento(codigo_normalizado: str, dados: Mapping[str, Any], usuario: str,
+                          database_url: str | None = None, *, motivo: str) -> int:
+    """Corrige um equipamento (o número não muda). Retorna quantos campos mudaram."""
+    from core.auth import validar_motivo
+
+    motivo = validar_motivo(motivo)
+    inicializar_esquema(database_url)
+    with obter_engine(database_url).begin() as conexao:
+        actor = exigir_permissao(conexao, usuario, PERMISSAO_EDITAR)
+        atual = conexao.execute(select(equipamentos).where(
+            equipamentos.c.codigo_normalizado == codigo_normalizado)).mappings().first()
+        if atual is None:
+            raise ValueError("Equipamento não encontrado.")
+        valores = _valores_equipamento({**dados,
+                                        "numero_equipamento": atual["numero_equipamento"]})
+        mudancas = {c: v for c, v in valores.items() if (atual[c] or "") != v}
+        if not mudancas:
+            return 0
+        conexao.execute(update(equipamentos).where(equipamentos.c.id == atual["id"])
+                        .values(**mudancas, atualizado_em=agora_utc()))
+        for coluna, novo in mudancas.items():
+            registrar_alteracao_conexao(
+                conexao, usuario=actor["email"], modulo=MODULO_CALIBRACAO,
+                entidade_tipo=ENTIDADE_EQUIPAMENTO, entidade_id=atual["numero_equipamento"],
+                campo=COLUNAS_EQUIPAMENTO[coluna], valor_antigo=atual[coluna] or "",
+                valor_novo=novo, tipo_alteracao="EDIÇÃO", motivo=motivo,
+            )
+        _registrar_evento(conexao, actor["email"], "Equipamento atualizado",
+                          f"{len(mudancas)} campo(s) alterado(s) no cadastro: {motivo}",
+                          atual["numero_equipamento"])
+        return len(mudancas)
+
+
+def validade_por_tipo(dataframe: pd.DataFrame) -> dict[str, int]:
+    """Validade (dias) mais comum de cada tipo de equipamento, deduzida dos
+    cadastros existentes (próxima − data da calibração). Sugestão do formulário."""
+    if dataframe.empty or "Data Calibração" not in dataframe:
+        return {}
+    dias = (pd.to_datetime(dataframe["Próxima Calibração"], errors="coerce")
+            - pd.to_datetime(dataframe["Data Calibração"], errors="coerce")).dt.days
+    base = pd.DataFrame({"tipo": dataframe["Descrição"].astype(str).str.strip().str.upper(),
+                         "dias": dias}).dropna()
+    base = base[base["dias"] > 0]
+    return {tipo: int(grupo["dias"].mode().iloc[0]) for tipo, grupo in base.groupby("tipo")}
 
 
 def salvar_analise_certificado(

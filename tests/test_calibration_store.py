@@ -817,6 +817,106 @@ class CalibrationStoreTests(unittest.TestCase):
         self.assertNotIn(SECAO_IMPORTAR, leitor)
         self.assertNotIn(SECAO_AUDITORIA, leitor)
 
+    def _leitor(self):
+        aprovar_solicitacao(criar_usuario("Leitor", "leitor@example.com", "SenhaSegura!456"),
+                            "admin@example.com", "LEITOR")
+
+    def test_native_equipment_register_and_edit(self):
+        from database.calibration_store import (
+            atualizar_equipamento,
+            criar_equipamento,
+            validade_por_tipo,
+        )
+
+        self._leitor()
+        hoje = date.today()
+        dados = {"numero_equipamento": " E-777/14 ", "descricao": "paquímetro",
+                 "status_equipamento": "ATIVO", "frequencia_calibracao": 365,
+                 "data_calibracao": hoje - timedelta(days=350), "setor": "QUALIDADE",
+                 "fabricante": "-", "unidade": "mm"}
+        with self.assertRaises(PermissionError):
+            criar_equipamento(dados, "leitor@example.com")
+        for errado, trecho in (({"numero_equipamento": " "}, "número"),
+                               ({"descricao": ""}, "descrição"),
+                               ({"status_equipamento": "QUEBRADO"}, "Status"),
+                               ({"frequencia_calibracao": None}, "dias"),
+                               ({"frequencia_calibracao": 0}, "entre 1"),
+                               ({"data_calibracao": hoje + timedelta(days=1)}, "futura")):
+            with self.subTest(trecho), self.assertRaisesRegex(ValueError, trecho):
+                criar_equipamento({**dados, **errado}, "admin@example.com")
+        self.assertEqual(criar_equipamento(dados, "admin@example.com"), "E-777/14")
+        with self.assertRaisesRegex(ValueError, "já está cadastrado"):
+            criar_equipamento({**dados, "numero_equipamento": "e-777/14"}, "admin@example.com")
+
+        linha = carregar_equipamentos("leitor@example.com").iloc[0]
+        self.assertEqual(linha["Descrição"], "PAQUÍMETRO")
+        self.assertEqual(linha["Fabricante"], "Não Definido")
+        self.assertEqual(linha["Próxima Calibração"].date(), hoje + timedelta(days=15))
+        self.assertEqual(linha["Status Calibração"], "A VENCER")  # calculado, não digitado
+        self.assertEqual(validade_por_tipo(carregar_equipamentos("admin@example.com")),
+                         {"PAQUÍMETRO": 365})
+
+        # Nova calibração: muda a data → próxima e status recalculados, com motivo.
+        with self.assertRaisesRegex(ValueError, "motivo"):
+            atualizar_equipamento("E777/14", {**dados, "data_calibracao": hoje},
+                                  "admin@example.com", motivo="")
+        mudou = atualizar_equipamento(
+            "E777/14", {**dados, "numero_equipamento": "OUTRO", "data_calibracao": hoje},
+            "admin@example.com", motivo="Calibrado no laboratório")
+        self.assertEqual(mudou, 3)  # data, próxima e status (o número não muda)
+        linha = carregar_equipamentos("admin@example.com").iloc[0]
+        self.assertEqual(linha["Nº Equipamento"], "E-777/14")
+        self.assertEqual(linha["Status Calibração"], "NO PRAZO")
+        self.assertEqual(atualizar_equipamento("E777/14", {**dados, "data_calibracao": hoje},
+                                               "admin@example.com", motivo="Sem mudança"), 0)
+        historico = carregar_historico_equipamento("E-777/14", "admin@example.com")
+        self.assertIn("Data Calibração", set(historico["Campo"]))
+        from database.audit_store import auditoria
+        from database.engine import obter_engine
+
+        with obter_engine().connect() as conexao:
+            motivos = set(conexao.execute(auditoria.select().with_only_columns(
+                auditoria.c.motivo).where(auditoria.c.tipo_alteracao == "EDIÇÃO")).scalars())
+        self.assertEqual(motivos, {"Calibrado no laboratório"})
+
+    def test_equipment_form_on_screen(self):
+        from streamlit.testing.v1 import AppTest
+
+        from core.calibration_management import SECAO_EQUIPAMENTOS
+
+        self._leitor()
+        importar_equipamentos(dataframe_equipamentos(), "admin@example.com")
+
+        def tela(email, perfil):
+            from core.calibration_management import render_gestao_calibracao
+
+            render_gestao_calibracao({"email": email, "perfil": perfil})
+
+        app = AppTest.from_function(tela, args=("admin@example.com", "ADMIN"),
+                                    default_timeout=60)
+        app.session_state["qmax_abas_calibracao"] = SECAO_EQUIPAMENTOS
+        app.run()
+        self.assertFalse(app.exception, app.exception)
+        app.text_input(key="cal_novo_numero").set_value("E-900")
+        app.selectbox(key="cal_novo_desc").set_value("Paquímetro")
+        app.date_input(key="cal_novo_data").set_value(date.today())
+        next(b for b in app.button if b.label == "Cadastrar equipamento").click().run()
+        self.assertFalse(app.exception, app.exception)
+        self.assertIn("E-900 cadastrado", app.success[0].value)
+        novo = carregar_equipamentos("admin@example.com").set_index("Nº Equipamento")
+        # validade vazia no formulário = a do mesmo tipo (E-10060: 30 dias)
+        self.assertEqual(novo.loc["E-900", "FREQUENCIA_CALIBRACAO"], "30")
+        self.assertIn("Editar equipamento", [e.label for e in app.expander])
+
+        leitor = AppTest.from_function(tela, args=("leitor@example.com", "LEITOR"),
+                                       default_timeout=60)
+        leitor.session_state["qmax_abas_calibracao"] = SECAO_EQUIPAMENTOS
+        leitor.run()
+        self.assertFalse(leitor.exception, leitor.exception)
+        rotulos = [e.label for e in leitor.expander]
+        self.assertNotIn("Novo equipamento", rotulos)
+        self.assertNotIn("Editar equipamento", rotulos)
+
 
 if __name__ == "__main__":
     unittest.main()

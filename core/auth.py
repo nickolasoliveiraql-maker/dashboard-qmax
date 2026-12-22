@@ -75,6 +75,7 @@ PERMISSOES: Mapping[str, frozenset[str]] = {
     # Calibração
     "calibracao.ver": _TODOS,
     "calibracao.importar": _GESTAO,
+    "calibracao.editar": _GESTAO,  # cadastro/edição de um equipamento
     "certificados.ver": _TODOS,
     "certificados.analisar": _GESTAO,
     # Gestão de CN's

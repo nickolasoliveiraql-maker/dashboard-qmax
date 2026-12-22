@@ -7,7 +7,7 @@ import logging
 import re
 import unicodedata
 import warnings
-from typing import Any, Iterable
+from typing import Any, Iterable, Mapping
 
 import openpyxl
 import pandas as pd
@@ -46,13 +46,20 @@ from core.calibracao_visual import (
 )
 from core.certificate_analysis import render_analisador, render_criterios
 from core.text_utils import normalizar_codigo
-from core.ui_kit import CONFIG_PLOTLY, area_secao, barra_abas, kpis, numero_br
+from core.ui_kit import CONFIG_PLOTLY, area_secao, barra_abas, kpis, numero_br, recarregar
 from database.calibration_store import (
     carregar_analise_certificado,
     carregar_auditoria_alteracoes,
     carregar_auditoria_eventos,
     carregar_equipamentos,
     carregar_historico_equipamento,
+    COLUNAS_EQUIPAMENTO,
+    PERMISSAO_EDITAR,
+    STATUS_EQUIPAMENTO,
+    atualizar_equipamento,
+    criar_equipamento,
+    proxima_calibracao,
+    validade_por_tipo,
     exportar_dataframe_csv,
     exportar_dataframe_excel,
     importar_equipamentos,
@@ -870,6 +877,135 @@ def _filtrar_status_relatorio(
     return dataframe[dataframe["Status Calibração"] == status]
 
 
+_CAMPOS_FORM = (("unidade", "Unidade"), ("capacidade", "Capacidade"),
+                ("valor_divisao_resolucao", "Valor divisão / resolução"),
+                ("faixa_uso", "Faixa de uso"))
+
+
+def _opcoes(dataframe: pd.DataFrame, coluna: str) -> list[str]:
+    if dataframe.empty or coluna not in dataframe:
+        return []
+    valores = dataframe[coluna].astype(str).str.strip()
+    return sorted({v for v in valores if v and v not in {"-", "nan"}})
+
+
+def _campos_equipamento(dataframe: pd.DataFrame, prefixo: str,
+                        atual: Mapping[str, Any] | None = None) -> dict[str, Any]:
+    """Campos comuns ao cadastro e à edição (dentro de um st.form)."""
+    atual = atual or {}
+
+    def lista(rotulo, coluna, campo, chave, coluna_tela):
+        opcoes = _opcoes(dataframe, coluna)
+        valor = str(atual.get(campo) or "").strip()
+        if valor and valor not in opcoes:
+            opcoes = [valor, *opcoes]
+        return coluna_tela.selectbox(
+            rotulo, opcoes, index=opcoes.index(valor) if valor else None,
+            accept_new_options=True, placeholder="Escolha ou digite",
+            key=f"{prefixo}_{chave}")
+
+    c1, c2, c3 = st.columns(3)
+    dados: dict[str, Any] = {
+        "descricao": lista("Descrição (tipo)", "Descrição", "descricao", "desc", c1),
+        "setor": lista("Setor", "Setor", "setor", "setor", c2),
+        "local_uso": lista("Local de uso", "Local de Uso", "local_uso", "local", c3),
+    }
+    c1, c2, c3 = st.columns(3)
+    dados["fabricante"] = lista("Fabricante", "Fabricante", "fabricante", "fab", c1)
+    status = str(atual.get("status_equipamento") or "ATIVO")
+    dados["status_equipamento"] = c2.selectbox(
+        "Status do equipamento", STATUS_EQUIPAMENTO,
+        index=STATUS_EQUIPAMENTO.index(status) if status in STATUS_EQUIPAMENTO else 0,
+        key=f"{prefixo}_status")
+    colunas = st.columns(4)
+    for coluna_tela, (campo, rotulo) in zip(colunas, _CAMPOS_FORM):
+        dados[campo] = coluna_tela.text_input(rotulo, value=str(atual.get(campo) or ""),
+                                              key=f"{prefixo}_{campo}")
+    c1, c2 = st.columns(2)
+    data_atual = pd.to_datetime(atual.get("data_calibracao") or None, errors="coerce")
+    dados["data_calibracao"] = c1.date_input(
+        "Data da última calibração", value=None if pd.isna(data_atual) else data_atual.date(),
+        max_value=date.today(), format="DD/MM/YYYY", key=f"{prefixo}_data",
+        help="Vazio = equipamento ainda sem calibração.")
+    dias_atual = _numero_dias(atual.get("frequencia_calibracao"))
+    dados["frequencia_calibracao"] = c2.number_input(
+        "Validade da calibração (dias)", min_value=1, max_value=3650, step=1,
+        value=dias_atual, key=f"{prefixo}_dias",
+        help="Vazio = usa a validade mais comum do mesmo tipo de equipamento.")
+    return dados
+
+
+def _completar_validade(dados: dict[str, Any], dataframe: pd.DataFrame) -> dict[str, Any]:
+    if dados.get("frequencia_calibracao") is None:
+        dados["frequencia_calibracao"] = validade_por_tipo(dataframe).get(
+            str(dados.get("descricao") or "").strip().upper())
+    return dados
+
+
+def _resumo_calculo(dados: Mapping[str, Any]) -> str:
+    try:
+        proxima = proxima_calibracao(dados["data_calibracao"], int(dados["frequencia_calibracao"]))
+    except (TypeError, ValueError):
+        return ""
+    if proxima is None:
+        return "Sem data de calibração: fica como “SEM PRÓXIMA CALIBRAÇÃO”."
+    return (f"Próxima calibração: {proxima:%d/%m/%Y} · status "
+            f"{classificar_vencimento(proxima)}.")
+
+
+def _form_novo_equipamento(dataframe: pd.DataFrame, usuario: dict[str, Any]) -> None:
+    with st.expander("Novo equipamento", icon=":material/add_circle:"):
+        with st.form("cal_novo_form", border=False):
+            numero = st.text_input("Número do equipamento", key="cal_novo_numero")
+            dados = _campos_equipamento(dataframe, "cal_novo")
+            st.caption("A próxima calibração e o status são calculados: data da "
+                       "calibração + validade.")
+            if not st.form_submit_button("Cadastrar equipamento", type="primary",
+                                         icon=":material/save:"):
+                return
+        dados = _completar_validade({**dados, "numero_equipamento": numero}, dataframe)
+        try:
+            gravado = criar_equipamento(dados, usuario["email"])
+        except (SQLAlchemyError, ValueError, PermissionError) as erro:
+            exibir_erro_operacao(logger, "Falha ao cadastrar equipamento.",
+                                 "Não foi possível cadastrar o equipamento", erro)
+            return
+        st.session_state["cal_mensagem"] = (f"Equipamento {gravado} cadastrado. "
+                                            + _resumo_calculo(dados))
+        recarregar()
+
+
+def _form_editar_equipamento(dataframe: pd.DataFrame, codigo: str,
+                             usuario: dict[str, Any]) -> None:
+    linha = dataframe[dataframe["Código Normalizado"] == codigo]
+    if linha.empty:
+        return
+    atual = {coluna: linha.iloc[0].get(rotulo) for coluna, rotulo in COLUNAS_EQUIPAMENTO.items()}
+    if isinstance(atual.get("proxima_calibracao"), pd.Timestamp) and not \
+            _numero_dias(atual.get("frequencia_calibracao")):
+        data = pd.to_datetime(atual.get("data_calibracao") or None, errors="coerce")
+        if not pd.isna(data):  # importados sem validade: deduz da próxima calibração
+            atual["frequencia_calibracao"] = (atual["proxima_calibracao"] - data).days
+    with st.expander("Editar equipamento", icon=":material/edit:"):
+        with st.form(f"cal_editar_form_{codigo}", border=False):
+            dados = _campos_equipamento(dataframe, f"cal_ed_{codigo}", atual)
+            motivo = st.text_input("Motivo da alteração", key=f"cal_ed_{codigo}_motivo")
+            if not st.form_submit_button("Salvar alterações", type="primary",
+                                         icon=":material/save:"):
+                return
+        dados = _completar_validade(dados, dataframe)
+        try:
+            total = atualizar_equipamento(codigo, dados, usuario["email"], motivo=motivo)
+        except (SQLAlchemyError, ValueError, PermissionError) as erro:
+            exibir_erro_operacao(logger, "Falha ao editar equipamento.",
+                                 "Não foi possível salvar o equipamento", erro)
+            return
+        st.session_state["cal_mensagem"] = (
+            f"{total} campo(s) alterado(s). {_resumo_calculo(dados)}" if total
+            else "Nada mudou.")
+        recarregar()
+
+
 def _gerar_tela_equipamentos(
     dataframe: pd.DataFrame,
     usuario: dict[str, Any],
@@ -934,6 +1070,8 @@ def _gerar_tela_equipamentos(
     selecionado = dataframe[
         dataframe["Código Normalizado"] == opcoes[escolha]
     ].drop(columns=["Código Normalizado"], errors="ignore")
+    if tem_permissao(usuario, PERMISSAO_EDITAR):
+        _form_editar_equipamento(dataframe, opcoes[escolha], usuario)
     aba_dados, aba_historico = st.tabs(["Equipamento", "📜 Histórico"])
     with aba_dados:
         st.dataframe(
@@ -1392,6 +1530,11 @@ def _conteudo_calibracao(usuario: dict[str, Any]) -> None:
                 erro,
             )
             return
+        mensagem = st.session_state.pop("cal_mensagem", None)
+        if mensagem:
+            st.success(mensagem, icon=":material/check_circle:")
+        if secao == SECAO_EQUIPAMENTOS and tem_permissao(usuario, PERMISSAO_EDITAR):
+            _form_novo_equipamento(dataframe, usuario)
         if dataframe.empty:
             st.info("Ainda não há equipamentos cadastrados; importe uma planilha com a aba CAL"
                     + (" em “📥 Importar”." if SECAO_IMPORTAR in secoes else "."))
