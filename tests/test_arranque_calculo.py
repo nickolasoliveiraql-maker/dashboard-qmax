@@ -1,0 +1,161 @@
+import unittest
+from decimal import Decimal
+
+from core.arranque_calculo import (
+    COEFICIENTES, DIAS_POR_CURVA, FATORES, arredondar, curva_por_dias, curva_teorica,
+    decimal_exato, fator, ftq_ppm, melhoria, valor_final, valor_inicial, valores_da_curva)
+
+# Valores exibidos pelo Excel na folha EAEW_0-3_CS_POR_00-51-F01 (aba Dados,
+# C13:J52), com valor inicial I7 = 50 000 e valor final J7 = 8 911.
+GABARITO_F01 = {
+    1: (50000, 47946, 45891, 41782, 37673, 33564, 31510, 29456, 27401, 25347,
+        23703, 22470, 21238, 20416, 19594, 18772, 18361, 17951, 17540, 17129,
+        16718, 16307, 15896, 15485, 15074, 14663, 14253, 13842, 13431, 13020,
+        12609, 12198, 11787, 11376, 10965, 10555, 10144, 9733, 9322, 8911),
+    2: (50000, 45891, 41782, 37673, 33564, 31510, 29456, 27401, 25347, 23703,
+        22470, 21238, 20005, 19183, 18361, 17540, 16718, 15896, 15485, 15074,
+        14663, 14253, 13842, 13431, 13020, 12609, 12198, 11787, 11376, 10965,
+        10555, 10144, 9733, 9322, 8911),
+    3: (50000, 45891, 39728, 35619, 31510, 29456, 27401, 25347, 23703, 22470,
+        21238, 20005, 18772, 17951, 17129, 16307, 15485, 14663, 13842, 13020,
+        12609, 12198, 11787, 11376, 10965, 10555, 10144, 9733, 9322, 8911),
+    4: (50000, 43837, 37673, 33564, 29456, 27401, 25347, 23292, 21238, 19594,
+        18361, 17129, 15896, 15074, 14253, 13431, 12609, 11787, 11376, 10965,
+        10555, 10144, 9733, 9322, 8911),
+    5: (47946, 39728, 33564, 29456, 25347, 22059, 19183, 17129, 15896, 15074,
+        14253, 13431, 12609, 11787, 10965, 10555, 10144, 9733, 9322, 8911),
+    6: (43837, 33564, 27401, 23292, 20005, 17540, 15074, 13431, 12198, 11376,
+        10555, 10144, 9733, 9322, 8911),
+    7: (37673, 29456, 19183, 15074, 13020, 11376, 10144, 9733, 9322, 8911),
+    8: (29456, 21238, 15074, 10965, 8911),
+}
+
+
+class FolhaF01Test(unittest.TestCase):
+    def test_all_180_cells_match_excel(self):
+        conferidas = 0
+        for curva, esperados in GABARITO_F01.items():
+            calculados = [int(arredondar(v)) for v in valores_da_curva(50000, 8911, curva)]
+            for dia, (calculado, excel) in enumerate(zip(calculados, esperados), start=1):
+                with self.subTest(curva=curva, dia=dia):
+                    self.assertEqual(calculado, excel)
+                conferidas += 1
+            self.assertEqual(len(calculados), len(esperados))
+        self.assertEqual(conferidas, 180)
+
+    def test_exact_values_without_float_noise(self):
+        valores = valores_da_curva(50000, 8911, 1)
+        self.assertEqual(valores[1], Decimal("47945.55"))  # 50000 − 0,05 × 41089
+        self.assertEqual(valores[-1], Decimal(8911))
+        self.assertTrue(all(isinstance(v, Decimal) for v in valores))
+
+    def test_coefficient_table_shape(self):
+        self.assertEqual(DIAS_POR_CURVA, {1: 40, 2: 35, 3: 30, 4: 25, 5: 20, 6: 15, 7: 10, 8: 5})
+        for curva, ks in COEFICIENTES.items():
+            with self.subTest(curva=curva):
+                self.assertEqual(ks[-1], Decimal(1))
+                self.assertTrue(all(a < b for a, b in zip(ks, ks[1:])))
+                self.assertEqual(ks[0] == 0, curva <= 4)
+
+
+class DocumentoTest(unittest.TestCase):
+    """Exemplo do documento EAEW_0-3_CS_POR_00-51: 50 000 PPM, curva de 40 dias."""
+
+    def test_document_example_initial_value(self):
+        # o documento omite o fator D e chega a 300 000; com D ele entra na conta
+        self.assertEqual(valor_inicial(50000, "A.2", "B.3", "C.1", "D.2"), Decimal(300000))
+        self.assertEqual(valor_inicial(50000, "A.2", "B.3", "C.1", "D.3"), Decimal(360000))
+        self.assertEqual(valor_inicial(50000, "A.2", "B.3", "C.1", "D.1"), Decimal(240000))
+
+    def test_document_example_final_value(self):
+        self.assertEqual(valor_final(50000, 1), Decimal(32500))
+        self.assertEqual(valor_final(50000, 4), Decimal(40000))
+        self.assertEqual(valor_final(50000, 8), Decimal(45000))
+
+    def test_document_example_curve(self):
+        teorica = curva_teorica(50000, "A.2", "B.3", "C.1", "D.3", curva_por_dias(40))
+        self.assertEqual((teorica.curva, teorica.dias), (1, 40))
+        self.assertEqual(teorica.fator_total, Decimal("7.2"))
+        self.assertEqual(teorica.valores[0], Decimal(360000))     # X1
+        self.assertEqual(teorica.valores[-1], Decimal(32500))     # X40
+        self.assertEqual(teorica.valores[1], Decimal("343625"))   # 360000 − 0,05 × 327500
+        self.assertEqual(teorica.meta_do_dia(41), Decimal(32500))  # depois da curva: final
+        self.assertFalse(teorica.melhoria_manual)
+
+    def test_all_factor_values(self):
+        esperados = {"A.1": "2", "A.2": "1.5", "A.3": "1.0", "A.4": "0.8",
+                     "B.1": "1", "B.2": "1.5", "B.3": "2",
+                     "C.1": "2", "C.2": "1.5", "C.3": "1.2", "C.4": "1",
+                     "D.1": "0.8", "D.2": "1", "D.3": "1.2"}
+        self.assertEqual(sum(len(g[1]) for g in FATORES.values()), len(esperados))
+        for codigo, valor in esperados.items():
+            self.assertEqual(fator(codigo), Decimal(valor))
+        self.assertEqual(fator(" a.2 "), Decimal("1.5"))
+
+    def test_improvement_by_curve_and_manual(self):
+        self.assertEqual([melhoria(c) for c in range(1, 9)],
+                         [Decimal(x) for x in ("0.35",) * 3 + ("0.20",) * 3 + ("0.10",) * 2])
+        self.assertEqual(melhoria(1, 0.25), Decimal("0.25"))
+        self.assertEqual(melhoria(1, "0,3"), Decimal("0.3"))
+        manual = curva_teorica(50000, "A.3", "B.1", "C.4", "D.2", 4, melhoria_manual="0.5")
+        self.assertTrue(manual.melhoria_manual)
+        self.assertEqual(manual.final, Decimal(25000))
+        for invalida in (-0.1, 1, "1.5", "abc"):
+            with self.assertRaises(ValueError):
+                melhoria(1, invalida)
+
+
+class FtqPpmTest(unittest.TestCase):
+    def test_ppm_formula(self):
+        self.assertEqual(ftq_ppm(3, 1500), Decimal("2000.00"))
+        self.assertEqual(ftq_ppm(1, 3), Decimal("333333.33"))
+        self.assertEqual(ftq_ppm(2, 3), Decimal("666666.67"))
+        self.assertEqual(ftq_ppm(1, 3, casas=0), Decimal(333333))
+        self.assertEqual(ftq_ppm(0, 800), Decimal("0.00"))
+        self.assertIsNone(ftq_ppm(5, 0))
+
+    def test_half_up_rounding_like_excel(self):
+        self.assertEqual(arredondar(Decimal("2.5")), Decimal(3))
+        self.assertEqual(arredondar(Decimal("3.5")), Decimal(4))
+        self.assertEqual(arredondar(Decimal("-2.5")), Decimal(-3))
+        self.assertEqual(ftq_ppm(1, 8, casas=0), Decimal(125000))
+        self.assertEqual(ftq_ppm(1, 16, casas=0), Decimal(62500))
+        self.assertEqual(ftq_ppm(1, 32, casas=0), Decimal(31250))
+        self.assertEqual(ftq_ppm(1, 64, casas=0), Decimal(15625))
+        self.assertEqual(ftq_ppm(1, 128, casas=0), Decimal(7813))  # 7812,5 → 7813
+
+    def test_ppm_rejects_fractions_and_negatives(self):
+        for defeitos, pecas in ((1.5, 10), (-1, 10), (1, -10), (1, 2.5)):
+            with self.assertRaises(ValueError):
+                ftq_ppm(defeitos, pecas)
+
+
+class ValidacaoTest(unittest.TestCase):
+    def test_invalid_inputs(self):
+        with self.assertRaises(ValueError):
+            valor_inicial(0, "A.1", "B.1", "C.1", "D.1")
+        with self.assertRaises(ValueError):
+            valor_inicial(50000, "A.1", "A.1", "C.1", "D.1")  # B trocado por A
+        with self.assertRaises(ValueError):
+            valor_inicial(50000, "A.5", "B.1", "C.1", "D.1")
+        with self.assertRaises(ValueError):
+            valor_inicial(50000, "A.1", "B.1", "C.1", "")
+        for curva in (0, 9, "1", True, 1.0):
+            with self.assertRaises(ValueError):
+                valor_final(50000, curva)
+        with self.assertRaises(ValueError):
+            curva_por_dias(22)
+        with self.assertRaises(ValueError):
+            curva_teorica(50000, "A.1", "B.1", "C.1", "D.1", 1).meta_do_dia(0)
+
+    def test_decimal_conversion(self):
+        self.assertEqual(decimal_exato(0.1), Decimal("0.1"))
+        self.assertEqual(decimal_exato("12,5"), Decimal("12.5"))
+        self.assertEqual(decimal_exato(" 50000 "), Decimal(50000))
+        for invalido in ("50.000,5", "nan", "inf", None, True, ""):
+            with self.assertRaises(ValueError):
+                decimal_exato(invalido)
+
+
+if __name__ == "__main__":
+    unittest.main()
