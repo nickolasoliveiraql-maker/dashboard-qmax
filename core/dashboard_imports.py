@@ -1,5 +1,6 @@
 import csv
 import io
+import re
 import zipfile
 
 import openpyxl
@@ -24,6 +25,36 @@ def _conteudo_limitado(arquivo) -> bytes:
             f"O arquivo excede o limite de {MAX_SPREADSHEET_FILE_MB} MB."
         )
     return conteudo
+
+
+_ESTILOS = "xl/styles.xml"
+_FILL_VAZIO = re.compile(rb"<fill\s*/>|<fill>\s*</fill>")
+_FILL_NEUTRO = b'<fill><patternFill patternType="none"/></fill>'
+
+
+def reparar_estilos_xlsx(conteudo: bytes) -> bytes | None:
+    """Cópia do .xlsx com o preenchimento vazio (``<fill/>``) trocado por um
+    neutro, ou None se não houver o que reparar.
+
+    Alguns sistemas (ex.: exportação do FTQ Online) gravam ``<fill/>`` no
+    styles.xml, que o Excel aceita e o openpyxl recusa. Só esse trecho muda:
+    valores, datas e formatos das células continuam iguais."""
+    try:
+        with zipfile.ZipFile(io.BytesIO(conteudo)) as origem:
+            if _ESTILOS not in origem.namelist():
+                return None
+            estilos = origem.read(_ESTILOS)
+            reparado, trocas = _FILL_VAZIO.subn(_FILL_NEUTRO, estilos)
+            if not trocas:
+                return None
+            saida = io.BytesIO()
+            with zipfile.ZipFile(saida, "w", zipfile.ZIP_DEFLATED) as destino:
+                for item in origem.infolist():
+                    dados = reparado if item.filename == _ESTILOS else origem.read(item)
+                    destino.writestr(item, dados)
+    except zipfile.BadZipFile:
+        return None
+    return saida.getvalue()
 
 
 def validar_planilha_conteudo(conteudo: bytes, nome: str) -> None:

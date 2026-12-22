@@ -57,6 +57,7 @@ from database.audit_store import (
     registrar_alteracoes_em_lote,
     registrar_evento_conexao,
 )
+from core.dashboard_imports import reparar_estilos_xlsx
 from database.colaboradores_sync import chave_nome
 from database.engine import inicializar_esquema, metadata, migracao, obter_engine
 from database.master_data import (
@@ -286,7 +287,16 @@ def ler_exportacao(arquivo: str | bytes | BinaryIO) -> list[dict[str, Any]]:
             raise ValueError(f"Não foi possível ler a planilha: {problema}")
     origem = BytesIO(arquivo) if isinstance(arquivo, (bytes, bytearray)) else arquivo
     try:
-        planilha = pd.ExcelFile(origem)
+        try:
+            planilha = pd.ExcelFile(origem)
+        except TypeError:
+            # Estilo inválido gravado pelo sistema de origem (ex.: Manifesto do
+            # FTQ Online): repara só o styles.xml e tenta de novo.
+            reparado = reparar_estilos_xlsx(
+                bytes(arquivo) if isinstance(arquivo, (bytes, bytearray)) else b"")
+            if reparado is None:
+                raise
+            planilha = pd.ExcelFile(BytesIO(reparado))
     except Exception as erro:
         raise ValueError(
             f"Não foi possível ler o arquivo como planilha Excel ({type(erro).__name__}). "

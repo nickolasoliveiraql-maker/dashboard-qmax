@@ -106,6 +106,29 @@ class RegrasPurasTests(unittest.TestCase):
         self.assertIn("HTML", diagnosticar_arquivo(b"<html><table><tr><td>JIT"))
         self.assertIn("CSV", diagnosticar_arquivo("JIT;LINHA;POSTO\n1;GEM;P1".encode()))
 
+    def test_reads_export_with_empty_fill_style(self):
+        """Manifesto do FTQ Online: ``<fill/>`` no styles.xml (o openpyxl recusa)."""
+        import zipfile
+
+        from core.dashboard_imports import reparar_estilos_xlsx
+        from database.ftq_store import ler_exportacao
+
+        original = planilha(LINHAS)
+        entrada, saida = zipfile.ZipFile(BytesIO(original)), BytesIO()
+        with zipfile.ZipFile(saida, "w") as destino:
+            for item in entrada.infolist():
+                dados = entrada.read(item)
+                if item.filename == "xl/styles.xml":
+                    dados = dados.replace(b"</fills>", b"<fill/></fills>", 1)
+                destino.writestr(item, dados)
+        quebrado = saida.getvalue()
+        with self.assertRaises(TypeError):
+            pd.ExcelFile(BytesIO(quebrado))
+        self.assertIsNone(reparar_estilos_xlsx(original))
+        lidas, esperadas = ler_exportacao(quebrado), ler_exportacao(original)
+        self.assertEqual(len(lidas), len(LINHAS))
+        self.assertEqual(lidas, esperadas)  # mesmos valores, inclusive datas
+
     def test_shift_from_time_including_overnight(self):
         turnos = [SimpleNamespace(id=1, hora_inicio=time(5, 30), hora_fim=time(15, 18)),
                   SimpleNamespace(id=2, hora_inicio=time(15, 18), hora_fim=time(5, 30))]
