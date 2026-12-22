@@ -16,6 +16,7 @@ Regras:
 from __future__ import annotations
 
 from dataclasses import dataclass
+from datetime import date, datetime, time, timedelta
 from decimal import ROUND_HALF_UP, Decimal, InvalidOperation, localcontext
 
 UM = Decimal(1)
@@ -211,6 +212,57 @@ def ftq_ppm(defeitos, pecas, casas: int = 2) -> Decimal | None:
     with localcontext() as contexto:
         contexto.prec = 60  # bem além das casas exibidas: o arredondamento é o único corte
         return arredondar(defeitos * MILHAO / pecas, casas)
+
+
+ATENDE = "ATENDE"
+NAO_ATENDE = "NÃO ATENDE"
+SEM_PRODUCAO = "SEM PRODUÇÃO"
+
+
+def dia_produtivo(momento: datetime, virada: time) -> date:
+    """Dia de produção de um horário: antes da virada (início do 1º turno)
+    ainda é o dia anterior, porque o último turno cruza a meia-noite."""
+    return (momento - timedelta(days=1)).date() if momento.time() < virada else momento.date()
+
+
+@dataclass(frozen=True)
+class DiaReal:
+    data: date
+    dia: int | None          # n-ésimo dia com produção; None quando não houve produção
+    pecas: int
+    defeitos: int
+    ftq: Decimal | None      # PPM exato (sem arredondar); None sem produção
+    meta: Decimal | None
+    situacao: str
+
+
+def curva_real(teorica: CurvaTeorica, inicio: date, pecas_por_dia: dict[date, int],
+               defeitos_por_dia: dict[date, int]) -> list[DiaReal]:
+    """FTQ real dia a dia contra a meta teórica.
+
+    Só os dias com peças produzidas avançam a curva (dia 1, 2, …); um dia
+    com defeitos e sem produção aparece como ``SEM PRODUÇÃO`` (alerta de
+    lançamento faltando). Datas antes do início do projeto são ignoradas.
+    A comparação é exata: defeitos × 10⁶ ≤ meta × peças."""
+    datas = sorted(d for d in set(pecas_por_dia) | set(defeitos_por_dia) if d >= inicio)
+    resultado, contador = [], 0
+    for data in datas:
+        pecas, defeitos = int(pecas_por_dia.get(data, 0)), int(defeitos_por_dia.get(data, 0))
+        if pecas < 0 or defeitos < 0:
+            raise ValueError("Peças e defeitos não podem ser negativos.")
+        if pecas == 0:
+            if defeitos:
+                resultado.append(DiaReal(data, None, 0, defeitos, None, None, SEM_PRODUCAO))
+            continue
+        contador += 1
+        meta = teorica.meta_do_dia(contador)
+        with localcontext() as contexto:
+            contexto.prec = 60
+            ftq = Decimal(defeitos) * MILHAO / Decimal(pecas)
+            atende = Decimal(defeitos) * MILHAO <= meta * Decimal(pecas)
+        resultado.append(DiaReal(data, contador, pecas, defeitos, ftq, meta,
+                                 ATENDE if atende else NAO_ATENDE))
+    return resultado
 
 
 def _ftq_semelhante(valor) -> Decimal:

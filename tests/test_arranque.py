@@ -1,20 +1,28 @@
-from datetime import date
+from datetime import date, datetime, time, timedelta
 from decimal import Decimal
+from io import BytesIO
 import os
 from pathlib import Path
 import tempfile
 import unittest
 from unittest.mock import patch
 
+import openpyxl
+import pandas as pd
 from streamlit.testing.v1 import AppTest
 
 from core.auth import aprovar_solicitacao, criar_usuario, provisionar_administrador
+from database.arranque_import import ler_relatorio, turno_do_nome
 from database.arranque_store import (
     atualizar_projeto,
     carregar_arranque,
+    carregar_curva_real,
     criar_projeto,
+    gravar_producao,
+    lancar_producao,
     mudar_situacao,
     normalizar_pn,
+    planejar_producao,
     tabela_curva,
     teorica_de,
 )
@@ -36,6 +44,66 @@ EXEMPLO = {  # exemplo do documento EAEW_0-3_CS_POR_00-51, com o fator D
     "cond_a": "A.2", "cond_b": "B.3", "cond_c": "C.1", "cond_d": "D.3", "dias": 40,
     "pns": ["84 123 456", "84123457"],
 }
+
+
+INICIO = date.today() - timedelta(days=10)
+
+
+def relatorio(dias, *, extra=None, cabecalho=("Data", "Real production")) -> bytes:
+    """Relatório da engenharia no layout real: título, cabeçalho (linha 4),
+    sub-cabeçalho e a tabela diária (Data na coluna A, produção real na H)."""
+    livro = openpyxl.Workbook()
+    aba = livro.active
+    aba.title = "GRÁFICO 1º TURNO"
+    aba["H1"], aba["H2"] = "VEÍCULO: BODY 01", "TURNO: 1º TURNO"
+    aba["A4"], aba["G4"], aba["H4"], aba["I4"] = cabecalho[0], "Planned production", \
+        cabecalho[1], "Real \nPacked"
+    aba["K5"], aba["L5"] = "Planned", "Real"
+    for linha, (quando, pecas) in enumerate(dias, start=6):
+        aba.cell(linha, 1, datetime.combine(quando, time()))
+        aba.cell(linha, 7, 93.15)
+        if pecas is not None:
+            aba.cell(linha, 8, pecas)
+    for celula, valor in (extra or {}).items():
+        aba[celula] = valor
+    saida = BytesIO()
+    livro.save(saida)
+    return saida.getvalue()
+
+
+class RelatorioEngenhariaTests(unittest.TestCase):
+    def test_reads_daily_table_by_header_names(self):
+        d = date(2027, 1, 4)
+        lido = ler_relatorio(relatorio([(d, 180), (d + timedelta(days=1), 0),
+                                        (d + timedelta(days=2), None)]))
+        self.assertEqual(lido.producao, {d: 180, d + timedelta(days=1): 0})
+        self.assertEqual((lido.sem_valor, lido.veiculo, lido.linha_cabecalho), (1, "BODY 01", 4))
+        self.assertEqual(ler_relatorio(relatorio([(d, 180.0)])).producao, {d: 180})
+
+    def test_rejects_invalid_values(self):
+        d = date(2027, 1, 4)
+        casos = {
+            "erro do Excel": relatorio([(d, "#REF!")]),
+            "inteiro": relatorio([(d, 12.5)]),
+            "inteiro de peças": relatorio([(d, -3)]),
+            "não é número": relatorio([(d, "muitas")]),
+            "duas vezes": relatorio([(d, 1), (d, 2)]),
+            "Real production": relatorio([(d, 1)], cabecalho=("Data", "Produção")),
+            "data inválida": relatorio([(d, 1)], extra={"A7": "texto", "H7": 3}),
+            "Excel": b"isto nao e um xlsx",
+            "vazio": b"",
+        }
+        for trecho, conteudo in casos.items():
+            with self.subTest(trecho), self.assertRaisesRegex(ValueError, trecho):
+                ler_relatorio(conteudo)
+
+    def test_shift_from_file_name(self):
+        self.assertEqual(turno_do_nome(
+            "01-Curva de ArranqueOK- Projeto Body 01 1ºT 04-01 - MY27.5.xlsm"), "1º")
+        self.assertEqual(turno_do_nome(
+            "02-Curva de Arranque OK- Projeto Body 1 2º T 04-01 - MY27.5.xlsm"), "2º")
+        self.assertEqual(turno_do_nome("Curva 3° turno.xlsx"), "3º")
+        self.assertIsNone(turno_do_nome("Curva Body 01 MY27.5.xlsm"))
 
 
 def _tela(email, perfil):
@@ -131,6 +199,111 @@ class ArranqueTests(unittest.TestCase):
             tipos = [linha.tipo_alteracao for linha in conexao.execute(
                 auditoria.select().where(auditoria.c.entidade_id == f"ARR-{projeto_id}"))]
         self.assertEqual(set(tipos), {"CRIAÇÃO", "EDIÇÃO", "ENCERRAMENTO", "REABERTURA"})
+
+    # -- A3: produção e FTQ real ------------------------------------------------
+
+    def _projeto_hoje(self, **extra):
+        return criar_projeto({**EXEMPLO, "data_inicio": INICIO, "pns": ["52203342"], **extra},
+                             QUALIDADE)
+
+    def test_report_import_sums_shifts_and_replaces_manual_entry(self):
+        projeto_id = self._projeto_hoje()
+        d1, d2, antes = INICIO, INICIO + timedelta(days=1), INICIO - timedelta(days=1)
+        lancar_producao(projeto_id, d1, "2º", 50, QUALIDADE)
+        plano = planejar_producao(projeto_id, relatorio([(antes, 10), (d1, 200), (d2, 0),
+                                                         (d2 + timedelta(days=1), None)]),
+                                  "02-Curva 2º T.xlsm", "2º", QUALIDADE)
+        self.assertEqual((plano.novos, plano.antes_do_inicio, plano.sem_valor), ([d2], 1, 1))
+        self.assertEqual(plano.alterados, [(d1, 50, 200, "MANUAL")])
+        self.assertEqual(gravar_producao(plano, QUALIDADE), 2)
+        gravar_producao(planejar_producao(projeto_id, relatorio([(d1, 300)]), "01.xlsm", "1º",
+                                          QUALIDADE), QUALIDADE)
+        dados = carregar_curva_real(projeto_id, LEITOR)
+        self.assertEqual(dados["pecas"], {d1: 500, d2: 0})
+        self.assertEqual(set(dados["producao"]["Origem"]), {"RELATÓRIO"})
+        # reimportar o mesmo arquivo não muda nada
+        replano = planejar_producao(projeto_id, relatorio([(d1, 200), (d2, 0)]), "x.xlsm", "2º",
+                                    QUALIDADE)
+        self.assertEqual((replano.novos, replano.alterados, replano.iguais), ([], [], 2))
+        self.assertEqual(gravar_producao(replano, QUALIDADE), 0)
+        with obter_engine().connect() as conexao:
+            campos = [linha.campo for linha in conexao.execute(
+                auditoria.select().where(auditoria.c.entidade_id == f"ARR-{projeto_id}"))]
+        self.assertIn(f"Produção {d1:%d/%m/%Y} 2º turno", campos)
+
+    def test_manual_entry_rules(self):
+        projeto_id = self._projeto_hoje()
+        lancar_producao(projeto_id, INICIO, "1º", 120, QUALIDADE)
+        with self.assertRaisesRegex(ValueError, "motivo"):
+            lancar_producao(projeto_id, INICIO, "1º", 130, QUALIDADE)
+        lancar_producao(projeto_id, INICIO, "1º", 130, QUALIDADE, motivo=MOTIVO)
+        lancar_producao(projeto_id, INICIO, "1º", 130, QUALIDADE)  # igual: nada muda
+        self.assertEqual(carregar_curva_real(projeto_id, LEITOR)["pecas"], {INICIO: 130})
+        casos = {"futura": dict(data=date.today() + timedelta(days=1)),
+                 "anterior ao início": dict(data=INICIO - timedelta(days=1)),
+                 "turno": dict(turno="4º"), "inteiro": dict(pecas=-1)}
+        for trecho, alteracao in casos.items():
+            argumentos = {"data": INICIO, "turno": "1º", "pecas": 1, **alteracao}
+            with self.subTest(trecho), self.assertRaisesRegex(ValueError, trecho):
+                lancar_producao(projeto_id, argumentos["data"], argumentos["turno"],
+                                argumentos["pecas"], QUALIDADE, motivo=MOTIVO)
+        with self.assertRaises(PermissionError):
+            lancar_producao(projeto_id, INICIO, "2º", 1, LEITOR)
+        mudar_situacao(projeto_id, False, QUALIDADE, motivo="Arranque finalizado")
+        with self.assertRaisesRegex(ValueError, "encerrado"):
+            lancar_producao(projeto_id, INICIO, "2º", 1, QUALIDADE)
+
+    def test_defects_by_project_pn_and_production_day(self):
+        from database.ftq_store import executar_importacao, planejar_importacao
+        from tests.test_ftq import linha, planilha
+
+        projeto_id = self._projeto_hoje(pns=["52203342"])
+        dia = datetime.combine(INICIO, time())
+        def defeito(jit, quando, pn="52203342", local="FTQ - ROB"):
+            item = linha(jit, deteccao=quando)
+            item[3], item[5] = pn, local
+            return item
+        exportacao = planilha([
+            defeito(1, dia + timedelta(hours=9)),                       # 1º turno do dia 1
+            defeito(2, dia + timedelta(hours=26), local="GATE"),        # 02:00 do dia 2 → dia 1
+            defeito(3, dia + timedelta(hours=30), pn="5220 3342"),      # 06:00 do dia 2
+            defeito(4, dia + timedelta(hours=10), pn="99999999"),       # outro PN: fora
+            defeito(5, dia - timedelta(hours=20)),                      # antes do início: fora
+        ])
+        executar_importacao(planejar_importacao(exportacao, "ftq.xlsx", QUALIDADE), QUALIDADE)
+        dados = carregar_curva_real(projeto_id, LEITOR)
+        self.assertEqual(dados["defeitos"], {INICIO: 2, INICIO + timedelta(days=1): 1})
+        self.assertEqual(dados["locais"], {"FTQ - ROB": 2, "GATE": 1})
+        self.assertEqual(dados["virada"], time(5, 30))
+
+    def test_production_screen(self):
+        projeto_id = self._projeto_hoje()
+        app = self._app()
+        self.assertIn("Ainda sem produção", app.info[0].value)
+        app.number_input(key=f"arr_man_pecas_{projeto_id}_0").set_value(400)
+        app.selectbox(key=f"arr_man_turno_{projeto_id}_0").set_value("1º")
+        app.date_input(key=f"arr_man_data_{projeto_id}_0").set_value(INICIO).run()
+        app.button(key=f"arr_man_btn_{projeto_id}").click().run()
+        self.assertFalse(app.exception, app.exception)
+        self.assertIn("lançada", app.success[0].value)
+        textos = " ".join(m.value for m in app.markdown)
+        self.assertIn("Dias com produção", textos)
+        self.assertEqual(len(app.dataframe), 2)  # farol + metas
+        farol = app.dataframe[0].value
+        self.assertEqual(list(farol["Situação"]), ["🟢 Atende"])
+        self.assertEqual(list(farol["Meta (PPM)"]), ["360.000,00"])
+
+    def test_reader_sees_red_light_and_alert(self):
+        projeto_id = self._projeto_hoje()
+        lancar_producao(projeto_id, INICIO, "1º", 1, QUALIDADE)
+        with patch("core.arranque.carregar_curva_real", return_value={
+                "pecas": {INICIO: 1}, "defeitos": {INICIO: 1}, "locais": {"GATE": 1},
+                "virada": time(5, 30), "producao": pd.DataFrame(
+                    columns=["Data", "Turno", "Peças", "Origem", "Arquivo"])}):
+            app = self._app(LEITOR, "LEITOR")
+        self.assertIn("não deve avançar", app.error[0].value)
+        self.assertEqual(list(app.dataframe[0].value["Situação"]), ["🔴 Acima da meta"])
+        self.assertIn("GATE 1", " ".join(c.value for c in app.caption))
 
     def _app(self, email=QUALIDADE, perfil="QUALIDADE"):
         app = AppTest.from_function(_tela, args=(email, perfil), default_timeout=30)

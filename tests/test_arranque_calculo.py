@@ -1,9 +1,11 @@
 import unittest
+from datetime import date, datetime, time, timedelta
 from decimal import Decimal
 
 from core.arranque_calculo import (
-    COEFICIENTES, DIAS_POR_CURVA, FATORES, arredondar, curva_por_dias, curva_teorica,
-    decimal_exato, fator, ftq_ppm, melhoria, valor_final, valor_inicial, valores_da_curva)
+    ATENDE, COEFICIENTES, DIAS_POR_CURVA, FATORES, NAO_ATENDE, SEM_PRODUCAO, arredondar,
+    curva_por_dias, curva_real, curva_teorica, decimal_exato, dia_produtivo, fator, ftq_ppm,
+    melhoria, valor_final, valor_inicial, valores_da_curva)
 
 # Valores exibidos pelo Excel na folha EAEW_0-3_CS_POR_00-51-F01 (aba Dados,
 # C13:J52), com valor inicial I7 = 50 000 e valor final J7 = 8 911.
@@ -128,6 +130,53 @@ class FtqPpmTest(unittest.TestCase):
         for defeitos, pecas in ((1.5, 10), (-1, 10), (1, -10), (1, 2.5)):
             with self.assertRaises(ValueError):
                 ftq_ppm(defeitos, pecas)
+
+
+class CurvaRealTest(unittest.TestCase):
+    def setUp(self):
+        # 300 000 → 32 500 em 40 dias (exemplo do documento com D.3)
+        self.teorica = curva_teorica(50000, "A.2", "B.3", "C.1", "D.3", 1)
+
+    def test_production_day_turns_at_first_shift_start(self):
+        virada = time(5, 30)
+        self.assertEqual(dia_produtivo(datetime(2027, 1, 5, 2, 0), virada), date(2027, 1, 4))
+        self.assertEqual(dia_produtivo(datetime(2027, 1, 5, 5, 29), virada), date(2027, 1, 4))
+        self.assertEqual(dia_produtivo(datetime(2027, 1, 5, 5, 30), virada), date(2027, 1, 5))
+        self.assertEqual(dia_produtivo(datetime(2027, 1, 5, 23, 59), virada), date(2027, 1, 5))
+
+    def test_only_days_with_production_advance_the_curve(self):
+        inicio = date(2027, 1, 4)
+        pecas = {date(2027, 1, 3): 100,       # antes do início: ignorado
+                 date(2027, 1, 4): 200, date(2027, 1, 5): 0,  # dia 5 sem produção
+                 date(2027, 1, 6): 400}
+        defeitos = {date(2027, 1, 4): 72, date(2027, 1, 6): 138, date(2027, 1, 7): 3}
+        dias = curva_real(self.teorica, inicio, pecas, defeitos)
+        self.assertEqual([(d.data.day, d.dia, d.situacao) for d in dias],
+                         [(4, 1, ATENDE), (6, 2, NAO_ATENDE), (7, None, SEM_PRODUCAO)])
+        # dia 1: 72 × 10⁶ ÷ 200 = 360 000 = meta → atende (igual vale)
+        self.assertEqual((dias[0].ftq, dias[0].meta), (Decimal(360000), Decimal(360000)))
+        # dia 2: 138 × 10⁶ ÷ 400 = 345 000 > meta 343 625
+        self.assertEqual((dias[1].ftq, dias[1].meta), (Decimal(345000), Decimal(343625)))
+
+    def test_exact_comparison_without_rounding(self):
+        inicio = date(2027, 1, 4)
+        # meta do dia 1 = 360 000; 1 defeito em 3 peças = 333 333,33… → atende
+        dia = curva_real(self.teorica, inicio, {inicio: 3}, {inicio: 1})[0]
+        self.assertEqual(dia.situacao, ATENDE)
+        self.assertEqual(arredondar(dia.ftq, 2), Decimal("333333.33"))
+        # 360 001 PPM fica acima por 1 PPM: 360 001 defeitos em 10⁶ peças
+        dia = curva_real(self.teorica, inicio, {inicio: 1_000_000}, {inicio: 360_001})[0]
+        self.assertEqual(dia.situacao, NAO_ATENDE)
+
+    def test_after_curve_end_target_is_final_value(self):
+        inicio = date(2027, 1, 1)
+        pecas = {inicio + timedelta(days=i): 1000 for i in range(42)}
+        dias = curva_real(self.teorica, inicio, pecas, {})
+        self.assertEqual([d.dia for d in dias][-2:], [41, 42])
+        self.assertEqual(dias[-1].meta, Decimal(32500))
+        self.assertTrue(all(d.situacao == ATENDE and d.ftq == 0 for d in dias))
+        with self.assertRaises(ValueError):
+            curva_real(self.teorica, inicio, {inicio: -1}, {})
 
 
 class ValidacaoTest(unittest.TestCase):

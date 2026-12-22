@@ -13,7 +13,8 @@ auditoria (módulo QUALIDADE).
 
 from __future__ import annotations
 
-from datetime import date, datetime
+from dataclasses import dataclass, field
+from datetime import date, datetime, time
 from decimal import Decimal
 import re
 from typing import Any, Iterable, Mapping
@@ -41,12 +42,19 @@ from core.arranque_calculo import (
     curva_por_dias,
     curva_teorica,
     decimal_exato,
+    dia_produtivo,
     melhoria,
 )
 from core.auth import exigir_permissao, validar_motivo
 from core.time_utils import agora_utc
+from database.arranque_import import TURNOS, ler_relatorio
 from database.audit_store import MODULO_QUALIDADE, auditoria, registrar_alteracao_conexao
 from database.engine import inicializar_esquema, metadata, obter_engine
+from database.ftq_store import registros
+from database.master_data import CADASTROS
+
+_TURNOS = CADASTROS["turnos"].tabela
+VIRADA_PADRAO = time(5, 30)  # início do 1º turno (ftq_store.TURNOS_PADRAO)
 
 
 PERMISSAO_VER = "arranque.ver"
@@ -90,6 +98,25 @@ pns = Table(
     Column("pn", String(60), nullable=False),
     Column("ativo", Boolean, nullable=False, default=True),
     UniqueConstraint("projeto_id", "pn", name="uq_qa_arranque_pn"),
+)
+
+
+ORIGEM_RELATORIO = "RELATÓRIO"
+ORIGEM_MANUAL = "MANUAL"
+
+producao = Table(
+    "qa_arranque_producao",
+    metadata,
+    Column("id", Integer, primary_key=True, autoincrement=True),
+    Column("projeto_id", Integer, ForeignKey(projetos.c.id), nullable=False),
+    Column("data", Date, nullable=False),
+    Column("turno", String(4), nullable=False),
+    Column("pecas", Integer, nullable=False),
+    Column("origem", String(20), nullable=False),
+    Column("arquivo", String(200), nullable=False, default=""),
+    Column("atualizado_em", DateTime(timezone=True), nullable=False),
+    Column("atualizado_por", String(320), nullable=False),
+    UniqueConstraint("projeto_id", "data", "turno", name="uq_qa_arranque_producao"),
 )
 
 
@@ -284,6 +311,176 @@ def mudar_situacao(projeto_id: int, ativo: bool, usuario: str,
 
 
 # ---------------------------------------------------------------------------
+# Produção (relatório da engenharia ou lançamento manual)
+# ---------------------------------------------------------------------------
+
+
+@dataclass
+class PlanoProducao:
+    projeto_id: int
+    turno: str
+    arquivo: str
+    valores: dict[date, int]
+    novos: list[date] = field(default_factory=list)
+    alterados: list[tuple[date, int, int, str]] = field(default_factory=list)  # data, antes, depois, origem
+    iguais: int = 0
+    antes_do_inicio: int = 0
+    sem_valor: int = 0
+
+
+def _turno(turno: Any) -> str:
+    if turno not in TURNOS:
+        raise ValueError("Escolha o turno do relatório.")
+    return turno
+
+
+def _producao_atual(conexao, projeto_id: int, turno: str) -> dict[date, Any]:
+    return {linha.data: linha for linha in conexao.execute(
+        select(producao).where(producao.c.projeto_id == projeto_id, producao.c.turno == turno))}
+
+
+def planejar_producao(projeto_id: int, conteudo: bytes, arquivo: str, turno: Any,
+                      usuario: str, database_url: str | None = None) -> PlanoProducao:
+    """Compara o relatório com o que já está gravado (nada é escrito)."""
+    turno = _turno(turno)
+    relatorio = ler_relatorio(conteudo)
+    inicializar_esquema(database_url)
+    with obter_engine(database_url).connect() as conexao:
+        exigir_permissao(conexao, usuario, PERMISSAO_EDITAR)
+        projeto = _projeto(conexao, projeto_id)
+        atual = _producao_atual(conexao, projeto["id"], turno)
+    plano = PlanoProducao(projeto["id"], turno, str(arquivo or "")[:200], {},
+                          sem_valor=relatorio.sem_valor)
+    for data, pecas in sorted(relatorio.producao.items()):
+        if data < projeto["data_inicio"]:
+            plano.antes_do_inicio += 1
+            continue
+        plano.valores[data] = pecas
+        if data not in atual:
+            plano.novos.append(data)
+        elif atual[data].pecas != pecas or atual[data].origem != ORIGEM_RELATORIO:
+            plano.alterados.append((data, atual[data].pecas, pecas, atual[data].origem))
+        else:
+            plano.iguais += 1
+    return plano
+
+
+def gravar_producao(plano: PlanoProducao, usuario: str, database_url: str | None = None) -> int:
+    """Grava o relatório: ele substitui o que foi lançado à mão. Retorna os dias gravados."""
+    if not plano.novos and not plano.alterados:
+        return 0
+    inicializar_esquema(database_url)
+    with obter_engine(database_url).begin() as conexao:
+        ator = exigir_permissao(conexao, usuario, PERMISSAO_EDITAR)
+        projeto = _projeto(conexao, plano.projeto_id)
+        if not projeto["ativo"]:
+            raise ValueError("Projeto encerrado: reabra antes de lançar produção.")
+        atual = _producao_atual(conexao, projeto["id"], plano.turno)
+        agora, gravados = agora_utc(), 0
+        for data, pecas in sorted(plano.valores.items()):
+            existente = atual.get(data)
+            valores = dict(pecas=pecas, origem=ORIGEM_RELATORIO, arquivo=plano.arquivo,
+                           atualizado_em=agora, atualizado_por=ator["email"])
+            if existente is None:
+                conexao.execute(insert(producao).values(
+                    projeto_id=projeto["id"], data=data, turno=plano.turno, **valores))
+            elif existente.pecas != pecas or existente.origem != ORIGEM_RELATORIO:
+                conexao.execute(update(producao).where(producao.c.id == existente.id)
+                                .values(**valores))
+                _auditar(conexao, ator["email"], projeto["id"],
+                         f"Produção {data:%d/%m/%Y} {plano.turno} turno",
+                         f"{existente.pecas} ({existente.origem.lower()})", pecas,
+                         motivo=f"Relatório da engenharia {plano.arquivo}")
+            else:
+                continue
+            gravados += 1
+        _auditar(conexao, ator["email"], projeto["id"], f"Produção {plano.turno} turno", "",
+                 f"{len(plano.novos)} dia(s) novo(s), {len(plano.alterados)} alterado(s) — "
+                 f"{plano.arquivo}", "IMPORTAÇÃO")
+        return gravados
+
+
+def lancar_producao(projeto_id: int, data: Any, turno: Any, pecas: Any, usuario: str,
+                    database_url: str | None = None, *, motivo: str = "") -> None:
+    """Lançamento manual (quando o relatório atrasa). Trocar um valor já
+    gravado exige motivo; o relatório, quando chegar, substitui este valor."""
+    turno, data = _turno(turno), _data(data)
+    if data > date.today():
+        raise ValueError("A data da produção não pode ser futura.")
+    try:
+        quantidade = int(pecas)
+    except (TypeError, ValueError):
+        raise ValueError("Informe as peças produzidas em número inteiro.") from None
+    if isinstance(pecas, bool) or quantidade < 0 or quantidade != pecas:
+        raise ValueError("Informe as peças produzidas em número inteiro, sem sinal.")
+    inicializar_esquema(database_url)
+    with obter_engine(database_url).begin() as conexao:
+        ator = exigir_permissao(conexao, usuario, PERMISSAO_EDITAR)
+        projeto = _projeto(conexao, projeto_id)
+        if not projeto["ativo"]:
+            raise ValueError("Projeto encerrado: reabra antes de lançar produção.")
+        if data < projeto["data_inicio"]:
+            raise ValueError(f"A data é anterior ao início do projeto "
+                             f"({projeto['data_inicio']:%d/%m/%Y}).")
+        existente = _producao_atual(conexao, projeto["id"], turno).get(data)
+        valores = dict(pecas=quantidade, origem=ORIGEM_MANUAL, arquivo="", atualizado_em=agora_utc(),
+                       atualizado_por=ator["email"])
+        campo = f"Produção {data:%d/%m/%Y} {turno} turno"
+        if existente is None:
+            conexao.execute(insert(producao).values(
+                projeto_id=projeto["id"], data=data, turno=turno, **valores))
+            _auditar(conexao, ator["email"], projeto["id"], campo, "", quantidade, "CRIAÇÃO")
+            return
+        if existente.pecas == quantidade and existente.origem == ORIGEM_MANUAL:
+            return
+        motivo = validar_motivo(motivo)
+        conexao.execute(update(producao).where(producao.c.id == existente.id).values(**valores))
+        _auditar(conexao, ator["email"], projeto["id"], campo,
+                 f"{existente.pecas} ({existente.origem.lower()})", quantidade, motivo=motivo)
+
+
+def carregar_curva_real(projeto_id: int, usuario: str,
+                        database_url: str | None = None) -> dict[str, Any]:
+    """Produção por dia e turno e defeitos do FTQ dos PNs do projeto por dia
+    produtivo (todos os turnos e locais, inclusive o GATE)."""
+    inicializar_esquema(database_url)
+    with obter_engine(database_url).connect() as conexao:
+        exigir_permissao(conexao, usuario, PERMISSAO_VER)
+        projeto = _projeto(conexao, projeto_id)
+        lista_pns = _pns_ativos(conexao, projeto["id"])
+        linhas = conexao.execute(
+            select(producao.c.data, producao.c.turno, producao.c.pecas, producao.c.origem,
+                   producao.c.arquivo)
+            .where(producao.c.projeto_id == projeto["id"])
+            .order_by(producao.c.data, producao.c.turno)).all()
+        inicios = [h for h in conexao.execute(
+            select(_TURNOS.c.hora_inicio).where(_TURNOS.c.ativo.is_(True))).scalars() if h]
+        virada = min(inicios) if inicios else VIRADA_PADRAO
+        pn_limpo = func.upper(func.replace(func.replace(registros.c.pn_cliente_texto, " ", ""),
+                                           "\t", ""))
+        momentos = conexao.execute(
+            select(registros.c.data_deteccao, registros.c.local_deteccao)
+            .where(pn_limpo.in_(lista_pns),
+                   registros.c.data_deteccao >= datetime.combine(projeto["data_inicio"], time()))
+        ).all() if lista_pns else []
+    pecas: dict[date, int] = {}
+    for linha in linhas:
+        pecas[linha.data] = pecas.get(linha.data, 0) + int(linha.pecas)
+    defeitos: dict[date, int] = {}
+    locais: dict[str, int] = {}
+    for momento, local in momentos:
+        dia = dia_produtivo(momento, virada)
+        if dia >= projeto["data_inicio"]:
+            defeitos[dia] = defeitos.get(dia, 0) + 1
+            locais[local or "—"] = locais.get(local or "—", 0) + 1
+    tabela = pd.DataFrame(
+        [(l.data, l.turno, int(l.pecas), l.origem, l.arquivo) for l in linhas],
+        columns=["Data", "Turno", "Peças", "Origem", "Arquivo"])
+    return {"pecas": pecas, "defeitos": defeitos, "locais": locais, "virada": virada,
+            "producao": tabela}
+
+
+# ---------------------------------------------------------------------------
 # Leitura
 # ---------------------------------------------------------------------------
 
@@ -305,8 +502,6 @@ def carregar_arranque(usuario: str, database_url: str | None = None) -> list[dic
 
 def opcoes_pns(usuario: str, database_url: str | None = None) -> list[str]:
     """PNs cliente que já apareceram no FTQ (para escolher sem digitar)."""
-    from database.ftq_store import registros  # evita import circular no esquema
-
     inicializar_esquema(database_url)
     with obter_engine(database_url).connect() as conexao:
         exigir_permissao(conexao, usuario, PERMISSAO_EDITAR)
@@ -325,11 +520,16 @@ def versao_arranque(database_url: str | None = None) -> tuple:
         return tuple(conexao.execute(select(
             select(func.max(auditoria.c.id)).scalar_subquery(),
             select(func.count()).select_from(projetos).scalar_subquery(),
+            # defeitos novos chegam pela importação do FTQ
+            select(func.max(registros.c.id)).scalar_subquery(),
+            select(func.count()).select_from(registros).scalar_subquery(),
         )).one())
 
 
 __all__ = [
-    "CONDICOES", "PERMISSAO_EDITAR", "PERMISSAO_VER", "atualizar_projeto", "carregar_arranque",
-    "criar_projeto", "mudar_situacao", "normalizar_pn", "opcoes_pns", "tabela_curva",
-    "teorica_de", "texto_decimal", "versao_arranque",
+    "CONDICOES", "ORIGEM_MANUAL", "ORIGEM_RELATORIO", "PERMISSAO_EDITAR", "PERMISSAO_VER",
+    "PlanoProducao", "TURNOS", "atualizar_projeto", "carregar_arranque", "carregar_curva_real",
+    "criar_projeto", "gravar_producao", "lancar_producao", "mudar_situacao", "normalizar_pn",
+    "opcoes_pns", "planejar_producao", "tabela_curva", "teorica_de", "texto_decimal",
+    "versao_arranque",
 ]
