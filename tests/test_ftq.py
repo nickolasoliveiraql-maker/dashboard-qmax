@@ -402,6 +402,111 @@ class ImportacaoFTQTests(unittest.TestCase):
         leitor.run()
         self.assertEqual(leitor.session_state["qmax_abas_ftq"], "📊 Painel")
 
+    SURTO = {"dia": date.today(), "turno": "1º turno", "produto": "BODY BSUV",
+             "posto": "L_POSTO_09", "conector": "A15_X5", "defeito": "CAVIDADE ERRADA",
+             "ocorrencias": 4, "janela": "09:00–09:30"}
+
+    def test_containment_rules(self):
+        from database.audit_store import auditoria
+        from database.engine import obter_engine
+        from database.ftq_contencao_store import (
+            ABERTA, CONCLUIDA, VENCIDA, cancelar_contencao, chave_surto, concluir_contencao,
+            contencao_por_surto, criar_contencao, listar_contencoes, situacao,
+        )
+
+        dados = {"acao": "Segregar e retestar", "responsavel": "  Ana   Lima ",
+                 "prazo": date.today()}
+        with self.assertRaises(PermissionError):
+            criar_contencao(self.SURTO, dados, LEITOR)
+        for errado, trecho in (({"acao": "abc"}, "ação"), ({"responsavel": ""}, "responsável"),
+                               ({"prazo": date.today() - timedelta(days=1)}, "passado"),
+                               ({"prazo": None}, "prazo")):
+            with self.subTest(trecho), self.assertRaisesRegex(ValueError, trecho):
+                criar_contencao(self.SURTO, {**dados, **errado}, QUALIDADE)
+        numero = criar_contencao(self.SURTO, dados, QUALIDADE)
+        # mesmo surto escrito com espaços/caixa diferentes continua o mesmo surto
+        variante = {**self.SURTO, "produto": " body  bsuv "}
+        self.assertEqual(chave_surto(variante), chave_surto(self.SURTO))
+        with self.assertRaisesRegex(ValueError, f"CT-{numero}"):
+            criar_contencao(variante, dados, ADMIN)
+        tabela = listar_contencoes(LEITOR)
+        self.assertEqual(tabela.loc[0, "responsavel"], "Ana Lima")
+        self.assertEqual(contencao_por_surto(tabela)[chave_surto(self.SURTO)]["id"], numero)
+
+        with self.assertRaisesRegex(ValueError, "evidência"):
+            concluir_contencao(numero, "ok", QUALIDADE)
+        with self.assertRaises(PermissionError):
+            concluir_contencao(numero, "Retestados 40 chicotes", LEITOR)
+        concluir_contencao(numero, "Retestados 40 chicotes", QUALIDADE)
+        with self.assertRaisesRegex(ValueError, "concluída"):
+            cancelar_contencao(numero, "Aberta por engano", QUALIDADE)
+        tabela = listar_contencoes(QUALIDADE)
+        self.assertEqual(tabela.loc[0, ["status", "evidencia"]].tolist(),
+                         [CONCLUIDA, "Retestados 40 chicotes"])
+        # depois de concluída, o mesmo surto pode ganhar nova contenção (reincidência)
+        segunda = criar_contencao(self.SURTO, dados, QUALIDADE)
+        with self.assertRaisesRegex(ValueError, "motivo"):
+            cancelar_contencao(segunda, "", QUALIDADE)
+        cancelar_contencao(segunda, "Aberta em duplicidade", QUALIDADE)
+        por_surto = contencao_por_surto(listar_contencoes(QUALIDADE))
+        self.assertEqual(por_surto[chave_surto(self.SURTO)]["id"], numero)  # cancelada não conta
+
+        self.assertEqual(situacao(ABERTA, date.today() - timedelta(days=1)), VENCIDA)
+        self.assertEqual(situacao(ABERTA, date.today()), ABERTA)
+        with obter_engine().connect() as conexao:
+            tipos = [linha.tipo_alteracao for linha in conexao.execute(
+                auditoria.select().where(auditoria.c.entidade_tipo == "CONTENÇÃO FTQ")
+                .order_by(auditoria.c.id))]
+        self.assertEqual(tipos, ["CRIAÇÃO", "CONCLUSÃO", "CRIAÇÃO", "CANCELAMENTO"])
+
+    def test_containment_from_radar(self):
+        from database.ftq_contencao_store import criar_contencao, listar_contencoes
+
+        surto = [linha(10 + i, deteccao=BASE + timedelta(hours=9, minutes=10 * i))
+                 for i in range(3)]
+        executar_importacao(planejar_importacao(planilha(LINHAS + surto), "ftq.xlsx",
+                                                QUALIDADE), QUALIDADE)
+        app = AppTest.from_function(_tela, args=(QUALIDADE, "QUALIDADE"), default_timeout=30)
+        app.session_state["qmax_abas_ftq"] = "🚨 Radar de surtos"
+        app.run()
+        self.assertFalse(app.exception, app.exception)
+        tabela = app.dataframe(key="ftq_surtos_tabela").value
+        self.assertEqual(tabela.loc[0, ["Ocorrências", "Contenção"]].tolist(), [4, "—"])
+        app.session_state["ftq_surtos_tabela"] = {
+            "selection": {"rows": [0], "columns": [], "cells": []}}
+        app.run()
+        self.assertFalse(app.exception, app.exception)
+        app.text_area(key="ftq_ct_acao").set_value("Segregar e retestar o lote")
+        app.text_input(key="ftq_ct_resp").set_value("Ana Lima")
+        next(b for b in app.button if "Gerar ação" in b.label).click().run()
+        self.assertFalse(app.exception, app.exception)
+        criadas = listar_contencoes(QUALIDADE)
+        self.assertEqual(len(criadas), 1)
+        self.assertEqual(criadas.loc[0, ["posto", "ocorrencias", "janela"]].tolist(),
+                         ["L_POSTO_09", 4, "09:00–09:20"])
+        self.assertEqual(app.dataframe(key="ftq_surtos_tabela").value.loc[0, "Contenção"],
+                         f"CT-{criadas.loc[0, 'id']} 🟢 aberta")
+        self.assertTrue(any("Segregar e retestar o lote" in m.value for m in app.markdown))
+
+        # Encerrar pela lista de contenções abertas.
+        app.text_input(key="ftq_ct_texto").set_value("Lote retestado, sem novos defeitos")
+        next(b for b in app.button if b.key == "ftq_ct_concluir").click().run()
+        self.assertFalse(app.exception, app.exception)
+        self.assertEqual(listar_contencoes(QUALIDADE).loc[0, "status"], "CONCLUÍDA")
+
+        # Leitor vê a coluna, mas não abre nem encerra.
+        criar_contencao({**self.SURTO, "dia": BASE.date(), "turno": "2º turno"},
+                        {"acao": "Outra contenção", "responsavel": "Bia",
+                         "prazo": date.today()}, QUALIDADE)
+        leitor = AppTest.from_function(_tela, args=(LEITOR, "LEITOR"), default_timeout=30)
+        leitor.session_state["qmax_abas_ftq"] = "🚨 Radar de surtos"
+        leitor.session_state["ftq_surtos_tabela"] = {
+            "selection": {"rows": [0], "columns": [], "cells": []}}
+        leitor.run()
+        self.assertFalse(leitor.exception, leitor.exception)
+        self.assertFalse([b for b in leitor.button if b.key == "ftq_ct_concluir"])
+        self.assertFalse([b for b in leitor.button if "Gerar ação" in (b.label or "")])
+
 
 if __name__ == "__main__":
     unittest.main()

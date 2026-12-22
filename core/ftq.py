@@ -57,6 +57,19 @@ from database.ftq_store import (
     planejar_importacao,
     registrar_alias,
 )
+from database.ftq_contencao_store import (
+    ABERTA,
+    CANCELADA,
+    CONCLUIDA,
+    VENCIDA,
+    cancelar_contencao,
+    chave_surto,
+    concluir_contencao,
+    contencao_por_surto,
+    criar_contencao,
+    listar_contencoes,
+)
+from database.ftq_contencao_store import PERMISSAO_EDITAR as PERMISSAO_CONTENCAO
 from database.engine import url_configurada
 from database.master_data import CATEGORIAS_6M, CRITICIDADES_DEFEITO, opcoes_referencia
 
@@ -265,12 +278,115 @@ def _nivel_surto(ocorrencias: int) -> str:
     return "🟠 Atenção" if ocorrencias >= 3 else "🟡 Observar"
 
 
-def _radar(dados: pd.DataFrame) -> None:
+_ROTULO_CONTENCAO = {ABERTA: "🟢 aberta", VENCIDA: "🔴 vencida", CONCLUIDA: "✅ concluída"}
+
+
+def _surto_da_linha(linha: Mapping[str, Any]) -> dict[str, Any]:
+    return {"dia": linha["Dia"], "turno": linha["Turno"], "produto": linha["Produto"],
+            "posto": linha["Posto"], "conector": linha["Conector"],
+            "defeito": linha["Defeito"], "ocorrencias": int(linha["Ocorrências"]),
+            "janela": f"{linha['Primeira']:%H:%M}–{linha['Última']:%H:%M}"}
+
+
+def _rotulo_contencao(contencao: Mapping[str, Any] | None) -> str:
+    if contencao is None:
+        return "—"
+    return f"CT-{contencao['id']} {_ROTULO_CONTENCAO[contencao['situacao']]}"
+
+
+def _form_contencao(surto: Mapping[str, Any], usuario: Mapping[str, Any]) -> None:
+    with st.form("ftq_contencao_form", border=False):
+        acao = st.text_area("Ação de contenção imediata", key="ftq_ct_acao",
+                            placeholder="Ex.: segregar e retestar os chicotes do turno; "
+                                        "reforçar a instrução no posto.")
+        c1, c2 = st.columns([2, 1])
+        responsavel = c1.text_input("Responsável", key="ftq_ct_resp")
+        prazo = c2.date_input("Prazo", value=date.today() + timedelta(days=1),
+                              min_value=date.today(), format="DD/MM/YYYY", key="ftq_ct_prazo")
+        if not st.form_submit_button("⚡ Gerar ação de contenção", type="primary"):
+            return
+    try:
+        numero = criar_contencao(surto, {"acao": acao, "responsavel": responsavel,
+                                         "prazo": prazo}, usuario["email"])
+    except _ERROS as erro:
+        _erro("Falha ao abrir contenção.", "Não foi possível abrir a contenção", erro)
+        return
+    st.session_state["ftq_mensagem"] = f"Contenção CT-{numero} aberta."
+    _recarregar()
+
+
+def _detalhe_contencao(contencao: Mapping[str, Any]) -> None:
+    st.markdown(
+        f"**CT-{contencao['id']} · {_ROTULO_CONTENCAO[contencao['situacao']]}** — "
+        f"{contencao['acao']}  \nResponsável: {contencao['responsavel']} · "
+        f"prazo {contencao['prazo']:%d/%m/%Y}"
+        + (f" · concluída em {contencao['concluido_em']:%d/%m/%Y}: {contencao['evidencia']}"
+           if contencao["status"] == CONCLUIDA else "")
+    )
+
+
+def _encerrar_contencoes(tabela: pd.DataFrame, usuario: Mapping[str, Any]) -> None:
+    abertas = tabela[tabela["status"] == ABERTA]
+    vencidas = int((abertas["situacao"] == VENCIDA).sum())
+    titulo = f"📋 Contenções do FTQ — {len(abertas)} aberta(s)" + (
+        f", {vencidas} vencida(s)" if vencidas else "")
+    with st.expander(titulo, expanded=bool(vencidas)):
+        if tabela.empty:
+            st.caption("Nenhuma contenção aberta até agora. Selecione um surto para abrir.")
+            return
+        so_abertas = st.toggle("Só abertas", value=True, key="ftq_ct_so_abertas")
+        vista = abertas if so_abertas else tabela
+        st.dataframe(pd.DataFrame({
+            "Nº": "CT-" + vista["id"].astype(str),
+            "Situação": vista["situacao"].map(
+                {**_ROTULO_CONTENCAO, CANCELADA: "⚪ cancelada"}),
+            "Surto": pd.to_datetime(vista["dia"]).dt.strftime("%d/%m") + " · " + vista["turno"]
+            + " · " + vista["produto"] + " · posto " + vista["posto"],
+            "Defeito": vista["defeito"], "Ação": vista["acao"],
+            "Responsável": vista["responsavel"],
+            "Prazo": pd.to_datetime(vista["prazo"]).dt.strftime("%d/%m/%Y"),
+        }), hide_index=True, width="stretch")
+        if abertas.empty or not tem_permissao(usuario, PERMISSAO_CONTENCAO):
+            return
+        opcoes = {f"CT-{l['id']} — {l['produto']} · posto {l['posto']} · {l['defeito']}": l["id"]
+                  for l in abertas.to_dict("records")}
+        escolha = st.selectbox("Encerrar a contenção", list(opcoes), key="ftq_ct_escolha")
+        texto = st.text_input("Evidência (para concluir) ou motivo (para cancelar)",
+                              key="ftq_ct_texto")
+        c1, c2, _ = st.columns([1, 1, 3])
+        concluir = c1.button("✅ Concluir", key="ftq_ct_concluir", width="stretch")
+        cancelar = c2.button("⚪ Cancelar", key="ftq_ct_cancelar", width="stretch")
+        if not (concluir or cancelar):
+            return
+        try:
+            if concluir:
+                concluir_contencao(opcoes[escolha], texto, usuario["email"])
+            else:
+                cancelar_contencao(opcoes[escolha], texto, usuario["email"])
+        except _ERROS as erro:
+            _erro("Falha ao encerrar contenção.", "Não foi possível encerrar a contenção", erro)
+            return
+        st.session_state["ftq_mensagem"] = (f"Contenção CT-{opcoes[escolha]} "
+                                            + ("concluída." if concluir else "cancelada."))
+        _recarregar()
+
+
+def _radar(dados: pd.DataFrame, usuario: Mapping[str, Any]) -> None:
     limite = st.slider("Ocorrências no mesmo dia e turno", 2, 10, 3, key="ftq_surto_lim")
+    try:
+        registradas = listar_contencoes(usuario["email"])
+    except _ERROS as erro:
+        _erro("Falha ao carregar contenções.", "Não foi possível carregar as contenções", erro)
+        return
+    _encerrar_contencoes(registradas, usuario)
     tabela = surtos(dados, limite)
     if tabela.empty:
         st.success("✅ Nenhum surto no período com esse limite.")
         return
+    por_surto = contencao_por_surto(registradas)
+    tabela = tabela.reset_index(drop=True)
+    contencao_da_linha = [por_surto.get(chave_surto(_surto_da_linha(l)))
+                          for l in tabela.to_dict("records")]
     criticos = int((tabela["Ocorrências"] >= _SURTO_CRITICO).sum())
     esquerda, direita = st.columns(2)
     esquerda.markdown(
@@ -283,9 +399,10 @@ def _radar(dados: pd.DataFrame) -> None:
         Nível=tabela["Ocorrências"].map(_nivel_surto),
         Dia=pd.to_datetime(tabela["Dia"]).dt.strftime("%d/%m"),
         Janela=tabela["Primeira"].dt.strftime("%H:%M") + "–" + tabela["Última"].dt.strftime("%H:%M"),
-    )[["Nível", "Dia", "Turno", "Produto", "Posto", "Conector", "Defeito", "Ocorrências",
-       "Janela"]]
-    st.caption("Selecione uma linha para preparar a ação de contenção.")
+        Contenção=[_rotulo_contencao(c) for c in contencao_da_linha],
+    )[["Nível", "Contenção", "Dia", "Turno", "Produto", "Posto", "Conector", "Defeito",
+       "Ocorrências", "Janela"]]
+    st.caption("Selecione uma linha para abrir ou ver a ação de contenção.")
     evento = st.dataframe(
         vista, hide_index=True, width="stretch", on_select="rerun",
         selection_mode="single-row", key="ftq_surtos_tabela",
@@ -303,8 +420,13 @@ def _radar(dados: pd.DataFrame) -> None:
                 f"{surto['Ocorrências']} ocorrência(s) em {surto['Dia']} ({surto['Turno']}, "
                 f"{surto['Janela']})"
             )
-            st.button("⚡ Gerar ação de contenção", disabled=True, key="ftq_contencao",
-                      help="Disponível com a central de ações (qa_acoes), próximo ciclo do FTQ.")
+            contencao = contencao_da_linha[linhas[0]]
+            if contencao is not None:
+                _detalhe_contencao(contencao)
+            elif tem_permissao(usuario, PERMISSAO_CONTENCAO):
+                _form_contencao(_surto_da_linha(tabela.iloc[linhas[0]]), usuario)
+            else:
+                st.caption("Sem contenção aberta. Só ADMIN e QUALIDADE abrem contenções.")
 
 
 _HIPOTESES = {
@@ -603,8 +725,9 @@ def _importar(usuario: Mapping[str, Any]) -> None:
 SECAO_SANEAMENTO = "🧹 Saneamento"
 SECAO_IMPORTAR = "📥 Importar"
 SECAO_ARRANQUE = "📈 Curva de arranque"
+SECAO_RADAR = "🚨 Radar de surtos"
 _ANALISES = {
-    "📊 Painel": _painel, "🔧 Engenharia": _engenharia, "🚨 Radar de surtos": _radar,
+    "📊 Painel": _painel, "🔧 Engenharia": _engenharia, SECAO_RADAR: _radar,
     "👥 Processo × Operador": _processo_operador, "⏱ Tempo até detecção": _tempo,
     "📄 Registros": _registros,
 }
@@ -643,7 +766,10 @@ def _conteudo(usuario: Mapping[str, Any]) -> None:
         dados = _filtrar(usuario)
         if dados is None or dados.empty:
             return
-        _ANALISES[secao](dados)
+        if secao == SECAO_RADAR:
+            _radar(dados, usuario)
+        else:
+            _ANALISES[secao](dados)
 
 
 def render_ftq(usuario: Mapping[str, Any]) -> None:
