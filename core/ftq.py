@@ -11,6 +11,7 @@ import pandas as pd
 import streamlit as st
 from sqlalchemy.exc import SQLAlchemyError
 
+from core.arranque import tela_curva_arranque
 from core.auth import tem_permissao
 from core.ftq_analise import (
     CLASSE_INCONCLUSIVO,
@@ -601,6 +602,7 @@ def _importar(usuario: Mapping[str, Any]) -> None:
 
 SECAO_SANEAMENTO = "🧹 Saneamento"
 SECAO_IMPORTAR = "📥 Importar"
+SECAO_ARRANQUE = "📈 Curva de arranque"
 _ANALISES = {
     "📊 Painel": _painel, "🔧 Engenharia": _engenharia, "🚨 Radar de surtos": _radar,
     "👥 Processo × Operador": _processo_operador, "⏱ Tempo até detecção": _tempo,
@@ -611,6 +613,8 @@ _ANALISES = {
 def secoes_ftq(usuario: Mapping[str, Any]) -> list[str]:
     secoes = [s for s in _ANALISES
               if s != "👥 Processo × Operador" or tem_permissao(usuario, PERMISSAO_OPERADOR)]
+    if tem_permissao(usuario, "arranque.ver"):
+        secoes.append(SECAO_ARRANQUE)
     if tem_permissao(usuario, PERMISSAO_SANEAR):
         secoes.append(SECAO_SANEAMENTO)
     if tem_permissao(usuario, PERMISSAO_IMPORTAR):
@@ -632,6 +636,9 @@ def _conteudo(usuario: Mapping[str, Any]) -> None:
             return
         if secao == SECAO_IMPORTAR:
             _importar(usuario)
+            return
+        if secao == SECAO_ARRANQUE:
+            tela_curva_arranque(usuario)
             return
         dados = _filtrar(usuario)
         if dados is None or dados.empty:

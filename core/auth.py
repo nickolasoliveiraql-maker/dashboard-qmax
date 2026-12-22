@@ -107,6 +107,9 @@ PERMISSOES: Mapping[str, frozenset[str]] = {
     "ftq.importar": _GESTAO,  # recorrente, com deduplicação
     "ftq.sanear": _GESTAO,
     "ftq.ver_operador": _GESTAO,  # nome de quem errou (LGPD): só gestão
+    # Curva de Arranque da Qualidade (EAEW_0-3_CS_POR_00-51).
+    "arranque.ver": _TODOS,
+    "arranque.editar": _GESTAO,
     # Dashboards alimentados por planilha
     "acoes.importar": _GESTAO,
     "custos.importar": _GESTAO,
