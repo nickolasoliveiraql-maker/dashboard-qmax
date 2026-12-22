@@ -119,6 +119,22 @@ producao = Table(
     UniqueConstraint("projeto_id", "data", "turno", name="uq_qa_arranque_producao"),
 )
 
+# Produção planejada (coluna G do relatório), base dos defeitos permitidos nos
+# dias que ainda não produziram. Texto decimal exato; "" = célula com erro (#REF!).
+planejamento = Table(
+    "qa_arranque_planejado",
+    metadata,
+    Column("id", Integer, primary_key=True, autoincrement=True),
+    Column("projeto_id", Integer, ForeignKey(projetos.c.id), nullable=False),
+    Column("data", Date, nullable=False),
+    Column("turno", String(4), nullable=False),
+    Column("pecas", String(40), nullable=False),
+    Column("arquivo", String(200), nullable=False, default=""),
+    Column("atualizado_em", DateTime(timezone=True), nullable=False),
+    Column("atualizado_por", String(320), nullable=False),
+    UniqueConstraint("projeto_id", "data", "turno", name="uq_qa_arranque_planejado"),
+)
+
 
 # ---------------------------------------------------------------------------
 # Validação
@@ -327,6 +343,21 @@ class PlanoProducao:
     antes_do_inicio: int = 0
     sem_valor: int = 0
     planejado: dict[date, Decimal | None] = field(default_factory=dict)  # para o FTQ Plan
+    planejado_mudou: int = 0   # dias com produção planejada nova ou diferente da gravada
+
+    @property
+    def tem_mudanca(self) -> bool:
+        return bool(self.novos or self.alterados or self.planejado_mudou)
+
+
+def _texto_planejado(valor: Decimal | None) -> str:
+    return "" if valor is None else texto_decimal(valor)
+
+
+def _planejado_atual(conexao, projeto_id: int, turno: str) -> dict[date, Any]:
+    return {linha.data: linha for linha in conexao.execute(
+        select(planejamento).where(planejamento.c.projeto_id == projeto_id,
+                                   planejamento.c.turno == turno))}
 
 
 def _turno(turno: Any) -> str:
@@ -350,10 +381,14 @@ def planejar_producao(projeto_id: int, conteudo: bytes, arquivo: str, turno: Any
         exigir_permissao(conexao, usuario, PERMISSAO_EDITAR)
         projeto = _projeto(conexao, projeto_id)
         atual = _producao_atual(conexao, projeto["id"], turno)
+        planejado_atual = _planejado_atual(conexao, projeto["id"], turno)
     plano = PlanoProducao(projeto["id"], turno, str(arquivo or "")[:200], {},
                           sem_valor=relatorio.sem_valor,
                           planejado={d: v for d, v in relatorio.planejado.items()
                                      if d >= projeto["data_inicio"]})
+    plano.planejado_mudou = sum(
+        d not in planejado_atual or planejado_atual[d].pecas != _texto_planejado(v)
+        for d, v in plano.planejado.items())
     for data, pecas in sorted(relatorio.producao.items()):
         if data < projeto["data_inicio"]:
             plano.antes_do_inicio += 1
@@ -369,8 +404,9 @@ def planejar_producao(projeto_id: int, conteudo: bytes, arquivo: str, turno: Any
 
 
 def gravar_producao(plano: PlanoProducao, usuario: str, database_url: str | None = None) -> int:
-    """Grava o relatório: ele substitui o que foi lançado à mão. Retorna os dias gravados."""
-    if not plano.novos and not plano.alterados:
+    """Grava o relatório (produção real e planejada): ele substitui o que foi
+    lançado à mão. Retorna os dias de produção real gravados."""
+    if not plano.tem_mudanca:
         return 0
     inicializar_esquema(database_url)
     with obter_engine(database_url).begin() as conexao:
@@ -397,9 +433,23 @@ def gravar_producao(plano: PlanoProducao, usuario: str, database_url: str | None
             else:
                 continue
             gravados += 1
+        planejado_atual, planejados = _planejado_atual(conexao, projeto["id"], plano.turno), 0
+        for data, valor in sorted(plano.planejado.items()):
+            texto, existente = _texto_planejado(valor), planejado_atual.get(data)
+            valores = dict(pecas=texto, arquivo=plano.arquivo, atualizado_em=agora,
+                           atualizado_por=ator["email"])
+            if existente is None:
+                conexao.execute(insert(planejamento).values(
+                    projeto_id=projeto["id"], data=data, turno=plano.turno, **valores))
+            elif existente.pecas != texto:
+                conexao.execute(update(planejamento).where(planejamento.c.id == existente.id)
+                                .values(**valores))
+            else:
+                continue
+            planejados += 1
         _auditar(conexao, ator["email"], projeto["id"], f"Produção {plano.turno} turno", "",
-                 f"{len(plano.novos)} dia(s) novo(s), {len(plano.alterados)} alterado(s) — "
-                 f"{plano.arquivo}", "IMPORTAÇÃO")
+                 f"{len(plano.novos)} dia(s) novo(s), {len(plano.alterados)} alterado(s), "
+                 f"{planejados} planejado(s) atualizado(s) — {plano.arquivo}", "IMPORTAÇÃO")
         return gravados
 
 
@@ -456,6 +506,9 @@ def carregar_curva_real(projeto_id: int, usuario: str,
                    producao.c.arquivo)
             .where(producao.c.projeto_id == projeto["id"])
             .order_by(producao.c.data, producao.c.turno)).all()
+        planejadas = conexao.execute(
+            select(planejamento.c.data, planejamento.c.turno, planejamento.c.pecas)
+            .where(planejamento.c.projeto_id == projeto["id"])).all()
         inicios = [h for h in conexao.execute(
             select(_TURNOS.c.hora_inicio).where(_TURNOS.c.ativo.is_(True))).scalars() if h]
         virada = min(inicios) if inicios else VIRADA_PADRAO
@@ -467,8 +520,14 @@ def carregar_curva_real(projeto_id: int, usuario: str,
                    registros.c.data_deteccao >= datetime.combine(projeto["data_inicio"], time()))
         ).all() if lista_pns else []
     pecas: dict[date, int] = {}
+    pecas_turno: dict[date, dict[str, int]] = {}
     for linha in linhas:
         pecas[linha.data] = pecas.get(linha.data, 0) + int(linha.pecas)
+        pecas_turno.setdefault(linha.data, {})[linha.turno] = int(linha.pecas)
+    planejado: dict[date, dict[str, Decimal | None]] = {}
+    for linha in planejadas:
+        planejado.setdefault(linha.data, {})[linha.turno] = (
+            Decimal(linha.pecas) if linha.pecas else None)
     defeitos: dict[date, int] = {}
     locais: dict[str, int] = {}
     for momento, local in momentos:
@@ -479,8 +538,8 @@ def carregar_curva_real(projeto_id: int, usuario: str,
     tabela = pd.DataFrame(
         [(l.data, l.turno, int(l.pecas), l.origem, l.arquivo) for l in linhas],
         columns=["Data", "Turno", "Peças", "Origem", "Arquivo"])
-    return {"pecas": pecas, "defeitos": defeitos, "locais": locais, "virada": virada,
-            "producao": tabela}
+    return {"pecas": pecas, "pecas_turno": pecas_turno, "planejado": planejado,
+            "defeitos": defeitos, "locais": locais, "virada": virada, "producao": tabela}
 
 
 # ---------------------------------------------------------------------------

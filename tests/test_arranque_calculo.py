@@ -3,7 +3,8 @@ from datetime import date, datetime, time, timedelta
 from decimal import Decimal
 
 from core.arranque_calculo import (
-    ATENDE, COEFICIENTES, DIAS_POR_CURVA, FATORES, NAO_ATENDE, SEM_PRODUCAO, arredondar,
+    ATENDE, COEFICIENTES, DIAS_POR_CURVA, FATORES, NAO_ATENDE, PREVISTO, SEM_PRODUCAO,
+    arredondar, plano_diario,
     curva_por_dias, curva_real, curva_teorica, decimal_exato, dia_produtivo, fator, ftq_plan,
     ftq_ppm,
     melhoria, valor_final, valor_inicial, valores_da_curva)
@@ -210,6 +211,66 @@ class FtqPlanTest(unittest.TestCase):
         self.assertEqual(linhas[1].ftq_plan, Decimal("52.8838875"))   # 343 625 × 153,9 ÷ 10⁶
         # datas antes do início não entram
         self.assertEqual(ftq_plan(self.teorica, d[1], {}, {d[0]: Decimal(1)}), [])
+
+
+class FtqPlanTurnosTest(unittest.TestCase):
+    def test_one_numbering_for_all_shifts(self):
+        teorica = curva_teorica(50000, "A.2", "B.3", "C.1", "D.3", 1)
+        d = [date(2027, 1, 4) + timedelta(days=i) for i in range(3)]
+        # 1º turno com #REF! no 2º dia; o 2º turno produz nos três dias
+        primeiro = {d[0]: Decimal(100), d[1]: None, d[2]: Decimal(100)}
+        segundo = {x: Decimal(50) for x in d}
+        planejado = {x: {"1º": primeiro[x], "2º": segundo[x]} for x in d}
+        dias = {x.data: x.dia for x in plano_diario(teorica, d[0], {}, planejado, {})}
+        self.assertEqual(dias, {d[0]: 1, d[1]: 2, d[2]: 3})
+        linhas = ftq_plan(teorica, d[0], {}, primeiro, dias)
+        self.assertEqual([(x.dia, x.ftq_plan) for x in linhas],
+                         [(1, Decimal(36)), (2, None), (3, Decimal("32.725"))])
+        # sem a numeração conjunta, o 1º turno pularia o dia com #REF! (dia 3 viraria 2)
+        self.assertEqual([x.dia for x in ftq_plan(teorica, d[0], {}, primeiro)], [1, None, 2])
+
+
+class PlanoDiarioTest(unittest.TestCase):
+    """Defeitos permitidos por dia (visão principal da tela)."""
+
+    def setUp(self):
+        self.teorica = curva_teorica(50000, "A.2", "B.3", "C.1", "D.3", 1)  # 360 000 → 32 500
+        self.d = [date(2027, 1, 4) + timedelta(days=i) for i in range(6)]
+
+    def test_real_days_use_real_pieces_future_days_use_plan(self):
+        d = self.d
+        pecas = {d[0]: {"1º": 100, "2º": 50}, d[1]: {"1º": 0}, d[2]: {"1º": 200}}
+        plano = {x: {"1º": Decimal("93.15"), "2º": Decimal("124.8")} for x in d}
+        plano[d[4]] = {"1º": Decimal(0), "2º": Decimal(0)}     # feriado planejado
+        plano[d[5]] = {"1º": Decimal(10), "2º": None}           # #REF! no 2º turno
+        defeitos = {d[0]: 54, d[2]: 69}
+        dias = plano_diario(self.teorica, d[0], pecas, plano, defeitos)
+        self.assertEqual([(x.data.day, x.dia, x.situacao) for x in dias], [
+            (4, 1, ATENDE), (6, 2, NAO_ATENDE), (7, 3, PREVISTO), (9, 4, PREVISTO)])
+        # dia 1: 360 000 × (100 + 50) ÷ 10⁶ = 54 permitidos; 54 ocorridos → atende (igual vale)
+        self.assertEqual(dias[0].permitidos_turno, {"1º": Decimal(36), "2º": Decimal(18)})
+        self.assertEqual(dias[0].permitidos, Decimal(54))
+        # dia 2 (o dia 5/1 não produziu): 343 625 × 200 ÷ 10⁶ = 68,725 → 69 estoura
+        self.assertEqual(dias[1].permitidos, Decimal("68.725"))
+        # dia 3, futuro: 327 250 × (93,15 + 124,8) ÷ 10⁶
+        self.assertEqual(dias[2].permitidos, Decimal("71.3241375"))
+        self.assertEqual(dias[2].planejado, Decimal("217.95"))
+        # turno com produção planejada inválida: sem total
+        self.assertEqual(dias[3].permitidos_turno["2º"], None)
+        self.assertIsNone(dias[3].permitidos)
+
+    def test_same_verdict_as_ppm(self):
+        d = self.d[0]
+        for defeitos, pecas in ((1, 3), (36, 100), (37, 100), (360_001, 1_000_000)):
+            ppm = curva_real(self.teorica, d, {d: pecas}, {d: defeitos})[0].situacao
+            qtd = plano_diario(self.teorica, d, {d: {"1º": pecas}}, {}, {d: defeitos})[0].situacao
+            self.assertEqual(ppm, qtd, (defeitos, pecas))
+
+    def test_defects_without_production(self):
+        d = self.d
+        dias = plano_diario(self.teorica, d[0], {d[1]: {"1º": 100}}, {}, {d[0]: 2, d[3]: 1})
+        self.assertEqual([(x.data.day, x.situacao) for x in dias],
+                         [(4, SEM_PRODUCAO), (5, ATENDE), (7, SEM_PRODUCAO)])
 
 
 class ValidacaoTest(unittest.TestCase):

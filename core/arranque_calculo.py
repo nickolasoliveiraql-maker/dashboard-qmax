@@ -275,11 +275,23 @@ class LinhaPlano:
 
 
 def ftq_plan(teorica: CurvaTeorica, inicio: date, pecas_reais: dict[date, int],
-             planejado: dict[date, Decimal | None]) -> list[LinhaPlano]:
+             planejado: dict[date, Decimal | None],
+             dias: dict[date, int | None] | None = None) -> list[LinhaPlano]:
     """FTQ Plan da curva da engenharia (coluna M): defeitos permitidos por dia
     e turno. Até a última data com produção real lançada, o dia da curva só
     avança nos dias que produziram (todos os turnos); depois, nos dias com
-    produção planejada maior que zero."""
+    produção planejada maior que zero. ``dias`` (de ``plano_diario``, com
+    todos os turnos) fixa a numeração quando há mais de um turno."""
+    if dias is not None:
+        linhas = []
+        for data in sorted(d for d in planejado if d >= inicio):
+            plano, dia = planejado[data], dias.get(data)
+            meta = teorica.meta_do_dia(dia) if dia else None
+            with localcontext() as contexto:
+                contexto.prec = 60
+                valor = None if meta is None or plano is None else meta * plano / MILHAO
+            linhas.append(LinhaPlano(data, dia, plano, meta, valor))
+        return linhas
     reais = {d: p for d, p in pecas_reais.items() if d >= inicio}
     ultima_real = max(reais) if reais else None
     linhas, contador = [], 0
@@ -303,6 +315,78 @@ def ftq_plan(teorica: CurvaTeorica, inicio: date, pecas_reais: dict[date, int],
                 valor = meta * plano / MILHAO
         linhas.append(LinhaPlano(data, dia, plano, meta, valor))
     return linhas
+
+
+PREVISTO = "PREVISTO"
+
+
+@dataclass(frozen=True)
+class DiaDefeitos:
+    """Dia da curva em quantidade de defeitos (a visão da operação)."""
+    data: date
+    dia: int | None
+    realizado: bool                       # já tem produção real lançada
+    pecas_reais: int
+    planejado: Decimal | None             # soma dos turnos (None se algum turno inválido)
+    meta: Decimal | None                  # PPM do dia
+    permitidos_turno: dict[str, Decimal | None]
+    permitidos: Decimal | None            # soma dos turnos (exato)
+    defeitos: int
+    situacao: str                         # ATENDE, NÃO ATENDE, SEM PRODUÇÃO ou PREVISTO
+
+
+def plano_diario(teorica: CurvaTeorica, inicio: date,
+                 pecas_turno: dict[date, dict[str, int]],
+                 planejado: dict[date, dict[str, Decimal | None]],
+                 defeitos: dict[date, int]) -> list[DiaDefeitos]:
+    """Defeitos permitidos por dia e turno = meta do dia (PPM) × peças ÷ 10⁶.
+
+    Dias que já produziram usam as peças reais (mesmo critério do PPM:
+    defeitos ≤ permitidos ⇔ FTQ ≤ meta); os demais usam a produção planejada.
+    O dia da curva segue a mesma regra do FTQ Plan."""
+    reais = {d: t for d, t in pecas_turno.items() if d >= inicio}
+    ultima_real = max(reais) if reais else None
+    datas = sorted(d for d in set(reais) | set(planejado) | set(defeitos) if d >= inicio)
+    resultado, contador = [], 0
+    for data in datas:
+        turnos_reais = reais.get(data, {})
+        total_real = sum(turnos_reais.values())
+        plano = planejado.get(data, {})
+        validos = sum((v for v in plano.values() if v is not None), Decimal(0))
+        plano_total = (None if not plano or any(v is None for v in plano.values())
+                       else validos)
+        realizado = ultima_real is not None and data <= ultima_real
+        # um turno com #REF! não impede o dia de contar se outro turno planeja produzir
+        produz = total_real > 0 if realizado else validos > 0
+        dia = None
+        if produz:
+            contador += 1
+            dia = contador
+        meta = teorica.meta_do_dia(dia) if dia else None
+        base = ({t: Decimal(p) for t, p in turnos_reais.items()} if realizado
+                else dict(plano))
+        with localcontext() as contexto:
+            contexto.prec = 60
+            por_turno = {t: None if (meta is None or p is None) else meta * p / MILHAO
+                         for t, p in sorted(base.items())}
+            permitidos = (None if meta is None or not por_turno
+                          or any(v is None for v in por_turno.values())
+                          else sum(por_turno.values(), Decimal(0)))
+        ocorridos = int(defeitos.get(data, 0))
+        if realizado and dia is None:
+            if not ocorridos:
+                continue
+            situacao = SEM_PRODUCAO
+        elif not realizado:
+            if dia is None and not ocorridos:
+                continue
+            # defeitos num dia ainda sem produção real lançada: falta o lançamento
+            situacao = SEM_PRODUCAO if ocorridos else PREVISTO
+        else:
+            situacao = ATENDE if Decimal(ocorridos) <= permitidos else NAO_ATENDE
+        resultado.append(DiaDefeitos(data, dia, realizado, total_real, plano_total, meta,
+                                     por_turno, permitidos, ocorridos, situacao))
+    return resultado
 
 
 def _ftq_semelhante(valor) -> Decimal:

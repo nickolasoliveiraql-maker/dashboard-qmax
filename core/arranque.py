@@ -24,18 +24,21 @@ from core.arranque_calculo import (
     FATORES,
     MELHORIA_PADRAO,
     NAO_ATENDE,
+    PREVISTO,
     SEM_PRODUCAO,
     CurvaTeorica,
+    DiaDefeitos,
     DiaReal,
     arredondar,
     curva_por_dias,
     curva_real,
     decimal_exato,
     ftq_plan,
+    plano_diario,
 )
 from core.auth import TAMANHO_MINIMO_MOTIVO, tem_permissao
 from core.ui_feedback import exibir_erro_operacao
-from core.ui_kit import AZUL, CONFIG_PLOTLY, OURO, estilizar_figura, kpis, recarregar
+from core.ui_kit import AZUL, CINZA, CONFIG_PLOTLY, OURO, estilizar_figura, kpis, recarregar
 from database.arranque_import import TURNOS, planilha_ftq_plan, turno_do_nome
 from database.arranque_store import (
     CONDICOES,
@@ -61,7 +64,9 @@ _MENSAGEM = "arr_mensagem"
 _DIAS = sorted(DIAS_POR_CURVA.values(), reverse=True)
 VERMELHO = "#e5484d"  # status "crítico": só para dia acima da meta, sempre com ícone e texto
 _SITUACOES = {ATENDE: "🟢 Atende", NAO_ATENDE: "🔴 Acima da meta",
-              SEM_PRODUCAO: "⚠️ Defeitos sem produção lançada"}
+              SEM_PRODUCAO: "⚠️ Defeitos sem produção lançada", PREVISTO: "🗓️ Previsto"}
+_MODO_DEFEITOS = "🔢 Defeitos por dia"
+_MODO_PPM = "📈 PPM"
 
 
 # ---------------------------------------------------------------------------
@@ -302,18 +307,33 @@ def _curva(usuario: Mapping[str, Any], projeto: Mapping[str, Any]) -> dict[str, 
     ])
     st.caption("Condições: " + " · ".join(_rotulo_condicao(projeto[c]) for c in CONDICOES)
                + (f" — {projeto['observacao']}" if projeto.get("observacao") else ""))
-    dados, real = None, []
+    dados, real, dias = None, [], []
     try:
         dados = _real_em_cache(url_configurada(), versao_arranque(), usuario["email"],
                                projeto["id"])
         real = curva_real(teorica, projeto["data_inicio"], dados["pecas"], dados["defeitos"])
+        dias = plano_diario(teorica, projeto["data_inicio"], dados["pecas_turno"],
+                            dados["planejado"], dados["defeitos"])
     except _ERROS as erro:
         _erro("Não foi possível calcular o FTQ real", erro)
-    _resumo_real(teorica, real, dados)
-    st.plotly_chart(figura_curva(teorica, projeto["nome"], real), width="stretch",
-                    config=CONFIG_PLOTLY, key=f"arr_fig_{projeto['id']}")
-    if real:
-        _farol(real)
+    modo = _MODO_PPM
+    if any(d.permitidos is not None for d in dias):
+        modo = st.segmented_control(
+            "Ver a curva em", [_MODO_DEFEITOS, _MODO_PPM], default=_MODO_DEFEITOS,
+            key=f"arr_modo_{projeto['id']}",
+            help="Defeitos permitidos = meta do dia (PPM) × peças ÷ 1.000.000. O PPM é a "
+                 "unidade do documento EAEW_0-3_CS_POR_00-51.") or _MODO_DEFEITOS
+    if modo == _MODO_DEFEITOS:
+        _visao_defeitos(projeto, dias, dados)
+    else:
+        _resumo_real(teorica, real, dados)
+        st.plotly_chart(figura_curva(teorica, projeto["nome"], real), width="stretch",
+                        config=CONFIG_PLOTLY, key=f"arr_fig_{projeto['id']}")
+        if real:
+            _farol(real)
+        if not dias:
+            st.caption("Importe o relatório da engenharia para ver também os defeitos "
+                       "permitidos por dia (em quantidade).")
     with st.expander(f"📋 Meta de cada dia de produção ({teorica.dias} dias)"):
         st.dataframe(
             {"Dia de produção": list(range(1, teorica.dias + 1)),
@@ -323,6 +343,129 @@ def _curva(usuario: Mapping[str, Any], projeto: Mapping[str, Any]) -> dict[str, 
         st.caption("Depois do último dia, a meta passa a ser o valor final. Os dias contam "
                    "só quando há produção.")
     return dados
+
+
+def figura_defeitos(dias: list[DiaDefeitos], nome: str) -> go.Figure:
+    rotulos = [f"{d.data:%d/%m}" for d in dias]
+    realizados = [d for d in dias if d.realizado or d.situacao == SEM_PRODUCAO]
+    cor = {ATENDE: OURO, NAO_ATENDE: VERMELHO, SEM_PRODUCAO: CINZA}
+    figura = go.Figure(go.Bar(
+        x=[f"{d.data:%d/%m}" for d in realizados], y=[d.defeitos for d in realizados],
+        name="Defeitos ocorridos", marker_color=[cor[d.situacao] for d in realizados],
+        customdata=[[_SITUACOES[d.situacao], "—" if d.permitidos is None
+                     else ppm_br(d.permitidos, 2)] for d in realizados],
+        hovertemplate="%{x}: %{y} defeito(s) · permitidos %{customdata[1]}<br>"
+                      "%{customdata[0]}<extra></extra>",
+    ))
+    figura.add_scatter(
+        x=rotulos, y=[None if d.permitidos is None else float(d.permitidos) for d in dias],
+        mode="lines+markers", name="Defeitos permitidos", line=dict(color=AZUL, width=2),
+        marker=dict(size=6), connectgaps=False,
+        customdata=[["—" if d.permitidos is None else ppm_br(d.permitidos, 2),
+                     "—" if d.dia is None else d.dia,
+                     "real" if d.realizado else "planejada"] for d in dias],
+        hovertemplate="%{x} (dia %{customdata[1]}): %{customdata[0]} permitido(s) "
+                      "— produção %{customdata[2]}<extra></extra>",
+    )
+    estilizar_figura(figura, f"Defeitos por dia — {nome}", 360)
+    figura.update_xaxes(type="category", categoryorder="array", categoryarray=rotulos,
+                        title_text="Data de produção", showgrid=False,
+                        nticks=min(len(rotulos), 20))
+    figura.update_yaxes(title_text="Defeitos", rangemode="tozero")
+    figura.update_layout(separators=",.")
+    return figura
+
+
+def _referencia(dias: list[DiaDefeitos]) -> DiaDefeitos | None:
+    """Hoje; senão o próximo dia previsto; senão o último realizado."""
+    hoje = date.today()
+    for d in dias:
+        if d.data == hoje and d.permitidos is not None:
+            return d
+    futuros = [d for d in dias if d.data > hoje and d.permitidos is not None]
+    if futuros:
+        return futuros[0]
+    feitos = [d for d in dias if d.realizado and d.dia is not None]
+    return feitos[-1] if feitos else None
+
+
+def _turnos_br(valores: Mapping[str, Decimal | None]) -> str:
+    return " · ".join(f"{t} {'—' if v is None else ppm_br(v, 2)}" for t, v in valores.items())
+
+
+def _visao_defeitos(projeto: Mapping[str, Any], dias: list[DiaDefeitos], dados) -> None:
+    feitos = [d for d in dias if d.realizado and d.dia is not None]
+    sem_producao = [d for d in dias if d.situacao == SEM_PRODUCAO]
+    if sem_producao:
+        datas = ", ".join(f"{d.data:%d/%m}" for d in sem_producao[:8])
+        st.warning(f"⚠️ {len(sem_producao)} dia(s) com defeitos no FTQ e sem produção real "
+                   f"lançada ({datas}{' …' if len(sem_producao) > 8 else ''}).")
+    if feitos and feitos[-1].situacao == NAO_ATENDE:
+        ultimo = feitos[-1]
+        st.error(f"🔴 Curva da qualidade não atendida em {ultimo.data:%d/%m/%Y} (dia {ultimo.dia}): "
+                 f"{ultimo.defeitos} defeito(s) para {ppm_br(ultimo.permitidos, 2)} permitido(s). "
+                 "Pela EAEW_0-3_CS_POR_00-51, a curva de arranque da engenharia não deve avançar.")
+    ref = _referencia(dias)
+    atendidos = sum(d.situacao == ATENDE for d in feitos)
+    itens = []
+    if ref is not None:
+        quando = "hoje" if ref.data == date.today() else f"em {ref.data:%d/%m}"
+        itens.append({"icone": "🎯", "rotulo": f"Permitidos {quando}",
+                      "valor": ppm_br(ref.permitidos, 2),
+                      "contexto": f"dia {ref.dia} · " + _turnos_br(ref.permitidos_turno)})
+        if ref.realizado:
+            itens.append({"icone": "🔎", "rotulo": f"Ocorridos {quando}", "valor": ref.defeitos,
+                          "tom": "bom" if ref.situacao == ATENDE else "alerta",
+                          "contexto": f"em {ref.pecas_reais:,} peça(s)".replace(",", ".")})
+    if feitos:
+        itens.append({"icone": "🚦", "rotulo": "Dias dentro da meta",
+                      "valor": f"{atendidos} de {len(feitos)}",
+                      "progresso": atendidos / len(feitos),
+                      "tom": "bom" if atendidos == len(feitos) else "alerta",
+                      "contexto": "todos atendidos" if atendidos == len(feitos)
+                      else f"{len(feitos) - atendidos} dia(s) acima do permitido"})
+        permitido_total = sum((d.permitidos for d in feitos), Decimal(0))
+        itens.append({"icone": "🧮", "rotulo": "Defeitos no arranque",
+                      "valor": sum(d.defeitos for d in feitos),
+                      "contexto": f"para {ppm_br(permitido_total, 2)} permitidos até aqui"})
+    else:
+        previstos = [d for d in dias if d.permitidos is not None]
+        itens.append({"icone": "🗓️", "rotulo": "Dias previstos", "valor": len(previstos),
+                      "contexto": "ainda sem produção real lançada"})
+    kpis(itens)
+    st.plotly_chart(figura_defeitos(dias, projeto["nome"]), width="stretch",
+                    config=CONFIG_PLOTLY, key=f"arr_fig_def_{projeto['id']}")
+    turnos = sorted({t for d in dias for t in d.permitidos_turno})
+    with st.expander("🚦 Defeitos permitidos e farol dia a dia", expanded=True):
+        tabela = {
+            "Data": [f"{d.data:%d/%m/%Y}" for d in dias],
+            "Dia": ["—" if d.dia is None else str(d.dia) for d in dias],
+            "Peças": [f"{d.pecas_reais:,}".replace(",", ".") if d.realizado
+                      else ("—" if d.planejado is None else f"{fator_br(d.planejado)} (plan.)")
+                      for d in dias],
+        }
+        for turno in turnos:
+            tabela[f"Permitidos {turno}"] = [
+                "—" if d.permitidos_turno.get(turno) is None
+                else ppm_br(d.permitidos_turno[turno], 2) for d in dias]
+        tabela["Permitidos no dia"] = ["—" if d.permitidos is None else ppm_br(d.permitidos, 2)
+                                       for d in dias]
+        tabela["Defeitos"] = [d.defeitos if d.realizado or d.defeitos else "—" for d in dias]
+        tabela["Situação"] = [_SITUACOES[d.situacao] for d in dias]
+        tabela["Defeitos"] = [str(v) for v in tabela["Defeitos"]]
+        st.dataframe(tabela, hide_index=True, width="stretch",
+                     height=min(38 + 35 * len(dias), 420),
+                     column_config={"Dia": st.column_config.TextColumn(width=45),
+                                    "Defeitos": st.column_config.TextColumn(width=70),
+                                    "Situação": st.column_config.TextColumn(width=175)})
+        st.caption("Permitidos = meta do dia (PPM) × peças ÷ 1.000.000, por turno. Dias já "
+                   "produzidos usam as peças reais; os próximos, a produção planejada do "
+                   "relatório da engenharia. O farol compara o valor exato (sem arredondar): "
+                   "33,53 permitidos aceitam até 33 defeitos.")
+    if (dados or {}).get("locais"):
+        st.caption("Defeitos por local de detecção: " + " · ".join(
+            f"{local} {total}" for local, total in
+            sorted(dados["locais"].items(), key=lambda i: -i[1])))
 
 
 def _resumo_real(teorica: CurvaTeorica, real: list[DiaReal], dados) -> None:
@@ -415,6 +558,9 @@ def _importar(usuario: Mapping[str, Any], projeto: Mapping[str, Any], dados) -> 
             partes.append(f"{plano.sem_valor} dia(s) ainda sem produção real no relatório")
         if plano.antes_do_inicio:
             partes.append(f"{plano.antes_do_inicio} antes do início do projeto (ignorados)")
+        if plano.planejado_mudou:
+            partes.append(f"{plano.planejado_mudou} dia(s) de produção planejada novos ou "
+                          "alterados")
         st.caption(f"{turno} turno: " + " · ".join(partes) + ".")
         if plano.alterados:
             st.dataframe(
@@ -423,7 +569,7 @@ def _importar(usuario: Mapping[str, Any], projeto: Mapping[str, Any], dados) -> 
                  "Relatório": [novo for _, _, novo, _ in plano.alterados]},
                 hide_index=True, width=420)
         if st.button("Gravar produção", type="primary", key=f"arr_up_btn_{projeto['id']}",
-                     disabled=not plano.novos and not plano.alterados):
+                     disabled=not plano.tem_mudanca):
             _executar(lambda: gravar_producao(plano, email),
                       f"Produção do {turno} turno gravada ({arquivo.name}).",
                       "Não foi possível gravar a produção")
@@ -436,8 +582,16 @@ def _ftq_plan(projeto: Mapping[str, Any], plano, dados, arquivo: str) -> None:
     if not plano.planejado:
         st.caption('O relatório não tem a coluna "Planned production"; sem ela não há FTQ Plan.')
         return
-    linhas = ftq_plan(teorica_de(projeto), projeto["data_inicio"],
-                      (dados or {}).get("pecas") or {}, plano.planejado)
+    teorica, dados = teorica_de(projeto), dados or {}
+    # numeração única dos dias da curva: todos os turnos, com este arquivo no lugar
+    # do planejado já gravado para o turno dele
+    planejado = {d: dict(t) for d, t in (dados.get("planejado") or {}).items()}
+    for data, valor in plano.planejado.items():
+        planejado.setdefault(data, {})[plano.turno] = valor
+    dias = {d.data: d.dia for d in plano_diario(
+        teorica, projeto["data_inicio"], dados.get("pecas_turno") or {}, planejado, {})}
+    linhas = ftq_plan(teorica, projeto["data_inicio"], dados.get("pecas") or {},
+                      plano.planejado, dias)
     invalidos = sum(item.planejado is None for item in linhas)
     st.dataframe(
         {"Data": [f"{i.data:%d/%m/%Y}" for i in linhas],

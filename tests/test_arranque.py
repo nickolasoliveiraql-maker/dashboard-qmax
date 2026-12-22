@@ -249,6 +249,17 @@ class ArranqueTests(unittest.TestCase):
             campos = [linha.campo for linha in conexao.execute(
                 auditoria.select().where(auditoria.c.entidade_id == f"ARR-{projeto_id}"))]
         self.assertIn(f"Produção {d1:%d/%m/%Y} 2º turno", campos)
+        # produção planejada (coluna G) gravada por turno, a partir do início
+        planejado = carregar_curva_real(projeto_id, LEITOR)["planejado"]
+        self.assertEqual(planejado[d1], {"1º": Decimal("93.15"), "2º": Decimal("93.15")})
+        self.assertNotIn(antes, planejado)
+        # mudar só o planejado também conta como mudança
+        replano = planejar_producao(projeto_id, relatorio([(d1, 200), (d2, 0)],
+                                                          extra={"G6": "#REF!"}),
+                                    "x.xlsm", "2º", QUALIDADE)
+        self.assertEqual((replano.alterados, replano.planejado_mudou), ([], 1))
+        self.assertEqual(gravar_producao(replano, QUALIDADE), 0)
+        self.assertIsNone(carregar_curva_real(projeto_id, LEITOR)["planejado"][d1]["2º"])
 
     def test_manual_entry_rules(self):
         projeto_id = self._projeto_hoje()
@@ -306,11 +317,18 @@ class ArranqueTests(unittest.TestCase):
         self.assertFalse(app.exception, app.exception)
         self.assertIn("lançada", app.success[0].value)
         textos = " ".join(m.value for m in app.markdown)
-        self.assertIn("Dias com produção", textos)
-        self.assertEqual(len(app.dataframe), 2)  # farol + metas
+        self.assertIn("Dias dentro da meta", textos)
+        self.assertEqual(len(app.dataframe), 2)  # farol em defeitos + metas
         farol = app.dataframe[0].value
         self.assertEqual(list(farol["Situação"]), ["🟢 Atende"])
-        self.assertEqual(list(farol["Meta (PPM)"]), ["360.000,00"])
+        # 360 000 PPM × 400 peças ÷ 10⁶ = 144 defeitos permitidos
+        self.assertEqual(list(farol["Permitidos no dia"]), ["144,00"])
+        self.assertEqual(list(farol["Permitidos 1º"]), ["144,00"])
+        # a visão em PPM continua disponível
+        app.segmented_control(key=f"arr_modo_{projeto_id}").set_value("📈 PPM").run()
+        self.assertFalse(app.exception, app.exception)
+        self.assertEqual(list(app.dataframe[0].value["Meta (PPM)"]), ["360.000,00"])
+        self.assertIn("Dias com produção", " ".join(m.value for m in app.markdown))
 
     def test_ftq_plan_section(self):
         def tela(projeto):
@@ -338,7 +356,8 @@ class ArranqueTests(unittest.TestCase):
         projeto_id = self._projeto_hoje()
         lancar_producao(projeto_id, INICIO, "1º", 1, QUALIDADE)
         with patch("core.arranque.carregar_curva_real", return_value={
-                "pecas": {INICIO: 1}, "defeitos": {INICIO: 1}, "locais": {"GATE": 1},
+                "pecas": {INICIO: 1}, "pecas_turno": {INICIO: {"1º": 1}}, "planejado": {},
+                "defeitos": {INICIO: 1}, "locais": {"GATE": 1},
                 "virada": time(5, 30), "producao": pd.DataFrame(
                     columns=["Data", "Turno", "Peças", "Origem", "Arquivo"])}):
             app = self._app(LEITOR, "LEITOR")
