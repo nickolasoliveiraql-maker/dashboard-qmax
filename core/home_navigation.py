@@ -43,9 +43,9 @@ PAINEIS = [
     ),
 ]
 
-# Painéis de Excel substituídos pelos Cartões Q-MAX (Painel e Metas). Saíram do
-# menu, mas o código segue em app.py; quem tiver um destino antigo na sessão cai
-# na tela atual. Para reativar um deles: tirar daqui e recolocar em PAINEIS.
+# Destinos antigos que ainda podem estar na sessão de alguém: levam à tela que
+# os substituiu. Os painéis de Excel da qualidade foram retirados (ciclo K2);
+# os uploads antigos continuam guardados em ``qmax_historicos``.
 REDIRECIONAMENTOS = {
     "Ações da Qualidade": "Cartões Q-MAX",
     "Dashboard Operacional": "Cartões Q-MAX",

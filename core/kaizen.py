@@ -295,16 +295,20 @@ def _tela_lista(usuario: Mapping[str, Any], dados: Mapping[str, Any]) -> None:
     # A chave muda com as linhas exibidas: a seleção nunca passa para outro Kaizen.
     linhas_chave = ",".join(f"{n}{e}" for n, e in zip(lista["Nº"], lista["Etapa"]))
     assinatura = hashlib.sha1(linhas_chave.encode()).hexdigest()[:12]
-    data = st.column_config.DateColumn(format="DD/MM/YYYY")
+    data = st.column_config.TextColumn(width=100)
     evento = st.dataframe(
         lista[["Nº", "Etapa", "Concluído em", "Pessoa", "Título", "Área", "Ideia em"]]
-        .assign(Etapa=lista["Etapa"].map(_ROTULOS)),
+        .assign(Etapa=lista["Etapa"].map(_ROTULOS),
+                # Texto: célula vazia apareceria como "None" no Streamlit.
+                **{c: lista[c].map(lambda d: d.strftime("%d/%m/%Y") if pd.notna(d) else "—")
+                   for c in ("Concluído em", "Ideia em")}),
         hide_index=True, width="stretch", on_select="rerun", selection_mode="single-row",
         key=f"kz_tabela_{assinatura}",
         column_config={"Nº": st.column_config.NumberColumn(width=50),
                        "Pessoa": st.column_config.TextColumn(width="medium"),
                        "Título": st.column_config.TextColumn(width=260),
-                       "Ideia em": data, "Concluído em": data},
+                       "Ideia em": data, "Concluído em": data,
+                       "Área": st.column_config.TextColumn(width="small")},
     )
     linhas = evento.selection.rows if evento is not None else []
     if linhas and linhas[0] < len(lista):
