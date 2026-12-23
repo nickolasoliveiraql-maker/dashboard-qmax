@@ -26,6 +26,9 @@ from core.ui_feedback import confirmar_acao_sensivel, exibir_erro_operacao
 from core.ui_kit import (
     AQUA,
     AZUL,
+    COR_ATENCAO,
+    COR_BOM,
+    COR_NEUTRO,
     CONFIG_PLOTLY,
     LARANJA,
     SUPERFICIE,
@@ -33,8 +36,11 @@ from core.ui_kit import (
     area_secao,
     barra_abas,
     estilizar_figura,
+    icone_html,
     kpis,
+    material,
     recarregar,
+    rotulo_material,
 )
 from database.cnq_import import (
     PERMISSAO_IMPORTAR,
@@ -87,8 +93,9 @@ NOMES_TIPO = {
 CORES_TIPO = {TIPO_CONTENCAO: AZUL, TIPO_CHARGEBACK: LARANJA, TIPO_GARANTIA: AQUA}
 PROPRIO_CLIENTE = 0  # opção "débito do cliente" na lista de empresas
 
-FILTRO_ATIVOS, FILTRO_REVISAR, FILTRO_CANCELADOS = "Ativos", "⚠ A revisar", "✖ Cancelados"
-DPE_ABERTAS, DPE_CONCLUIDAS = "Em andamento", "✔ Concluídas"
+FILTRO_ATIVOS, FILTRO_REVISAR, FILTRO_CANCELADOS = "Ativos", "A revisar", "Cancelados"
+DPE_ABERTAS, DPE_CONCLUIDAS = "Em andamento", "Concluídas"
+_COR_SITUACAO = {"Lançado": COR_BOM, "A revisar": COR_ATENCAO, "Cancelado": COR_NEUTRO}
 
 _ERROS = (SQLAlchemyError, ValueError, PermissionError)
 _MENSAGEM, _CONTADOR_NOVO = "cnq_mensagem", "cnq_novo_numero"
@@ -178,8 +185,8 @@ def tabela_lancamentos(linhas: Iterable[Mapping[str, Any]]) -> pd.DataFrame:
         "Contrato": "SIM" if x["contrato"] else "NÃO",
         "DPE": ("—" if not x["terceiro_id"] else "Encerrada" if x["dpe_encerrada"]
                 else f"{len(x['etapas'])} de {len(ETAPAS_DPE)}"),
-        "Situação": ("✖ Cancelado" if not x["ativo"]
-                     else "⚠ A revisar" if x["pendencia"] else "✔ Lançado"),
+        "Situação": ("Cancelado" if not x["ativo"]
+                     else "A revisar" if x["pendencia"] else "Lançado"),
     } for x in linhas], columns=colunas)
 
 
@@ -305,7 +312,11 @@ def _selecionada(linhas: list, tabela: pd.DataFrame, chave: str, config: dict) -
     """Tabela com seleção de uma linha. A chave muda com as linhas exibidas:
     a seleção nunca "escorrega" para outro lançamento ao trocar o filtro."""
     assinatura = hashlib.sha1(",".join(str(x["id"]) for x in linhas).encode()).hexdigest()[:12]
-    evento = st.dataframe(_com_centavos(tabela, "Valor"), hide_index=True, width="stretch", on_select="rerun",
+    estilo = _com_centavos(tabela, "Valor")
+    if "Situação" in tabela.columns:
+        estilo = estilo.map(lambda v: (f"color: {_COR_SITUACAO[v]}; font-weight: 600"
+                                       if v in _COR_SITUACAO else ""), subset=["Situação"])
+    evento = st.dataframe(estilo, hide_index=True, width="stretch", on_select="rerun",
                           selection_mode="single-row", key=f"{chave}_{assinatura}",
                           column_config=config)
     escolhidas = evento.selection.rows if evento is not None else []
@@ -384,7 +395,7 @@ def _tela_visao(linhas: list[Mapping[str, Any]], pode_editar: bool) -> None:
     _indicadores(recorte, [x for x in recorte if x["proxima_etapa"]], hoje)
     revisar = sum(bool(x["pendencia"]) for x in recorte)
     if revisar:
-        st.caption(f"⚠ {revisar} lançamento(s) a revisar; os valores já estão no total. "
+        st.caption(f":material/warning: {revisar} lançamento(s) a revisar; os valores já estão no total. "
                    f"Veja na aba “{SECAO_LANCAMENTOS}”.")
     st.plotly_chart(figura_mensal(recorte, ano), width="stretch", config=CONFIG_PLOTLY,
                     key="cnq_fig_mes")
@@ -517,10 +528,10 @@ def _detalhe(linha: Mapping[str, Any], opcoes: Mapping[str, Any], email: str) ->
     numero = linha["id"]
     with st.container(border=True):
         st.markdown(f"#### Custo nº {numero} · {reais(linha['valor'])}")
-        rotulos = ["✏️ Editar", "✖ Cancelar"]
+        rotulos = ["✏️ Editar", "✖ Cancelar"]  # identidade; o ícone vem de rotulo_material
         if linha["pendencia"]:
             rotulos.insert(0, "⚠ Revisar")
-        abas = dict(zip(rotulos, st.tabs(rotulos)))
+        abas = dict(zip(rotulos, st.tabs([rotulo_material(r) for r in rotulos])))
         if linha["pendencia"]:
             with abas["⚠ Revisar"]:
                 st.warning("O que conferir:")
@@ -560,7 +571,7 @@ def _tela_lancamentos(
 ) -> None:
     email, nome = usuario["email"], usuario.get("nome") or usuario["email"]
     if opcoes is not None:
-        with st.expander("➕ Novo lançamento", expanded=not linhas):
+        with st.expander("Novo lançamento", expanded=not linhas, icon=material("add_circle")):
             _novo_lancamento(opcoes, email)
     if not linhas:
         st.info("Ainda não há custos lançados.")
@@ -587,7 +598,8 @@ def _tela_lancamentos(
         "Descrição": st.column_config.TextColumn(width="medium")})
     st.caption(f"{len(visiveis)} lançamento(s) · {reais(sum(x['valor'] for x in visiveis))}")
     if escolhida is None:
-        st.caption("👆 Clique na caixa à esquerda de uma linha para abrir o lançamento.")
+        st.caption(":material/touch_app: Clique na caixa à esquerda de uma linha para abrir o "
+                   "lançamento.")
     elif not escolhida["ativo"]:
         st.info("Cancelado. Motivo registrado:")
         st.text(escolhida["motivo_cancelamento"] or "—")
@@ -602,14 +614,14 @@ def _tela_lancamentos(
                 st.text(escolhida["observacao"])
     c1, c2, _ = st.columns([1, 1.3, 1.7])
     c1.download_button(
-        "⬇️ Exportar lista (CSV)",
+        "Exportar lista (CSV)",
         tabela_exportacao(visiveis).to_csv(index=False, sep=";").encode("utf-8-sig"),
         file_name=f"custos_nao_qualidade_{ano}.csv", mime="text/csv", key="cnq_exportar",
-        width="stretch")
+        width="stretch", icon=material("download"))
     ativos = [x for x in reversed(visiveis) if x["ativo"]]
     if ativos:
         c2.download_button(
-            "⬇️ Formulário em Excel", gerar_formulario(ativos, nome),
+            "Formulário em Excel", gerar_formulario(ativos, nome), icon=material("download"),
             file_name=f"Custos da não Qualidade Cliente {ano}.xlsx", key="cnq_formulario",
             mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
             width="stretch", help="Formulário Regime de Competência: as linhas da lista acima, "
@@ -641,14 +653,14 @@ def _passos_html(linha: Mapping[str, Any]) -> str:
     for numero, nome in enumerate(ETAPAS_DPE, 1):
         feita = linha["etapas"].get(numero)
         if feita:
-            marca, cor = "✔", "#6fd37f"
+            marca, cor = icone_html("check_circle"), COR_BOM
             detalhe = f"{feita['data']:%d/%m/%Y} · {escape(feita['responsavel'])}"
         elif numero == linha["proxima_etapa"]:
-            marca, cor, detalhe = "➜", "#e99a2b", "próxima etapa"
+            marca, cor, detalhe = icone_html("arrow_forward"), "#e99a2b", "próxima etapa"
         elif linha["dpe_encerrada"]:
-            marca, cor, detalhe = "–", TINTA_2, "concluída antes do sistema, sem data"
+            marca, cor, detalhe = icone_html("remove"), TINTA_2, "concluída antes do sistema, sem data"
         else:
-            marca, cor, detalhe = "○", TINTA_2, ""
+            marca, cor, detalhe = icone_html("radio_button_unchecked"), TINTA_2, ""
         itens.append(f"<div style='margin:3px 0'><span style='color:{cor};font-weight:700;"
                      f"display:inline-block;width:22px'>{marca}</span>{numero}. {escape(nome)}"
                      f"<span style='color:{TINTA_2};font-size:13px'> &nbsp;{detalhe}</span></div>")
@@ -783,12 +795,12 @@ def _tela_dpe(
         "Descrição": st.column_config.TextColumn(width="medium"),
         "Aguardando": st.column_config.TextColumn(width="medium")})
     if escolhida is None:
-        st.caption("👆 Clique na caixa à esquerda de uma linha para ver as etapas"
+        st.caption(":material/touch_app: Clique na caixa à esquerda de uma linha para ver as etapas"
                    + (" e registrar a próxima." if pode_editar else "."))
     else:
         _detalhe_dpe(escolhida, usuario, pode_editar)
     if pode_editar and abertas:
-        with st.expander("🗃️ Encerrar DPEs concluídas antes do sistema"):
+        with st.expander("Encerrar DPEs concluídas antes do sistema", icon=material("archive")):
             _encerrar_antigas(abertas, usuario["email"])
 
 
