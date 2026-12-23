@@ -14,7 +14,7 @@ from core.master_data_management import PAINEL_CADASTROS, render_cadastros_mestr
 from core.qualidade_cartoes import PAINEL_CARTOES, render_cartoes
 from core.ftq import PAINEL_FTQ, render_ftq
 from core.custos import PAINEL_CUSTOS, render_custos
-from core.ui_kit import CSS_GLOBAL, css_entrada_painel
+from core.ui_kit import CSS_GLOBAL, css_entrada_painel, sem_emoji
 from core.central_visual import Indicador, render_central
 from core.marca import css_logo_cabecalho
 from core.time_utils import agora_utc, converter_para_horario_local
@@ -24,7 +24,7 @@ from core.home_navigation import (
 )
 from core.observability import medir_tempo
 
-st.set_page_config(page_title="Gestão avançada de indicadores da qualidade", layout="wide", page_icon="🎯")
+st.set_page_config(page_title="Gestão avançada de indicadores da qualidade", layout="wide", page_icon=":material/insights:")
 
 logger = logging.getLogger(__name__)
 
@@ -187,11 +187,12 @@ if tipo_painel == "Home":
     )
     st.stop()
 
-if st.button("⬅️ Voltar à Central de Cards", key="voltar_central_cards"):
+if st.button("Voltar à Central de Cards", key="voltar_central_cards",
+             icon=":material/arrow_back:"):
     st.session_state.painel_ativo = "Home"
     st.rerun()
 titulo_painel = (
-    "✅ Conectados com a qualidade" if tipo_painel == PAINEL_CARTOES else tipo_painel
+    "Conectados com a qualidade" if tipo_painel == PAINEL_CARTOES else sem_emoji(tipo_painel)
 )
 st.markdown(
     f"<div class='header-blue'>{titulo_painel}</div>",

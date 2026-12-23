@@ -168,8 +168,22 @@ ICONES = {
     "⏱": "timer", "📄": "description", "📈": "show_chart", "🧹": "cleaning_services",
     "📥": "upload_file", "🐞": "bug_report", "🔌": "cable", "🔁": "repeat",
     "🎯": "filter_center_focus", "✕": "close", "💡": "lightbulb", "⚡": "bolt",
-    "📋": "assignment", "✅": "check_circle", "⚪": "cancel", "🎓": "school",
+    "📋": "assignment", "✅": "check_circle", "⚪": "radio_button_unchecked", "🎓": "school",
     "⬇": "download", "✓": "check", "🚫": "block", "↩": "undo", "⚠": "warning",
+    "🔴": "error", "🟢": "check_circle", "🟡": "schedule", "🔵": "info", "🟠": "warning",
+    "⚙": "settings", "✏": "edit", "➕": "add_circle", "✔": "check", "✖": "close",
+    "📜": "history", "🧾": "receipt_long", "🗂": "folder_open", "📅": "calendar_month",
+    "🔎": "search", "🚦": "traffic", "📏": "straighten", "🗄": "inventory_2", "🔄": "sync",
+    "👆": "touch_app", "📦": "inventory_2", "💰": "payments", "⏳": "hourglass_top",
+    "📨": "mail", "🗓": "event", "🏭": "factory", "✍": "edit_note", "🏷": "sell",
+    "📝": "edit_note", "➡": "arrow_forward", "✉": "mail", "🔑": "key",
+    "🔔": "notifications", "🔢": "pin", "⏸": "pause", "▶": "play_arrow",
+    "🚀": "rocket_launch", "🔖": "bookmark", "🧮": "calculate", "📉": "trending_down",
+    "📤": "send", "👯": "content_copy", "🔬": "biotech", "📐": "rule", "🧩": "extension",
+    "📌": "push_pin", "←": "arrow_back", "⬅": "arrow_back", "☑": "task_alt",
+    "👍": "thumb_up", "🔺": "arrow_upward", "🚧": "construction", "🗃": "archive",
+    "🏁": "flag", "💭": "lightbulb", "👤": "person", "🔒": "lock", "↔": "swap_horiz",
+    "📂": "folder_open", "💬": "chat",
 }
 
 # Cores de situação (texto colorido nas tabelas; nunca só a cor: a palavra fica).
@@ -180,6 +194,10 @@ COR_BOM = "#3ccf6e"
 COR_NEUTRO = "#9c9c9c"
 COR_INFO = "#5ea8f2"
 
+# Bolinhas de situação viram ícone na cor da situação (cards de KPI).
+_COR_ICONE = {"🔴": COR_CRITICO, "🟢": COR_BOM, "🟡": COR_OBSERVAR, "🔵": COR_INFO,
+              "🟠": COR_ATENCAO, "⚪": COR_NEUTRO}
+
 _EMOJI_INICIAL = re.compile(r"^\s*([^\w\s(\"'«“])\ufe0f?\s*")
 
 
@@ -188,9 +206,32 @@ def material(nome: str) -> str:
     return f":material/{nome}:"
 
 
-def icone_html(nome: str) -> str:
+def icone_html(nome: str, cor: str | None = None) -> str:
     """Ícone dentro de HTML próprio (cards, selos)."""
-    return f"<span class='qmax-ico' aria-hidden='true'>{escape(nome)}</span>"
+    estilo = f" style='color:{escape(cor, quote=True)}'" if cor else ""
+    return f"<span class='qmax-ico'{estilo} aria-hidden='true'>{escape(nome)}</span>"
+
+
+def emoji_inicial(texto: str) -> tuple[str, str] | None:
+    """(emoji, resto) quando o texto começa por um emoji mapeado."""
+    achado = _EMOJI_INICIAL.match(str(texto))
+    if achado and achado.group(1) in ICONES:
+        return achado.group(1), str(texto)[achado.end():]
+    return None
+
+
+def sem_emoji(texto: str) -> str:
+    """Tira o emoji mapeado do começo (células de tabela, opções de lista)."""
+    partes = emoji_inicial(texto)
+    return partes[1] if partes else str(texto)
+
+
+def icone_emoji_html(emoji: str) -> str:
+    """Emoji mapeado → ícone de linha em HTML (bolinhas mantêm a cor)."""
+    emoji = emoji.replace("\ufe0f", "")
+    if emoji in ICONES:
+        return icone_html(ICONES[emoji], _COR_ICONE.get(emoji))
+    return escape(emoji)
 
 
 def rotulo_material(texto: str) -> str:
@@ -246,9 +287,9 @@ def _valor_html(valor: Any) -> str:
 
 
 def _icone_kpi(icone: str) -> str:
-    """``:material/nome:`` vira ícone de linha; outro texto (emoji) fica como está."""
+    """``:material/nome:`` ou emoji mapeado viram ícone de linha."""
     achado = re.fullmatch(r":material/([a-z0-9_]+):", str(icone))
-    return icone_html(achado.group(1)) if achado else str(icone)
+    return icone_html(achado.group(1)) if achado else icone_emoji_html(str(icone).strip())
 
 
 def cartoes_html(itens: Iterable[dict[str, Any]]) -> str:
@@ -278,7 +319,7 @@ def kpis(itens: Iterable[dict[str, Any]]) -> None:
 
 
 def barra_abas(secoes: list[str], chave: str, *, gestao: Iterable[str] = (),
-               icones: bool = False) -> str:
+               icones: bool = True) -> str:
     """Navegação por abas. Clicar de novo na aba ativa não a desmarca; as
     abas em ``gestao`` vão para a direita, depois de um divisor (só quando
     a barra cabe em uma linha; quebrada em duas, o grupo ficaria partido)."""

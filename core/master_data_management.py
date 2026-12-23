@@ -582,7 +582,7 @@ def render_cadastros_mestres(usuario: Mapping[str, Any]) -> None:
 def _render_cadastro(chave: str, usuario: Mapping[str, Any], pode_editar: bool) -> None:
     cadastro = CADASTROS[chave]
     if not pode_editar:
-        st.caption("🔒 Seu perfil permite apenas consulta dos cadastros.")
+        st.caption(":material/lock: Seu perfil permite apenas consulta dos cadastros.")
 
     mensagem = st.session_state.pop("md_mensagem", None)
     if mensagem:
@@ -626,9 +626,9 @@ def _render_cadastro(chave: str, usuario: Mapping[str, Any], pode_editar: bool) 
     if not pode_editar:
         return
 
-    with st.expander("➕ Novo registro"):
+    with st.expander("Novo registro", icon=":material/add_circle:"):
         _formulario_novo(cadastro, usuario)
-    with st.expander("✏️ Editar registro"):
+    with st.expander("Editar registro", icon=":material/edit:"):
         try:
             ativos = listar_registros(chave, usuario["email"])
         except _ERROS_TRATADOS as erro:
@@ -638,7 +638,7 @@ def _render_cadastro(chave: str, usuario: Mapping[str, Any], pode_editar: bool) 
             )
         else:
             _formulario_editar(cadastro, usuario, ativos)
-    with st.expander("🔁 Desativar ou reativar"):
+    with st.expander("Desativar ou reativar", icon=":material/toggle_on:"):
         st.caption(
             "Registros nunca são apagados. Não é possível desativar um registro "
             "usado por outro cadastro ativo."
@@ -653,10 +653,10 @@ def _render_cadastro(chave: str, usuario: Mapping[str, Any], pode_editar: bool) 
         else:
             _situacao(cadastro, usuario, todos)
     if chave == "colaboradores" and tem_permissao(usuario, PERMISSAO_SINCRONIZAR):
-        with st.expander("🔄 Sincronizar com a exportação do RH"):
+        with st.expander("Sincronizar com a exportação do RH", icon=":material/sync:"):
             _sincronizar_colaboradores(usuario)
     if tem_permissao(usuario, PERMISSAO_IMPORTAR):
-        with st.expander("📥 Carga inicial por planilha (somente ADMIN)"):
+        with st.expander("Carga inicial por planilha (somente ADMIN)", icon=":material/upload_file:"):
             _carga_inicial(usuario)
 
 

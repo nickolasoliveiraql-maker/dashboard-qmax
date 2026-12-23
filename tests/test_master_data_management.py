@@ -203,7 +203,7 @@ class TelaCadastrosTests(unittest.TestCase):
         self.assertEqual(app.dataframe[0].value["Part Number"].tolist(), ["PN-1"])
 
     def test_hr_sync_section_only_on_collaborators_for_quality(self):
-        rotulo = "🔄 Sincronizar com a exportação do RH"
+        rotulo = "Sincronizar com a exportação do RH"
         app = self._app(QUALIDADE, "QUALIDADE")
         self.assertNotIn(rotulo, [e.label for e in app.expander])
         self._abrir(app, "colaboradores")
@@ -214,7 +214,7 @@ class TelaCadastrosTests(unittest.TestCase):
         self.assertNotIn(rotulo, [e.label for e in leitor.expander])
 
     def test_initial_load_section_is_admin_only(self):
-        rotulo = "📥 Carga inicial por planilha (somente ADMIN)"
+        rotulo = "Carga inicial por planilha (somente ADMIN)"
         self.assertIn(rotulo, [e.label for e in self._app(ADMIN, "ADMIN").expander])
         self.assertNotIn(
             rotulo, [e.label for e in self._app(QUALIDADE, "QUALIDADE").expander]

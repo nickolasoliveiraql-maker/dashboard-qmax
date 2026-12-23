@@ -41,7 +41,12 @@ class UiKitTests(unittest.TestCase):
         html = cartoes_html([{"icone": ":material/timer:", "rotulo": "T", "valor": 1},
                              {"icone": "🧹", "rotulo": "S", "valor": 2}])
         self.assertIn("<span class='qmax-ico' aria-hidden='true'>timer</span>", html)
-        self.assertIn("🧹", html)  # emoji ainda não migrado continua aparecendo
+        self.assertIn("cleaning_services</span>", html)  # emoji mapeado vira ícone
+        self.assertIn("color:#ff6b6e", cartoes_html([{"icone": "🔴", "rotulo": "V", "valor": 1}]))
+        self.assertIn("🦄", cartoes_html([{"icone": "🦄", "rotulo": "U", "valor": 1}]))
+        from core.ui_kit import sem_emoji
+        self.assertEqual(sem_emoji("🗂️ Cadastros CN"), "Cadastros CN")
+        self.assertEqual(sem_emoji("Sem emoji"), "Sem emoji")
         tabela = pd.DataFrame({"Nível": ["Crítico", "Outro"], "X": ["a b", "c aberta"]})
         estilos = colorir(tabela, {"Nível": {"Crítico": "#f00"},
                                    "X": lambda v: "#0f0" if v.endswith("aberta") else None,
@@ -82,7 +87,7 @@ class CentralTests(unittest.TestCase):
         }
         html = banner_html("maria <b>silva</b>", datetime(2026, 12, 18, 9), indicadores)
         self.assertIn("Bom dia, Maria.", html)
-        self.assertIn("⚠ 18 CNs atrasadas", html)
+        self.assertIn("warning</span> 18 CNs atrasadas", html)
         self.assertNotIn("calibrações vencidas", html)
         self.assertNotIn("<b>", html)
         tudo_ok = banner_html(None, datetime(2026, 12, 18, 15), {})
@@ -94,7 +99,7 @@ class CentralTests(unittest.TestCase):
         html = cartao_html(etapa, Indicador(43, "CNs ativas", 18, "CNs atrasadas"))
         self.assertIn("02 · Tratar", html)
         self.assertIn("--qmax-alvo:43", html)
-        self.assertIn("⚠ 18 CNs atrasadas", html)
+        self.assertIn("warning</span> 18 CNs atrasadas", html)
         self.assertIn("qmax-etapa-alerta ok", cartao_html(etapa, Indicador(5, "x", 0, "y")))
         self.assertIn("—", cartao_html(etapa, Indicador(None, "indisponível")))
         self.assertNotIn("qmax-kpi-valor", cartao_html(ETAPAS[4], None))

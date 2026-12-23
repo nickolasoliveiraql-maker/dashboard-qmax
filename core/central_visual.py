@@ -18,6 +18,7 @@ from typing import Callable
 import streamlit as st
 
 from core.marca import logo_html
+from core.ui_kit import icone_html
 
 
 @dataclass(frozen=True)
@@ -41,21 +42,21 @@ class Indicador:
 
 
 ETAPAS = (
-    Etapa(1, "Detectar", "FTQ — First Time Quality", "🔎", "FTQ",
+    Etapa(1, "Detectar", "FTQ — First Time Quality", "search", "FTQ",
           "Defeitos do teste elétrico: Pareto, engenharia do chicote e surtos."),
-    Etapa(2, "Tratar", "Confiabilidade", "🏭", "Gestão de CN's",
+    Etapa(2, "Tratar", "Confiabilidade", "factory", "Gestão de CN's",
           "CNs, etapas, prazos e capacidade semanal da equipe."),
-    Etapa(3, "Agir", "Conectados com a qualidade", "✅", "Cartões Q-MAX",
+    Etapa(3, "Agir", "Conectados com a qualidade", "task_alt", "Cartões Q-MAX",
           "Cartões Q-MAX: painel, ações, cobranças e metas."),
-    Etapa(4, "Medir", "Calibração", "📏", "Gestão de Calibração",
+    Etapa(4, "Medir", "Calibração", "straighten", "Gestão de Calibração",
           "Equipamentos, vencimentos e análise de certificados."),
-    Etapa(5, "Custear", "Custos da não Qualidade", "💰", "Custos da não Qualidade",
+    Etapa(5, "Custear", "Custos da não Qualidade", "payments", "Custos da não Qualidade",
           "Garantia, chargeback e contenção por cliente, e as etapas da DPE."),
 )
 BASE = (
-    Etapa(0, "Base", "Cadastros Mestres", "🗂️", "Cadastros Mestres",
+    Etapa(0, "Base", "Cadastros Mestres", "folder_open", "Cadastros Mestres",
           "Clientes, projetos, part numbers, linhas, postos, turnos e defeitos."),
-    Etapa(0, "Base", "Administração", "⚙️", "⚙ Administração",
+    Etapa(0, "Base", "Administração", "settings", "⚙ Administração",
           "Usuários, perfis e responsáveis."),
 )
 DESTINO_ADMIN = "⚙ Administração"
@@ -97,7 +98,9 @@ CSS_CENTRAL = """
 .st-key-qmax_etapa_2 { animation-delay: .08s; } .st-key-qmax_etapa_3 { animation-delay: .16s; }
 .st-key-qmax_etapa_4 { animation-delay: .24s; } .st-key-qmax_etapa_5 { animation-delay: .32s; }
 .qmax-etapa-topo { display: flex; align-items: center; gap: 8px; }
-.qmax-etapa-icone { font-size: 1.25rem; line-height: 1; }
+.qmax-etapa-icone { line-height: 1; } .qmax-etapa-icone .qmax-ico { color: #e99a2b; font-size: 22px; }
+.qmax-base-titulo .qmax-ico, .qmax-chip .qmax-ico, .qmax-etapa-alerta .qmax-ico { font-size: 16px; vertical-align: -3px; }
+.qmax-base-titulo .qmax-ico { color: #e99a2b; }
 .qmax-etapa-kicker { color: #e99a2b; font-size: .72rem; font-weight: 800; letter-spacing: .14em;
   text-transform: uppercase; }
 .qmax-etapa-titulo { color: #f7f9fc; font-size: 1.02rem; font-weight: 800; margin-top: 6px;
@@ -204,12 +207,12 @@ def banner_html(nome: str | None, agora: datetime, indicadores: dict[str, Indica
     if itens:
         chips = "".join(
             f"<span class='qmax-chip' title='{escape(etapa, quote=True)}'>"
-            f"⚠ {quantidade} {escape(rotulo)}</span>"
+            f"{icone_html('warning')} {quantidade} {escape(rotulo)}</span>"
             for etapa, quantidade, rotulo in itens
         )
         copy = "Estes pontos pedem atenção hoje:"
     else:
-        chips = "<span class='qmax-chip ok'>✓ Nenhuma pendência crítica agora</span>"
+        chips = "<span class='qmax-chip ok'>" + icone_html("check_circle") + " Nenhuma pendência crítica agora</span>"
         copy = "Tudo em dia nos indicadores acompanhados."
     return (
         "<div class='qmax-bv'><div>"
@@ -224,7 +227,7 @@ def banner_html(nome: str | None, agora: datetime, indicadores: dict[str, Indica
 def cartao_html(etapa: Etapa, indicador: Indicador | None) -> str:
     topo = (
         "<div class='qmax-etapa-topo'>"
-        f"<span class='qmax-etapa-icone'>{etapa.icone}</span>"
+        f"<span class='qmax-etapa-icone'>{icone_html(etapa.icone)}</span>"
         f"<span class='qmax-etapa-kicker'>{etapa.numero:02d} · {escape(etapa.verbo)}</span>"
         "</div>"
         f"<div class='qmax-etapa-titulo'>{escape(etapa.titulo)}</div>"
@@ -241,10 +244,10 @@ def cartao_html(etapa: Etapa, indicador: Indicador | None) -> str:
     alerta = ""
     if indicador.alerta is not None:
         if indicador.alerta > 0:
-            alerta = (f"<div class='qmax-etapa-alerta'>⚠ {int(indicador.alerta)} "
+            alerta = (f"<div class='qmax-etapa-alerta'>{icone_html('warning')} {int(indicador.alerta)} "
                       f"{escape(indicador.rotulo_alerta)}</div>")
         else:
-            alerta = (f"<div class='qmax-etapa-alerta ok'>✓ 0 "
+            alerta = (f"<div class='qmax-etapa-alerta ok'>{icone_html('check_circle')} 0 "
                       f"{escape(indicador.rotulo_alerta)}</div>")
     return (
         topo
@@ -312,7 +315,7 @@ def render_central(
         with coluna, st.container(key=f"qmax_base_{indice}"):
             texto, botao = st.columns([3, 1], vertical_alignment="center")
             texto.markdown(
-                f"<div class='qmax-base-titulo'>{item.icone} {escape(item.titulo)}</div>"
+                f"<div class='qmax-base-titulo'>{icone_html(item.icone)} {escape(item.titulo)}</div>"
                 f"<div class='qmax-base-desc'>{escape(item.descricao)}</div>",
                 unsafe_allow_html=True,
             )
