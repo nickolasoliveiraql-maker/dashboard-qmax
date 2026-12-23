@@ -36,7 +36,6 @@ from core.pagination import (
 from core.auth import PAPEIS_AUDITORIA, tem_permissao
 from core.calibracao_visual import (
     CATEGORIAS_CERTIFICADO,
-    ICONES_CERTIFICADO,
     MESES_FUTUROS,
     MESES_PASSADOS,
     figura_certificados_mes,
@@ -46,7 +45,10 @@ from core.calibracao_visual import (
 )
 from core.certificate_analysis import render_analisador, render_criterios
 from core.text_utils import normalizar_codigo
-from core.ui_kit import CONFIG_PLOTLY, area_secao, barra_abas, kpis, numero_br, recarregar
+from core.ui_kit import (
+    COR_BOM, COR_CRITICO, COR_NEUTRO, COR_OBSERVAR, CONFIG_PLOTLY, area_secao, barra_abas,
+    colorir, colorir_coluna, kpis, material, numero_br, recarregar, rotulo_material, sem_emoji,
+)
 from database.calibration_store import (
     carregar_analise_certificado,
     carregar_auditoria_alteracoes,
@@ -530,7 +532,7 @@ def gerar_dashboard_calibracao(dataframe: pd.DataFrame, hoje: date | None = None
          "contexto": "fora da conta de conformidade"},
     ])
     if sem_data or duplicados or fabricantes_indefinidos:
-        st.markdown("##### 🧹 Qualidade do cadastro")
+        st.markdown("##### :material/cleaning_services: Qualidade do cadastro")
         kpis([
             {"icone": "📅", "rotulo": "Sem próxima calibração", "valor": sem_data,
              "contexto": "sem data de vencimento", "tom": "atencao" if sem_data else None},
@@ -731,7 +733,12 @@ def _pdf_calibracao(dataframe: pd.DataFrame) -> bytes:
     return buffer.getvalue()
 
 
-CATEGORIAS_ALERTA = ("🔴 Vencidos", "🟡 Próximos 30 dias", "🔵 Próximos 60 dias")
+CATEGORIAS_ALERTA = ("Vencidos", "Próximos 30 dias", "Próximos 60 dias")
+# Status de calibração colorido nas tabelas (o texto continua o mesmo).
+_COR_STATUS_CAL = {"VENCIDO": COR_CRITICO, "A VENCER": COR_OBSERVAR, "NO PRAZO": COR_BOM,
+                   "SEM PRÓXIMA CALIBRAÇÃO": COR_NEUTRO}
+_COR_CERTIFICADO = {"Aprovado": COR_BOM, "Reprovado": COR_CRITICO, "Revisão": COR_OBSERVAR,
+                    "Não analisado": COR_NEUTRO}
 COLUNAS_ALERTA = ("Nº Equipamento", "Descrição", "Setor", "Local de Uso", "Fabricante",
                   "Próxima Calibração", "Dias Restantes")
 
@@ -767,7 +774,7 @@ def gerar_alertas_calibracao(dataframe: pd.DataFrame) -> None:
             return
         tabela = grupo.reindex(columns=COLUNAS_ALERTA)
         st.dataframe(
-            tabela,
+            colorir(tabela, {"Status Calibração": _COR_STATUS_CAL}),
             hide_index=True,
             width="stretch",
             column_config={
@@ -834,7 +841,8 @@ def gerar_relatorio_calibracao(dataframe: pd.DataFrame) -> None:
         contexto_relatorio,
     )
     st.caption(f"Relatório pronto: {len(resultado)} registro(s).")
-    st.dataframe(resultado, hide_index=True, width="stretch")
+    st.dataframe(colorir(resultado, {"Status Calibração": _COR_STATUS_CAL}), hide_index=True,
+                 width="stretch")
     downloads = st.columns(3)
     downloads[0].download_button(
         "Excel",
@@ -1031,7 +1039,8 @@ def _gerar_tela_equipamentos(
     }
     st.caption(f"{len(filtrado)} equipamento(s) encontrado(s).")
     st.dataframe(
-        filtrado.drop(columns=["Código Normalizado"], errors="ignore"),
+        colorir(filtrado.drop(columns=["Código Normalizado"], errors="ignore"),
+                {"Status Calibração": _COR_STATUS_CAL}),
         hide_index=True,
         width="stretch",
     )
@@ -1072,7 +1081,7 @@ def _gerar_tela_equipamentos(
     ].drop(columns=["Código Normalizado"], errors="ignore")
     if tem_permissao(usuario, PERMISSAO_EDITAR):
         _form_editar_equipamento(dataframe, opcoes[escolha], usuario)
-    aba_dados, aba_historico = st.tabs(["Equipamento", "📜 Histórico"])
+    aba_dados, aba_historico = st.tabs(["Equipamento", rotulo_material("📜 Histórico")])
     with aba_dados:
         st.dataframe(
             selecionado.T.rename(columns={selecionado.index[0]: "Valor"}).astype(str),
@@ -1441,7 +1450,7 @@ def _resultados_certificados(usuario: dict[str, Any]) -> None:
         return
     if resumo.empty:
         st.info("Ainda não há certificados analisados."
-                + (f" Envie os PDFs em “{ABA_CERT_ANALISAR}”."
+                + (f" Envie os PDFs em “{sem_emoji(ABA_CERT_ANALISAR)}”."
                    if tem_permissao(usuario, "certificados.analisar") else ""))
         return
     contagem = resumo["Categoria"].value_counts()
@@ -1465,11 +1474,9 @@ def _resultados_certificados(usuario: dict[str, Any]) -> None:
     filtro = st.pills("Resultado", list(CATEGORIAS_CERTIFICADO), selection_mode="multi",
                       key="cal_cert_filtro", label_visibility="collapsed")
     tabela = resumo[resumo["Categoria"].isin(filtro)] if filtro else resumo
-    exibicao = tabela.assign(
-        Resultado=tabela["Categoria"].map(ICONES_CERTIFICADO) + " " + tabela["Resultado"]
-    ).drop(columns=["id", "Categoria"])
+    exibicao = tabela.drop(columns=["id", "Categoria"])
     evento = st.dataframe(
-        exibicao,
+        colorir_coluna(exibicao, "Resultado", tabela["Categoria"].map(_COR_CERTIFICADO)),
         hide_index=True,
         width="stretch",
         on_select="rerun",
@@ -1491,11 +1498,12 @@ def _resultados_certificados(usuario: dict[str, Any]) -> None:
                              "Não foi possível abrir o certificado", erro)
         return
     st.download_button(
-        f"⬇ Baixar {analise['nome_arquivo']}",
+        f"Baixar {analise['nome_arquivo']}",
         analise["conteudo_pdf"],
         file_name=analise["nome_arquivo"],
         mime="application/pdf",
         key="cal_cert_baixar",
+        icon=material("download"),
     )
     with st.expander("Resultado completo da análise"):
         st.json(analise["resultado"])
@@ -1537,7 +1545,7 @@ def _conteudo_calibracao(usuario: dict[str, Any]) -> None:
             _form_novo_equipamento(dataframe, usuario)
         if dataframe.empty:
             st.info("Ainda não há equipamentos cadastrados; importe uma planilha com a aba CAL"
-                    + (" em “📥 Importar”." if SECAO_IMPORTAR in secoes else "."))
+                    + (f" em “{sem_emoji(SECAO_IMPORTAR)}”." if SECAO_IMPORTAR in secoes else "."))
             return
         if secao == SECAO_DASHBOARD:
             gerar_dashboard(dataframe)

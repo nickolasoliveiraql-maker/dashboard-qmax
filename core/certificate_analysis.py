@@ -1173,10 +1173,10 @@ def render_criterios() -> None:
     criterios, avisos = carregados
     st.caption(f"{len(criterios)} equipamento(s) com critério interno de aceitação.")
     if len(criterios) != TOTAL_CRITERIOS_REFERENCIA:
-        st.warning(f"⚠️ A lista contém {len(criterios)} equipamentos; o total de referência "
-                   f"informado é {TOTAL_CRITERIOS_REFERENCIA}.")
+        st.warning(f"A lista contém {len(criterios)} equipamentos; o total de referência "
+                   f"informado é {TOTAL_CRITERIOS_REFERENCIA}.", icon=":material/warning:")
     if avisos:
-        st.warning(f"⚠️ {len(avisos)} critério(s) precisam de atenção.")
+        st.warning(f"{len(avisos)} critério(s) precisam de atenção.", icon=":material/warning:")
         with st.expander("Ver critérios que exigem atenção"):
             for aviso in avisos:
                 st.write(f"- {aviso}")

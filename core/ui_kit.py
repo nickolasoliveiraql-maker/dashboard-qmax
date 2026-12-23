@@ -266,6 +266,14 @@ def colorir(tabela, cores: dict[str, Any]):
     return estilo
 
 
+def colorir_coluna(tabela, coluna: str, cores: Iterable[str | None]):
+    """Styler com ``coluna`` colorida linha a linha (cor vinda de outra coluna)."""
+    cores = list(cores)
+    return tabela.style.apply(
+        lambda _: [f"color: {c}; font-weight: 600" if c else "" for c in cores],
+        subset=[coluna])
+
+
 def _slug(texto: str) -> str:
     return re.sub(r"[^a-z0-9]+", "_", texto.lower()).strip("_") or "x"
 

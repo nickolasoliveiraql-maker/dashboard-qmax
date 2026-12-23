@@ -27,8 +27,6 @@ CORES_CERTIFICADO = {
     "Revisão": STATUS_CORES["A VENCER"],
     "Não analisado": CINZA,
 }
-ICONES_CERTIFICADO = {"Aprovado": "🟢", "Reprovado": "🔴", "Revisão": "🟡",
-                      "Não analisado": "⚪"}
 
 
 def _pct(valor: int, total: int) -> str:
@@ -154,7 +152,7 @@ def figura_certificados_mes(resumo: pd.DataFrame) -> go.Figure:
 
 
 __all__ = [
-    "CATEGORIAS_CERTIFICADO", "ICONES_CERTIFICADO", "categoria_certificado",
+    "CATEGORIAS_CERTIFICADO", "categoria_certificado",
     "figura_certificados_mes", "figura_contagem", "figura_vencimentos", "janela_meses",
     "resumo_certificados",
 ]
