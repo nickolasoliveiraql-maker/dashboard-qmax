@@ -2052,8 +2052,8 @@ class CNManagementTests(unittest.TestCase):
             r"style='--qmax-alvo:(\d+)'", textos))
         self.assertEqual(metricas["Críticas"], "1")
         self.assertEqual(metricas["A vencer"], "1")
-        self.assertIn("🔴 Atraso crítico", textos)
-        self.assertIn("🟠 Prazo próximo", textos)
+        self.assertIn(":red[:material/error:] Atraso crítico", textos)
+        self.assertIn(":orange[:material/warning:] Prazo próximo", textos)
         app.session_state["qmax_abas_pendencias_cns_visao"] = "Toda a equipe"
         app.run()
         self.assertFalse(app.exception, app.exception)

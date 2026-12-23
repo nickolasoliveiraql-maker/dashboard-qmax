@@ -63,8 +63,10 @@ from core.gantt_visual import (
 from core.ui_kit import (
     AZUL,
     CONFIG_PLOTLY,
+    COR_SITUACAO,
     area_secao,
     barra_abas,
+    colorir,
     estilizar_figura,
     kpis,
     numero_br,
@@ -502,18 +504,15 @@ def _gerar_dashboard(dataframe: pd.DataFrame) -> None:
     ])
 
     registros = dataframe.to_dict("records")
-    st.markdown("##### 🎯 Atenção prioritária")
+    st.markdown("##### :material/priority_high: Atenção prioritária")
     acoes = _acoes_prioritarias(dataframe)
     if acoes.empty:
-        st.success("✅ Nenhuma etapa atrasada ou próxima do prazo nos próximos 14 dias.")
+        st.success("Nenhuma etapa atrasada ou próxima do prazo nos próximos 14 dias.",
+                   icon=":material/check_circle:")
     else:
-        exibicao = acoes.head(10).assign(
-            Situação=acoes.head(10)["Situação"].map(
-                {"Atrasada": "🔴 Atrasada", "Prazo próximo": "🟡 Prazo próximo"}
-            ).fillna(acoes.head(10)["Situação"])
-        )
+        exibicao = acoes.head(10)
         st.dataframe(
-            exibicao,
+            colorir(exibicao, {"Situação": COR_SITUACAO}),
             hide_index=True,
             width="stretch",
             column_config={
@@ -544,7 +543,7 @@ def _gerar_dashboard(dataframe: pd.DataFrame) -> None:
         atrasos = pd.DataFrame(etapas_atrasadas)
         if atrasos.empty:
             st.markdown("##### Etapas com mais atrasos")
-            st.success("✅ Nenhuma etapa atrasada.")
+            st.success("Nenhuma etapa atrasada.", icon=":material/check_circle:")
         else:
             st.plotly_chart(
                 _figura_contagem(atrasos, "Etapa", "Etapas com mais atrasos"),
@@ -585,7 +584,7 @@ def _gerar_dashboard(dataframe: pd.DataFrame) -> None:
             realizada = _formatar_data(etapa.get("data_conclusao"))
             if planejada is not None and realizada is not None:
                 aderencias.append(realizada <= planejada)
-    st.markdown("##### ⏱ Prazo e tendência")
+    st.markdown("##### :material/timer: Prazo e tendência")
     media_lead = sum(lead_times) / len(lead_times) if lead_times else None
     media_aderencia = sum(aderencias) / len(aderencias) if aderencias else None
     kpis([
@@ -861,7 +860,7 @@ def _grafico_gantt(tarefas: pd.DataFrame, exibidas: pd.DataFrame, carga: pd.Data
 
 def _tabela_semana_gantt(tarefas: pd.DataFrame, semana: date, hoje: date) -> None:
     abertas = etapas_da_semana(tarefas, semana, hoje)
-    st.markdown(f"##### 📌 {len(abertas)} etapa(s) aberta(s) de {rotulo_semana(semana)}")
+    st.markdown(f"##### :material/push_pin: {len(abertas)} etapa(s) aberta(s) de {rotulo_semana(semana)}")
     if abertas.empty:
         return
     por_etapa = abertas["Etapa"].value_counts().head(3)
@@ -871,11 +870,11 @@ def _tabela_semana_gantt(tarefas: pd.DataFrame, semana: date, hoje: date) -> Non
         + " · Responsáveis com mais etapas: "
         + ", ".join(f"{p} ({n})" for p, n in por_pessoa.items())
     )
-    abertas["Situação na semana"] = abertas["Em atraso"].map({True: "🔴 Em atraso",
-                                                              False: "🔵 No prazo"})
+    abertas["Situação na semana"] = abertas["Em atraso"].map({True: "Em atraso",
+                                                              False: "No prazo"})
     st.dataframe(
-        abertas[["CN", "Etapa", "Situação na semana", "Responsável", "Família", "Prazo",
-                 "Conclusão real"]],
+        colorir(abertas[["CN", "Etapa", "Situação na semana", "Responsável", "Família",
+                         "Prazo", "Conclusão real"]], {"Situação na semana": COR_SITUACAO}),
         width="stretch", hide_index=True, column_config=_DATAS_GANTT,
     )
 
@@ -977,10 +976,7 @@ def _dataframe_exibicao(dataframe: pd.DataFrame) -> pd.DataFrame:
             "Descrição": dataframe["descricao"],
             "Família": dataframe["familia"],
             "Status": dataframe["status"].map(
-                lambda valor: formatar_status(
-                    _normalizar_status_visual(valor),
-                    incluir_icone=True,
-                )
+                lambda valor: formatar_status(_normalizar_status_visual(valor))
             ),
             "Responsável": dataframe["responsavel_email"].map(
                 lambda email: responsaveis.get(email, email)
@@ -1055,7 +1051,7 @@ def _tela_cadastro(
     )
     if not familias:
         st.info(
-            "Cadastre Família e Descrição em ⚙ Administração ou atualize esses "
+            "Cadastre Família e Descrição em Administração ou atualize esses "
             "cadastros pela importação da planilha antes de criar uma CN."
         )
         return
@@ -1457,7 +1453,7 @@ def _tela_acompanhamento(
     st.caption(f"{len(filtrado)} CN(s). Selecione uma linha para abrir os detalhes.")
     nonce = int(st.session_state.get("_tabela_cns_nonce", 0))
     selecao = st.dataframe(
-        exibicao,
+        colorir(exibicao, {"Status": COR_SITUACAO}),
         hide_index=True,
         width="stretch",
         height=min(520, 42 + 38 * min(len(exibicao), 12)),
@@ -1487,7 +1483,8 @@ def _render_detalhe_cn(
 ) -> None:
     mapa_nomes = st.session_state.get("_responsaveis_cns_nomes", {})
     botao_voltar, _ = st.columns([1, 5])
-    if botao_voltar.button("← Voltar à lista", key="voltar_lista_detalhe_cn"):
+    if botao_voltar.button("Voltar à lista", key="voltar_lista_detalhe_cn",
+                                icon=":material/arrow_back:"):
         st.session_state.pop("_cn_detalhe_id", None)
         st.session_state["_tabela_cns_nonce"] = (
             int(st.session_state.get("_tabela_cns_nonce", 0)) + 1
@@ -1574,19 +1571,19 @@ def _render_detalhe_cn(
             prazo = _formatar_data(etapa.get("data_planejada"))
             conclusao = _formatar_data(etapa.get("data_conclusao"))
             if status_etapa == "CONCLUÍDO":
-                icone = "✅"
+                icone = ":green[:material/check_circle:]"
                 rotulo_status = "Concluído"
             elif status_etapa == "ATRASADO":
-                icone = "🔴"
+                icone = ":red[:material/error:]"
                 rotulo_status = "Atrasado"
             elif status_etapa == "PENDENTE":
-                icone = "⚪"
+                icone = ":gray[:material/radio_button_unchecked:]"
                 rotulo_status = "Não iniciado"
             elif prazo is not None and 0 <= (prazo - hoje).days <= 7:
-                icone = "🟡"
+                icone = ":orange[:material/schedule:]"
                 rotulo_status = "Próximo do vencimento"
             else:
-                icone = "🔵"
+                icone = ":blue[:material/pending:]"
                 rotulo_status = "Em andamento"
             st.markdown(f"**{icone} {etapa['etapa']}**")
             st.caption(rotulo_status)
@@ -1627,7 +1624,8 @@ def _render_detalhe_cn(
                     or usuario["perfil"] in PAPEIS_AUDITORIA
                 )
                 if pode_confirmar and st.button(
-                    "☑ Confirmar recebimento",
+                    "Confirmar recebimento",
+                    icon=":material/task_alt:",
                     type="primary",
                     key=f"confirmar_etapa_{registro['id']}_{etapa['id']}",
                     width="stretch",
@@ -1832,7 +1830,7 @@ def _tela_auditoria(
     if not somente_administrador and usuario["perfil"] not in PAPEIS_AUDITORIA:
         st.error("Seu perfil não tem permissão para acessar a Auditoria CN.")
         return
-    st.subheader("📜 Auditoria CN")
+    st.subheader(":material/history: Auditoria CN")
     chave_paginacao = (
         "pagina_auditoria_cn_admin"
         if somente_administrador
@@ -2061,15 +2059,16 @@ def _tela_notificacoes(usuario: dict[str, Any]) -> None:
         with st.container(border=True):
             estado, conteudo, horario, acao = st.columns([1.2, 4, 1.6, 1.2])
             estado.markdown(
-                "**🔵 Não lida**" if not linha["Lida"] else "**✓ Lida**"
+                "**:blue[:material/mark_email_unread:] Não lida**" if not linha["Lida"]
+                else "**:gray[:material/drafts:] Lida**"
             )
-            icone = _ICONES_SEVERIDADE.get(linha.get("Severidade") or "", "🔵")
+            icone = _ICONES_SEVERIDADE.get(linha.get("Severidade") or "", _ICONES_SEVERIDADE["INFO"])
             conteudo.markdown(f"**{icone} {linha['Tipo']} · CN {linha['CN']}**")
             conteudo.write(linha["Notificação"])
             horario.caption(_formatar_data_hora_local(linha["Data/Hora"]))
             if not pd.isna(linha.get("Resolvida em")):
                 horario.caption(
-                    "✔ Resolvida em "
+                    ":material/check: Resolvida em "
                     + _formatar_data_hora_local(linha["Resolvida em"])
                 )
             if not linha["Lida"] and acao.button(
@@ -2548,7 +2547,7 @@ def _tela_registros_administracao(
 
 
 def _tela_saneamento_cadastros(usuario: dict[str, Any]) -> None:
-    st.subheader("🧹 Saneamento de cadastros")
+    st.subheader(":material/cleaning_services: Saneamento de cadastros")
     st.caption(
         "CNs ativas cuja família (programa) ou descrição (produto) não existe "
         "nos Cadastros Mestres. Para corrigir: cadastre o produto em Cadastros "
@@ -2565,7 +2564,8 @@ def _tela_saneamento_cadastros(usuario: dict[str, Any]) -> None:
         )
         return
     if pendentes.empty:
-        st.success("Todas as CNs ativas estão ligadas aos Cadastros Mestres. ✓")
+        st.success("Todas as CNs ativas estão ligadas aos Cadastros Mestres.",
+               icon=":material/check_circle:")
         return
     st.warning(f"{len(pendentes)} CN(s) sem vínculo completo com os cadastros.")
     st.dataframe(pendentes, hide_index=True, width="stretch")
@@ -2686,13 +2686,14 @@ _ORDEM_SITUACAO = {
     SITUACAO_NO_PRAZO: 4,
 }
 _ICONES_SITUACAO = {
-    SITUACAO_CRITICA: "🔴 Crítica",
-    SITUACAO_VENCIDA: "🟠 Vencida",
-    SITUACAO_A_VENCER: "🟡 A vencer",
-    SITUACAO_SEM_PRAZO: "⚪ Sem prazo",
-    SITUACAO_NO_PRAZO: "🟢 No prazo",
+    SITUACAO_CRITICA: "Crítica",
+    SITUACAO_VENCIDA: "Vencida",
+    SITUACAO_A_VENCER: "A vencer",
+    SITUACAO_SEM_PRAZO: "Sem prazo",
+    SITUACAO_NO_PRAZO: "No prazo",
 }
-_ICONES_SEVERIDADE = {"CRÍTICO": "🔴", "ALERTA": "🟠", "AVISO": "🟡", "INFO": "🔵"}
+_ICONES_SEVERIDADE = {"CRÍTICO": ":red[:material/error:]", "ALERTA": ":orange[:material/warning:]",
+                      "AVISO": ":orange[:material/schedule:]", "INFO": ":blue[:material/info:]"}
 
 
 def _pendencias_cns(dataframe: pd.DataFrame, hoje: date) -> pd.DataFrame:
@@ -2767,7 +2768,8 @@ def _tela_minhas_pendencias(usuario: dict[str, Any], dataframe: pd.DataFrame) ->
     )
     urgentes = pendencias[pendencias["Situação"] != SITUACAO_NO_PRAZO]
     if urgentes.empty:
-        st.success("Nenhuma pendência vencida, a vencer ou sem prazo. 👍")
+        st.success("Nenhuma pendência vencida, a vencer ou sem prazo.",
+                   icon=":material/thumb_up:")
     else:
         exibicao = urgentes.drop(columns="_ordem").copy()
         exibicao["Situação"] = exibicao["Situação"].map(_ICONES_SITUACAO)
@@ -2775,7 +2777,8 @@ def _tela_minhas_pendencias(usuario: dict[str, Any], dataframe: pd.DataFrame) ->
             lambda d: "" if pd.isna(d) else (f"{-int(d)} de atraso" if d < 0 else
                                              "vence hoje" if d == 0 else f"faltam {int(d)}")
         )
-        st.dataframe(exibicao, hide_index=True, width="stretch")
+        st.dataframe(colorir(exibicao, {"Situação": COR_SITUACAO}), hide_index=True,
+                     width="stretch")
     if visao == "Toda a equipe" and not pendencias.empty:
         st.markdown("**Por responsável da etapa**")
         resumo = pd.crosstab(

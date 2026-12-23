@@ -194,6 +194,16 @@ COR_BOM = "#3ccf6e"
 COR_NEUTRO = "#9c9c9c"
 COR_INFO = "#5ea8f2"
 
+# Cor de cada rótulo de situação nas tabelas (usado com ``colorir``).
+COR_SITUACAO = {
+    "Atrasada": COR_CRITICO, "Atrasado": COR_CRITICO, "Em atraso": COR_CRITICO,
+    "Crítica": COR_CRITICO, "Vencido": COR_CRITICO, "Vencida": COR_ATENCAO,
+    "Prazo próximo": COR_OBSERVAR, "A vencer": COR_OBSERVAR, "Em andamento": COR_OBSERVAR,
+    "Programado": COR_OBSERVAR, "Pendente": COR_INFO, "No prazo": COR_BOM,
+    "Concluído": COR_BOM, "Implementado": COR_BOM, "Sem prazo": COR_NEUTRO,
+    "Sem próxima calibração": COR_NEUTRO,
+}
+
 # Bolinhas de situação viram ícone na cor da situação (cards de KPI).
 _COR_ICONE = {"🔴": COR_CRITICO, "🟢": COR_BOM, "🟡": COR_OBSERVAR, "🔵": COR_INFO,
               "🟠": COR_ATENCAO, "⚪": COR_NEUTRO}
