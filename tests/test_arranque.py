@@ -320,7 +320,7 @@ class ArranqueTests(unittest.TestCase):
         self.assertIn("Dias dentro da meta", textos)
         self.assertEqual(len(app.dataframe), 2)  # farol em defeitos + metas
         farol = app.dataframe[0].value
-        self.assertEqual(list(farol["Situação"]), ["🟢 Atende"])
+        self.assertEqual(list(farol["Situação"]), ["Atende"])
         # 360 000 PPM × 400 peças ÷ 10⁶ = 144 defeitos permitidos
         self.assertEqual(list(farol["Permitidos no dia"]), ["144,00"])
         self.assertEqual(list(farol["Permitidos 1º"]), ["144,00"])
@@ -362,7 +362,7 @@ class ArranqueTests(unittest.TestCase):
                     columns=["Data", "Turno", "Peças", "Origem", "Arquivo"])}):
             app = self._app(LEITOR, "LEITOR")
         self.assertIn("não deve avançar", app.error[0].value)
-        self.assertEqual(list(app.dataframe[0].value["Situação"]), ["🔴 Acima da meta"])
+        self.assertEqual(list(app.dataframe[0].value["Situação"]), ["Acima da meta"])
         self.assertIn("GATE 1", " ".join(c.value for c in app.caption))
 
     def _app(self, email=QUALIDADE, perfil="QUALIDADE"):
@@ -408,7 +408,7 @@ class ArranqueTests(unittest.TestCase):
         criar_projeto(EXEMPLO, QUALIDADE)
         app = self._app(LEITOR, "LEITOR")
         self.assertEqual([e.label for e in app.expander],
-                         ["📋 Meta de cada dia de produção (40 dias)"])
+                         ["Meta de cada dia de produção (40 dias)"])
         self.assertEqual(len(app.get("plotly_chart")), 1)
         vazio = AppTest.from_function(_tela, args=(LEITOR, "LEITOR"), default_timeout=30)
         with patch("core.arranque.carregar_arranque", return_value=[]):

@@ -14,6 +14,7 @@ import logging
 import re
 from typing import Any, Callable, Mapping
 
+import pandas as pd
 import plotly.graph_objects as go
 import streamlit as st
 from sqlalchemy.exc import SQLAlchemyError
@@ -38,7 +39,10 @@ from core.arranque_calculo import (
 )
 from core.auth import TAMANHO_MINIMO_MOTIVO, tem_permissao
 from core.ui_feedback import exibir_erro_operacao
-from core.ui_kit import AZUL, CINZA, CONFIG_PLOTLY, OURO, estilizar_figura, kpis, recarregar
+from core.ui_kit import (
+    AZUL, CINZA, COR_ATENCAO, COR_BOM, COR_CRITICO, COR_INFO, CONFIG_PLOTLY, OURO, colorir,
+    estilizar_figura, kpis, material, recarregar, rotulo_material,
+)
 from database.arranque_import import TURNOS, planilha_ftq_plan, turno_do_nome
 from database.arranque_store import (
     CONDICOES,
@@ -63,8 +67,10 @@ _ERROS = (SQLAlchemyError, ValueError, PermissionError)
 _MENSAGEM = "arr_mensagem"
 _DIAS = sorted(DIAS_POR_CURVA.values(), reverse=True)
 VERMELHO = "#e5484d"  # status "crítico": só para dia acima da meta, sempre com ícone e texto
-_SITUACOES = {ATENDE: "🟢 Atende", NAO_ATENDE: "🔴 Acima da meta",
-              SEM_PRODUCAO: "⚠️ Defeitos sem produção lançada", PREVISTO: "🗓️ Previsto"}
+_SITUACOES = {ATENDE: "Atende", NAO_ATENDE: "Acima da meta",
+              SEM_PRODUCAO: "Defeitos sem produção lançada", PREVISTO: "Previsto"}
+_COR_SITUACAO = {"Atende": COR_BOM, "Acima da meta": COR_CRITICO,
+                 "Defeitos sem produção lançada": COR_ATENCAO, "Previsto": COR_INFO}
 _MODO_DEFEITOS = "🔢 Defeitos por dia"
 _MODO_PPM = "📈 PPM"
 
@@ -251,7 +257,7 @@ def _formulario(chave: str, base: Mapping[str, Any] | None, pns_ftq: list[str]
 
 
 def _novo(usuario: Mapping[str, Any], pns_ftq: list[str], aberto: bool) -> None:
-    with st.expander("➕ Novo projeto", expanded=aberto):
+    with st.expander("Novo projeto", expanded=aberto, icon=material("add_circle")):
         dados, teorica = _formulario(f"arr_novo_{st.session_state.get('arr_form_n', 0)}",
                                      None, pns_ftq)
         if st.button("Cadastrar projeto", type="primary", key="arr_novo_btn",
@@ -264,7 +270,7 @@ def _novo(usuario: Mapping[str, Any], pns_ftq: list[str], aberto: bool) -> None:
 def _gestao(usuario: Mapping[str, Any], projeto: Mapping[str, Any], pns_ftq: list[str]) -> None:
     email, versao = usuario["email"], f"{projeto['id']}_{st.session_state.get('arr_form_n', 0)}"
     if projeto["ativo"]:
-        with st.expander("✏️ Corrigir projeto"):
+        with st.expander("Corrigir projeto", icon=material("edit")):
             dados, teorica = _formulario(f"arr_ed_{versao}", projeto, pns_ftq)
             motivo = st.text_input("Motivo da correção (obrigatório)", key=f"arr_ed_mot_{versao}")
             if st.button("Salvar correção", key=f"arr_ed_btn_{projeto['id']}",
@@ -272,7 +278,7 @@ def _gestao(usuario: Mapping[str, Any], projeto: Mapping[str, Any], pns_ftq: lis
                 _executar(lambda: atualizar_projeto(projeto["id"], dados, email, motivo=motivo),
                           "Projeto corrigido.", "Não foi possível corrigir o projeto")
     rotulo = "⏸ Encerrar projeto" if projeto["ativo"] else "▶ Reabrir projeto"
-    with st.expander(rotulo):
+    with st.expander(rotulo[2:], icon=material("pause" if projeto["ativo"] else "play_arrow")):
         motivo = st.text_input("Motivo (obrigatório)", key=f"arr_sit_mot_{versao}")
         if st.button(rotulo[2:], key=f"arr_sit_btn_{projeto['id']}",
                      disabled=not _motivo_ok(motivo)):
@@ -320,7 +326,7 @@ def _curva(usuario: Mapping[str, Any], projeto: Mapping[str, Any]) -> dict[str, 
     if any(d.permitidos is not None for d in dias):
         modo = st.segmented_control(
             "Ver a curva em", [_MODO_DEFEITOS, _MODO_PPM], default=_MODO_DEFEITOS,
-            key=f"arr_modo_{projeto['id']}",
+            key=f"arr_modo_{projeto['id']}", format_func=rotulo_material,
             help="Defeitos permitidos = meta do dia (PPM) × peças ÷ 1.000.000. O PPM é a "
                  "unidade do documento EAEW_0-3_CS_POR_00-51.") or _MODO_DEFEITOS
     if modo == _MODO_DEFEITOS:
@@ -334,7 +340,8 @@ def _curva(usuario: Mapping[str, Any], projeto: Mapping[str, Any]) -> dict[str, 
         if not dias:
             st.caption("Importe o relatório da engenharia para ver também os defeitos "
                        "permitidos por dia (em quantidade).")
-    with st.expander(f"📋 Meta de cada dia de produção ({teorica.dias} dias)"):
+    with st.expander(f"Meta de cada dia de produção ({teorica.dias} dias)",
+                     icon=material("assignment")):
         st.dataframe(
             {"Dia de produção": list(range(1, teorica.dias + 1)),
              "Meta (PPM)": [ppm_br(v) for v in teorica.valores]},
@@ -398,13 +405,15 @@ def _visao_defeitos(projeto: Mapping[str, Any], dias: list[DiaDefeitos], dados) 
     sem_producao = [d for d in dias if d.situacao == SEM_PRODUCAO]
     if sem_producao:
         datas = ", ".join(f"{d.data:%d/%m}" for d in sem_producao[:8])
-        st.warning(f"⚠️ {len(sem_producao)} dia(s) com defeitos no FTQ e sem produção real "
-                   f"lançada ({datas}{' …' if len(sem_producao) > 8 else ''}).")
+        st.warning(f"{len(sem_producao)} dia(s) com defeitos no FTQ e sem produção real "
+                   f"lançada ({datas}{' …' if len(sem_producao) > 8 else ''}).",
+                   icon=material("warning"))
     if feitos and feitos[-1].situacao == NAO_ATENDE:
         ultimo = feitos[-1]
-        st.error(f"🔴 Curva da qualidade não atendida em {ultimo.data:%d/%m/%Y} (dia {ultimo.dia}): "
+        st.error(f"Curva da qualidade não atendida em {ultimo.data:%d/%m/%Y} (dia {ultimo.dia}): "
                  f"{ultimo.defeitos} defeito(s) para {ppm_br(ultimo.permitidos, 2)} permitido(s). "
-                 "Pela EAEW_0-3_CS_POR_00-51, a curva de arranque da engenharia não deve avançar.")
+                 "Pela EAEW_0-3_CS_POR_00-51, a curva de arranque da engenharia não deve avançar.",
+                 icon=material("error"))
     ref = _referencia(dias)
     atendidos = sum(d.situacao == ATENDE for d in feitos)
     itens = []
@@ -436,7 +445,8 @@ def _visao_defeitos(projeto: Mapping[str, Any], dias: list[DiaDefeitos], dados) 
     st.plotly_chart(figura_defeitos(dias, projeto["nome"]), width="stretch",
                     config=CONFIG_PLOTLY, key=f"arr_fig_def_{projeto['id']}")
     turnos = sorted({t for d in dias for t in d.permitidos_turno})
-    with st.expander("🚦 Defeitos permitidos e farol dia a dia", expanded=True):
+    with st.expander("Defeitos permitidos e farol dia a dia", expanded=True,
+                     icon=material("traffic")):
         tabela = {
             "Data": [f"{d.data:%d/%m/%Y}" for d in dias],
             "Dia": ["—" if d.dia is None else str(d.dia) for d in dias],
@@ -453,7 +463,8 @@ def _visao_defeitos(projeto: Mapping[str, Any], dias: list[DiaDefeitos], dados) 
         tabela["Defeitos"] = [d.defeitos if d.realizado or d.defeitos else "—" for d in dias]
         tabela["Situação"] = [_SITUACOES[d.situacao] for d in dias]
         tabela["Defeitos"] = [str(v) for v in tabela["Defeitos"]]
-        st.dataframe(tabela, hide_index=True, width="stretch",
+        st.dataframe(colorir(pd.DataFrame(tabela), {"Situação": _COR_SITUACAO}),
+                     hide_index=True, width="stretch",
                      height=min(38 + 35 * len(dias), 420),
                      column_config={"Dia": st.column_config.TextColumn(width=45),
                                     "Defeitos": st.column_config.TextColumn(width=70),
@@ -473,19 +484,19 @@ def _resumo_real(teorica: CurvaTeorica, real: list[DiaReal], dados) -> None:
     sem_producao = [d for d in real if d.situacao == SEM_PRODUCAO]
     if sem_producao:
         datas = ", ".join(f"{d.data:%d/%m}" for d in sem_producao[:8])
-        st.warning(f"⚠️ {len(sem_producao)} dia(s) com defeitos no FTQ e sem produção lançada "
+        st.warning(f"{len(sem_producao)} dia(s) com defeitos no FTQ e sem produção lançada "
                    f"({datas}{' …' if len(sem_producao) > 8 else ''}). Importe o relatório "
-                   "da engenharia ou lance a produção desses dias.")
+                   "da engenharia ou lance a produção desses dias.", icon=material("warning"))
     if not produzidos:
         st.info("Ainda sem produção lançada: importe o relatório da engenharia (ou lance à mão) "
                 "para ver o FTQ real contra a curva.")
         return
     ultimo = produzidos[-1]
     if ultimo.situacao == NAO_ATENDE:
-        st.error(f"🔴 Curva da qualidade não atendida no dia {ultimo.dia} "
+        st.error(f"Curva da qualidade não atendida no dia {ultimo.dia} "
                  f"({ultimo.data:%d/%m/%Y}): FTQ de {ppm_br(ultimo.ftq, 2)} PPM para meta de "
                  f"{ppm_br(ultimo.meta, 2)} PPM. Pela EAEW_0-3_CS_POR_00-51, a curva de arranque "
-                 "da engenharia não deve avançar.")
+                 "da engenharia não deve avançar.", icon=material("error"))
     atendidos = sum(d.situacao == ATENDE for d in produzidos)
     defeitos = sum(d.defeitos for d in produzidos)
     pecas = sum(d.pecas for d in produzidos)
@@ -511,16 +522,17 @@ def _resumo_real(teorica: CurvaTeorica, real: list[DiaReal], dados) -> None:
 
 
 def _farol(real: list[DiaReal]) -> None:
-    with st.expander("🚦 Farol dia a dia", expanded=True):
+    with st.expander("Farol dia a dia", expanded=True, icon=material("traffic")):
         linhas = sorted(real, key=lambda d: d.data, reverse=True)
-        st.dataframe(
+        st.dataframe(colorir(pd.DataFrame(
             {"Data": [f"{d.data:%d/%m/%Y}" for d in linhas],
              "Dia": ["—" if d.dia is None else str(d.dia) for d in linhas],
              "Peças": [f"{d.pecas:,}".replace(",", ".") for d in linhas],
              "Defeitos": [d.defeitos for d in linhas],
              "FTQ real (PPM)": ["—" if d.ftq is None else ppm_br(d.ftq, 2) for d in linhas],
              "Meta (PPM)": ["—" if d.meta is None else ppm_br(d.meta, 2) for d in linhas],
-             "Situação": [_SITUACOES[d.situacao] for d in linhas]},
+             "Situação": [_SITUACOES[d.situacao] for d in linhas]}),
+            {"Situação": _COR_SITUACAO}),
             hide_index=True, width="stretch", height=min(38 + 35 * len(linhas), 420),
             column_config={"Dia": st.column_config.TextColumn(width=50),
                            "Defeitos": st.column_config.NumberColumn(width=80)})
@@ -531,7 +543,8 @@ def _farol(real: list[DiaReal]) -> None:
 
 def _importar(usuario: Mapping[str, Any], projeto: Mapping[str, Any], dados) -> None:
     email, n = usuario["email"], st.session_state.get("arr_form_n", 0)
-    with st.expander("📥 Relatório da engenharia (produção real e FTQ Plan)"):
+    with st.expander("Relatório da engenharia (produção real e FTQ Plan)",
+                     icon=material("upload_file")):
         arquivo = st.file_uploader(
             "Relatório de curva da engenharia (.xlsm ou .xlsx)", type=["xlsm", "xlsx"],
             key=f"arr_up_{projeto['id']}_{n}",
@@ -578,7 +591,7 @@ def _importar(usuario: Mapping[str, Any], projeto: Mapping[str, Any], dados) -> 
 
 def _ftq_plan(projeto: Mapping[str, Any], plano, dados, arquivo: str) -> None:
     """FTQ Plan da curva da engenharia (coluna M) para o turno do relatório."""
-    st.markdown(f"**📤 FTQ Plan para a engenharia — coluna M, {plano.turno} turno**")
+    st.markdown(f"**:material/send: FTQ Plan para a engenharia — coluna M, {plano.turno} turno**")
     if not plano.planejado:
         st.caption('O relatório não tem a coluna "Planned production"; sem ela não há FTQ Plan.')
         return
@@ -609,7 +622,8 @@ def _ftq_plan(projeto: Mapping[str, Any], plano, dados, arquivo: str) -> None:
            "ficaram sem FTQ Plan." if invalidos else ""))
     nome = re.sub(r"[^\w\- ]+", "", projeto["nome"]).strip() or "projeto"
     st.download_button(
-        "⬇️ FTQ Plan em Excel", planilha_ftq_plan(linhas, plano.turno, projeto["nome"]),
+        "FTQ Plan em Excel", planilha_ftq_plan(linhas, plano.turno, projeto["nome"]),
+        icon=material("download"),
         file_name=f"FTQ Plan {nome} {plano.turno} turno.xlsx",
         mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
         key=f"arr_plan_down_{projeto['id']}",
@@ -619,7 +633,7 @@ def _ftq_plan(projeto: Mapping[str, Any], plano, dados, arquivo: str) -> None:
 def _manual(usuario: Mapping[str, Any], projeto: Mapping[str, Any], dados) -> None:
     email, n = usuario["email"], st.session_state.get("arr_form_n", 0)
     hoje, inicio = date.today(), projeto["data_inicio"]
-    with st.expander("✍️ Lançar produção à mão"):
+    with st.expander("Lançar produção à mão", icon=material("edit_note")):
         if inicio > hoje:
             st.info(f"O projeto começa em {inicio:%d/%m/%Y}; os lançamentos valem a partir daí.")
             return

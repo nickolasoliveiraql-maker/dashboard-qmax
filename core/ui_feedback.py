@@ -18,18 +18,6 @@ STATUS_CORES = {
     "NO PRAZO": "#36a269",
     "SEM PRÓXIMA CALIBRAÇÃO": "#95a5a6",
 }
-STATUS_ICONES = {
-    "CONCLUÍDO": "🟢",
-    "EM ANDAMENTO": "🟡",
-    "PENDENTE": "🔵",
-    "ATRASADO": "🔴",
-    "IMPLEMENTADO": "🟢",
-    "PROGRAMADO": "🟡",
-    "VENCIDO": "🔴",
-    "A VENCER": "🟡",
-    "NO PRAZO": "🟢",
-    "SEM PRÓXIMA CALIBRAÇÃO": "⚪",
-}
 STATUS_ROTULOS = {
     "CONCLUÍDO": "Concluído",
     "EM ANDAMENTO": "Em andamento",
@@ -57,14 +45,11 @@ def normalizar_status_visual(valor: Any) -> str:
     return _ALIASES_STATUS.get(texto, texto)
 
 
-def formatar_status(valor: Any, incluir_icone: bool = False) -> str:
+def formatar_status(valor: Any) -> str:
     status = normalizar_status_visual(valor)
     if not status:
         return "Não informado"
-    rotulo = STATUS_ROTULOS.get(status, str(valor).strip())
-    if incluir_icone and status in STATUS_ICONES:
-        return f"{STATUS_ICONES[status]} {rotulo}"
-    return rotulo
+    return STATUS_ROTULOS.get(status, str(valor).strip())
 
 
 # Erros cujo texto foi escrito para o usuário (validação de dados e falta de

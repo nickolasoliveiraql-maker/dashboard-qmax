@@ -34,6 +34,7 @@ from core.ui_kit import (
     barra_abas,
     estilizar_figura,
     kpis,
+    material,
     recarregar,
 )
 from database.engine import url_configurada
@@ -343,7 +344,8 @@ def _grade(semana: Mapping[str, Any], celula: tuple[int, int] | None) -> None:
                 on_click=_selecionar, args=((pessoa_id, linha.dia),),
                 help=f"{nome}, {DIAS[linha.dia - 1].lower()}: {linha.atividades} atividade(s)",
             )
-    st.caption("🔴 acima da jornada · 🟡 no limite (90% ou mais) · 🟢 com folga · clique em "
+    st.caption(":red[acima da jornada] · :orange[no limite (90% ou mais)] · :green[com folga] "
+               "· clique em "
                "um dia para ver as atividades. Atividade em dupla conta as horas cheias para "
                "cada pessoa.")
 
@@ -481,7 +483,8 @@ def _tela_semana(usuario: Mapping[str, Any], pode_editar: bool) -> None:
         texto, botao = st.columns([3, 1.3], vertical_alignment="center")
         texto.info("Semana ainda sem atividades. Copie o plano da semana anterior ou "
                    "adicione a primeira atividade.")
-        if botao.button("📋 Copiar semana anterior", key="org_copiar", type="primary",
+        if botao.button("Copiar semana anterior", key="org_copiar", type="primary",
+                        icon=material("content_copy"),
                         width="stretch"):
             _executar(lambda: copiar_semana_anterior(ano, numero, usuario["email"]),
                       lambda n: f"{n} atividade(s) copiada(s) da semana anterior.")
@@ -499,12 +502,12 @@ def _tela_semana(usuario: Mapping[str, Any], pode_editar: bool) -> None:
 
     if pode_editar:
         if pessoas:
-            with st.expander("➕ Nova atividade"):
+            with st.expander("Nova atividade", icon=material("add_circle")):
                 _formulario_nova(semana, pessoas, celula, usuario["email"])
         if semana["atividades"]:
-            with st.expander("✏️ Editar ou cancelar atividade"):
+            with st.expander("Editar ou cancelar atividade", icon=material("edit")):
                 _formulario_editar(semana, pessoas, celula, usuario["email"])
-        with st.expander("📝 Responsável, área e objetivo da semana"):
+        with st.expander("Responsável, área e objetivo da semana", icon=material("edit_note")):
             _formulario_cabecalho(semana, usuario["email"])
 
 
@@ -657,7 +660,7 @@ def _tela_equipe(usuario: Mapping[str, Any]) -> None:
         ]), hide_index=True, width="stretch")
     else:
         st.info("Cadastre a primeira pessoa da equipe.")
-    with st.expander("➕ Nova pessoa", expanded=not equipe):
+    with st.expander("Nova pessoa", expanded=not equipe, icon=material("person_add")):
         with st.form("org_pessoa_nova", clear_on_submit=True):
             c1, c2 = st.columns([1, 3])
             sigla = c1.text_input("Sigla *", max_chars=10, key="org_pessoa_nova_sigla",
@@ -670,7 +673,7 @@ def _tela_equipe(usuario: Mapping[str, Any]) -> None:
                       f"{nome.strip()} entrou na equipe.")
     if not equipe:
         return
-    with st.expander("✏️ Editar jornada, nome ou situação"):
+    with st.expander("Editar jornada, nome ou situação", icon=material("edit")):
         por_id = {p["id"]: p for p in equipe}
         pessoa_id = st.selectbox("Pessoa", list(por_id), key="org_pessoa_sel",
                                  format_func=lambda i: por_id[i]["nome"])
