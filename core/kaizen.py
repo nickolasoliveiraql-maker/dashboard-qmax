@@ -23,11 +23,18 @@ from core.ui_kit import (
     AZUL,
     CONFIG_PLOTLY,
     OURO,
+    COR_BOM,
+    COR_INFO,
+    COR_NEUTRO,
+    COR_OBSERVAR,
     area_secao,
     barra_abas,
+    colorir,
     estilizar_figura,
     kpis,
+    material,
     recarregar,
+    rotulo_material,
 )
 from database.cartoes_store import buscar_observador
 from database.engine import url_configurada
@@ -58,9 +65,11 @@ _ABA_RESULTADO = "🏁 Resultado"
 _ABA_LISTA = "💡 Kaizens"
 _TODOS = "TODOS"
 _ROTULOS = {
-    ETAPA_IDEIA: "💭 Ideia", ETAPA_ANDAMENTO: "🔧 Em andamento",
-    ETAPA_CONCLUIDO: "✅ Concluído", CANCELADO: "✖ Cancelado",
+    ETAPA_IDEIA: "Ideia", ETAPA_ANDAMENTO: "Em andamento",
+    ETAPA_CONCLUIDO: "Concluído", CANCELADO: "Cancelado",
 }
+_COR_ETAPA = {"Ideia": COR_INFO, "Em andamento": COR_OBSERVAR, "Concluído": COR_BOM,
+              "Cancelado": COR_NEUTRO}
 _MENSAGEM = "kz_mensagem"
 
 
@@ -177,7 +186,7 @@ def _tela_resultado(usuario: Mapping[str, Any], dados: Mapping[str, Any]) -> Non
 
 def _gestao(usuario: Mapping[str, Any], ano: int, meta: int, pessoas: pd.DataFrame) -> None:
     email = usuario["email"]
-    with st.expander("👥 Participantes", expanded=pessoas.empty):
+    with st.expander("Participantes", expanded=pessoas.empty, icon=material("groups")):
         try:
             sugestoes = sugestoes_participantes(email)
         except _ERROS as erro:
@@ -211,7 +220,7 @@ def _gestao(usuario: Mapping[str, Any], ano: int, meta: int, pessoas: pd.DataFra
                          disabled=saiu is None or not _motivo_ok(motivo)):
                 _executar(lambda: retirar_participante(saiu, email, motivo=motivo),
                           f"{nomes[saiu]} saiu da lista.", "Não foi possível retirar")
-    with st.expander(f"🎯 Meta por pessoa em {ano}"):
+    with st.expander(f"Meta por pessoa em {ano}", icon=material("flag")):
         c1, c2 = st.columns([1, 2])
         nova = c1.number_input("Kaizens por pessoa no ano", min_value=1, max_value=365, step=1,
                                value=meta, key=f"kz_meta_{ano}")
@@ -228,9 +237,9 @@ def _gestao(usuario: Mapping[str, Any], ano: int, meta: int, pessoas: pd.DataFra
 
 
 def _novo_kaizen(usuario: Mapping[str, Any], pessoas: pd.DataFrame) -> None:
-    with st.expander("➕ Novo Kaizen"):
+    with st.expander("Novo Kaizen", icon=material("add_circle")):
         if pessoas.empty:
-            st.info(f"Inclua os participantes em “{_ABA_RESULTADO}” antes de lançar.")
+            st.info(f"Inclua os participantes em “{_ABA_RESULTADO.split(' ', 1)[1]}” antes de lançar.")
             return
         nomes = dict(zip(pessoas["id"], pessoas["Pessoa"]))
         # O número muda a cada lançamento: o formulário só limpa se deu certo.
@@ -297,11 +306,11 @@ def _tela_lista(usuario: Mapping[str, Any], dados: Mapping[str, Any]) -> None:
     assinatura = hashlib.sha1(linhas_chave.encode()).hexdigest()[:12]
     data = st.column_config.TextColumn(width=100)
     evento = st.dataframe(
-        lista[["Nº", "Etapa", "Concluído em", "Pessoa", "Título", "Área", "Ideia em"]]
+        colorir(lista[["Nº", "Etapa", "Concluído em", "Pessoa", "Título", "Área", "Ideia em"]]
         .assign(Etapa=lista["Etapa"].map(_ROTULOS),
                 # Texto: célula vazia apareceria como "None" no Streamlit.
                 **{c: lista[c].map(lambda d: d.strftime("%d/%m/%Y") if pd.notna(d) else "—")
-                   for c in ("Concluído em", "Ideia em")}),
+                   for c in ("Concluído em", "Ideia em")}), {"Etapa": _COR_ETAPA}),
         hide_index=True, width="stretch", on_select="rerun", selection_mode="single-row",
         key=f"kz_tabela_{assinatura}",
         column_config={"Nº": st.column_config.NumberColumn(width=50),
@@ -314,11 +323,12 @@ def _tela_lista(usuario: Mapping[str, Any], dados: Mapping[str, Any]) -> None:
     if linhas and linhas[0] < len(lista):
         _detalhe(usuario, lista.iloc[linhas[0]].to_dict(), editar)
     else:
-        st.caption("👆 Clique na caixa à esquerda de uma linha para abrir o Kaizen.")
+        st.caption(":material/touch_app: Clique na caixa à esquerda de uma linha para abrir o Kaizen.")
     st.download_button(
-        "⬇️ Exportar lista (CSV)",
+        "Exportar lista (CSV)",
         lista.drop(columns="colaborador_id").to_csv(index=False, sep=";").encode("utf-8-sig"),
         file_name=f"kaizens_{date.today():%Y%m%d}.csv", mime="text/csv", key="kz_exportar",
+        icon=material("download"),
     )
 
 
@@ -343,7 +353,7 @@ def _acoes(email: str, kaizen: Mapping[str, Any]) -> None:
     posicao = ETAPAS.index(atual)
     nomes = (["➡ Avançar"] if posicao < 2 else []) + ["✏️ Corrigir"] \
         + (["↩ Voltar etapa"] if posicao else []) + ["✖ Cancelar"]
-    abas = dict(zip(nomes, st.tabs(nomes)))
+    abas = dict(zip(nomes, st.tabs([rotulo_material(n) for n in nomes])))
     if posicao < 2:
         with abas["➡ Avançar"]:
             c1, c2 = st.columns(2)

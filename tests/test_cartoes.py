@@ -292,7 +292,7 @@ class CartoesTests(unittest.TestCase):
                                        default_timeout=30)
         tratar.run()
         self.assertFalse(tratar.exception, tratar.exception)
-        self.assertIn("✔ Concluir", [t.label for t in tratar.tabs])
+        self.assertIn(":material/check: Concluir", [t.label for t in tratar.tabs])
         tratar.text_area(key="cq_conc_evid_1").input("Foto do posto").run()
         tratar.button(key="cq_conc_btn_1").click().run()
         self.assertFalse(tratar.exception, tratar.exception)

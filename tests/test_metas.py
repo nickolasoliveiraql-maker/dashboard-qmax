@@ -195,7 +195,7 @@ class MetasTests(unittest.TestCase):
         app.run()
         self.assertFalse(app.exception, app.exception)
         self.assertIn("Meta do mês", " ".join(m.value for m in app.markdown))
-        self.assertIn("🎯 Ajustar target", " ".join(e.label for e in app.expander))
+        self.assertIn("Ajustar target", " ".join(e.label for e in app.expander))
         leitor = AppTest.from_function(_tela, args=(LEITOR, "LEITOR"), default_timeout=30)
         leitor.run()
         self.assertFalse(leitor.exception, leitor.exception)

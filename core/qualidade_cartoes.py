@@ -26,7 +26,10 @@ from core.cartoes_visual import (
 )
 from core.kaizen import tela_kaizen
 from core.ui_feedback import confirmar_acao_sensivel, exibir_erro_operacao
-from core.ui_kit import CONFIG_PLOTLY, area_secao, barra_abas, kpis, recarregar
+from core.ui_kit import (
+    COR_ATENCAO, COR_BOM, COR_CRITICO, COR_NEUTRO, COR_OBSERVAR, CONFIG_PLOTLY, area_secao,
+    barra_abas, colorir, kpis, material, recarregar, rotulo_material,
+)
 from database.cartoes_import import (
     PERMISSAO_IMPORTAR,
     executar_importacao,
@@ -69,9 +72,14 @@ logger = logging.getLogger(__name__)
 PAINEL_CARTOES = "Cartões Q-MAX"
 _ERROS = (SQLAlchemyError, ValueError, PermissionError)
 _ICONES_SITUACAO = {
-    "VENCIDA": "🔴 Vencida", "NO PRAZO": "🟢 No prazo", "SEM PRAZO": "⚪ Sem prazo",
-    "CONCLUÍDA": "✔ Concluída", "CANCELADA": "✖ Cancelada",
+    "VENCIDA": "Vencida", "NO PRAZO": "No prazo", "SEM PRAZO": "Sem prazo",
+    "CONCLUÍDA": "Concluída", "CANCELADA": "Cancelada",
 }
+# Situação do cartão: cor na tabela e no título do detalhe (markdown).
+_COR_SITUACAO = {"Vencida": COR_CRITICO, "No prazo": COR_BOM, "Sem prazo": COR_ATENCAO,
+                 "Concluída": COR_BOM, "Cancelada": COR_NEUTRO}
+_COR_MARKDOWN = {"VENCIDA": "red", "NO PRAZO": "green", "SEM PRAZO": "orange",
+                 "CONCLUÍDA": "green", "CANCELADA": "gray"}
 _COLUNAS_TABELA = [
     "Nº", "Situação", "Dias de atraso", "Setor", "Responsável", "Área observada",
     "Não conformidade", "Ação", "Prazo", "Cobranças", "Data", "Observador", "Líder", "Turno",
@@ -79,8 +87,8 @@ _COLUNAS_TABELA = [
 _COLUNAS_BUSCA = ("Observador", "Área observada", "Ação", "Responsável", "Líder")
 SITUACAO_TODAS = "TODAS"
 _FILTROS_SITUACAO = {
-    "VENCIDA": "🔴 Vencidas", "NO PRAZO": "🟢 No prazo", "SEM PRAZO": "⚪ Sem prazo",
-    "CONCLUÍDA": "✔ Concluídas", "CANCELADA": "✖ Canceladas", SITUACAO_TODAS: "Todas",
+    "VENCIDA": "Vencidas", "NO PRAZO": "No prazo", "SEM PRAZO": "Sem prazo",
+    "CONCLUÍDA": "Concluídas", "CANCELADA": "Canceladas", SITUACAO_TODAS: "Todas",
 }
 
 SECAO_PAINEL = "📊 Painel"
@@ -202,8 +210,8 @@ def _tela_painel(usuario: Mapping[str, Any]) -> None:
     ])
     fora = int((todos["Situação"] == "VENCIDA").sum()) - n["vencidos"]
     if fora:
-        st.caption(f"⚠ Há mais {fora} ação(ões) vencida(s) fora deste período; "
-                   f"“{SECAO_ACOES}” mostra todas.")
+        st.caption(f":material/warning: Há mais {fora} ação(ões) vencida(s) fora deste período; "
+                   f"“{SECAO_ACOES.split(' ', 1)[1]}” mostra todas.")
     ativos = tabela[tabela["Situação"].isin(SITUACOES)]
     if not ativos.empty:
         st.plotly_chart(figura_cartoes_mes(ativos), width="stretch", config=CONFIG_PLOTLY,
@@ -264,7 +272,8 @@ def _tela_acoes(usuario: Mapping[str, Any]) -> None:
     # outro cartão depois de concluir um ou trocar o filtro.
     assinatura = hashlib.sha1(",".join(map(str, fila["Nº"])).encode()).hexdigest()[:12]
     evento = st.dataframe(
-        fila[_COLUNAS_TABELA].assign(**{"Situação": fila["Situação"].map(_ICONES_SITUACAO)}),
+        colorir(fila[_COLUNAS_TABELA].assign(
+            **{"Situação": fila["Situação"].map(_ICONES_SITUACAO)}), {"Situação": _COR_SITUACAO}),
         hide_index=True, width="stretch", on_select="rerun", selection_mode="single-row",
         key=f"cq_fila_{assinatura}",
         column_config={
@@ -277,11 +286,12 @@ def _tela_acoes(usuario: Mapping[str, Any]) -> None:
     if linhas and linhas[0] < len(fila):
         _detalhe_cartao(usuario, fila.iloc[linhas[0]].to_dict())
     else:
-        st.caption("👆 Clique na caixa à esquerda de uma linha para abrir o cartão"
+        st.caption(":material/touch_app: Clique na caixa à esquerda de uma linha para abrir o cartão"
                    + (" e tratar a ação." if tem_permissao(usuario, PERMISSAO_EDITAR) else "."))
     st.download_button(
-        "⬇️ Exportar lista (CSV)", fila.to_csv(index=False, sep=";").encode("utf-8-sig"),
+        "Exportar lista (CSV)", fila.to_csv(index=False, sep=";").encode("utf-8-sig"),
         file_name=f"cartoes_qmax_{hoje:%Y%m%d}.csv", mime="text/csv", key="cq_exportar",
+        icon=material("download"),
     )
 
 
@@ -289,7 +299,8 @@ def _detalhe_cartao(usuario: Mapping[str, Any], cartao: Mapping[str, Any]) -> No
     numero = int(cartao["Nº"])
     with st.container(border=True):
         atraso = cartao.get("Dias de atraso")
-        st.markdown(f"#### Cartão nº {numero} · {_ICONES_SITUACAO[cartao['Situação']]}"
+        st.markdown(f"#### Cartão nº {numero} · :{_COR_MARKDOWN[cartao['Situação']]}"
+                    f"[{_ICONES_SITUACAO[cartao['Situação']]}]"
                     + ("" if pd.isna(atraso) else f" há {int(atraso)} dia(s)"))
         esquerda, direita = st.columns(2)
         for coluna, campos in (
@@ -307,9 +318,8 @@ def _detalhe_cartao(usuario: Mapping[str, Any], cartao: Mapping[str, Any]) -> No
 
 def _acoes_cartao(usuario: Mapping[str, Any], cartao: Mapping[str, Any]) -> None:
     numero = int(cartao["Nº"])
-    concluir, cobrar, resposta, prazo, cancelar = st.tabs(
-        ["✔ Concluir", "✉️ Cobrar setor", "💬 Resposta do setor", "📅 Prazo", "✖ Cancelar"]
-    )
+    concluir, cobrar, resposta, prazo, cancelar = st.tabs([rotulo_material(a) for a in (
+        "✔ Concluir", "✉️ Cobrar setor", "💬 Resposta do setor", "📅 Prazo", "✖ Cancelar")])
     email = usuario["email"]
     with concluir:
         quando = st.date_input("Concluído em", value=date.today(), max_value=date.today(),
@@ -513,7 +523,12 @@ def _tela_importar(usuario: Mapping[str, Any]) -> None:
 
 
 def _farol(atingimento: float) -> str:
+    """Bolinha do card de KPI (o kit a troca por ícone na cor do farol)."""
     return "🔴" if atingimento < 0.8 else "🟡" if atingimento < 1 else "🟢"
+
+
+def _cor_farol(atingimento: float) -> str:
+    return COR_CRITICO if atingimento < 0.8 else COR_OBSERVAR if atingimento < 1 else COR_BOM
 
 
 def _tela_metas(usuario: Mapping[str, Any]) -> None:
@@ -575,17 +590,20 @@ def _grupo_metas(grupo: pd.DataFrame) -> None:
     st.plotly_chart(figura_gestores(grupo), width="stretch", config=CONFIG_PLOTLY,
                     key="mt_fig_gestores")
     detalhe = grupo.copy()
-    detalhe["Farol"] = detalhe["Atingimento"].map(_farol)
+    cores = detalhe["Atingimento"].map(_cor_farol)
     detalhe["Atingimento"] = detalhe["Atingimento"].map(lambda v: f"{v:.0%}")
     detalhe["Target"] = detalhe.apply(
-        lambda l: f"{l['Target']:.1f}" + (" ✎" if l["Ajustado"] else ""), axis=1
+        lambda l: f"{l['Target']:.1f}" + (" (aj.)" if l["Ajustado"] else ""), axis=1
     )
-    colunas = ["Farol", "Gestor", "Turno", "Peso", "M.O", "Target calculado",
+    colunas = ["Gestor", "Turno", "Peso", "M.O", "Target calculado",
                "Target", "Realizado", "Pendente", "Atingimento"]
     semanais = [c for c in detalhe.columns if c.startswith(("Target S", "Realizado S"))]
-    st.dataframe(detalhe[colunas + semanais], hide_index=True, width="stretch")
+    estilo = detalhe[colunas + semanais].style.apply(
+        lambda _: [f"color: {c}; font-weight: 600" for c in cores], subset=["Atingimento"])
+    st.dataframe(estilo, hide_index=True, width="stretch")
     st.caption(
-        "✎ = target ajustado manualmente neste mês. Target = meta × (peso × M.O) ÷ soma do "
+        "Atingimento: vermelho abaixo de 80%, amarelo de 80% a 99%, verde a partir de 100%. "
+        "(aj.) = target ajustado manualmente neste mês. Target = meta × (peso × M.O) ÷ soma do "
         "grupo, ou o valor ajustado. M.O = equipe ativa no RH (afastados fora). Semanas pelos "
         "dias úteis."
     )
@@ -631,7 +649,7 @@ def _importar_target(usuario: Mapping[str, Any]) -> None:
 
 def _edicao_metas(usuario, ano, mes, meta, tabela) -> None:
     email = usuario["email"]
-    with st.expander(f"✏️ Meta mensal de {ano}"):
+    with st.expander(f"Meta mensal de {ano}", icon=material("edit")):
         nova = st.number_input("Meta mensal (cartões/mês)", min_value=1, step=1,
                                value=int(meta or 1), key=f"mt_meta_{ano}")
         motivo = st.text_input("Motivo (obrigatório)", key=f"mt_meta_mot_{ano}")
@@ -639,7 +657,7 @@ def _edicao_metas(usuario, ano, mes, meta, tabela) -> None:
             _executar(lambda: definir_meta_mensal(ano, nova, email, motivo=motivo),
                       "Meta salva.", "Não foi possível salvar a meta")
     if not tabela.empty:
-        with st.expander(f"🎯 Ajustar target de {_MESES[mes - 1]}/{ano}"):
+        with st.expander(f"Ajustar target de {_MESES[mes - 1]}/{ano}", icon=material("tune")):
             por_id = {int(l["id"]): l for l in tabela.to_dict("records")}
             alvo = st.selectbox(
                 "Gestor", list(por_id), key="mt_aj_gestor",
@@ -661,9 +679,10 @@ def _edicao_metas(usuario, ano, mes, meta, tabela) -> None:
                 _executar(lambda: ajustar_target(ano, mes, alvo, None, email, motivo=motivo),
                           "Ajuste removido.", "Não foi possível remover o ajuste")
     if tem_permissao(usuario, PERMISSAO_IMPORTAR):
-        with st.expander("📥 Importar gestores e metas da aba Target Gerência (ADMIN)"):
+        with st.expander("Importar gestores e metas da aba Target Gerência (ADMIN)",
+                         icon=material("upload_file")):
             _importar_target(usuario)
-    with st.expander("👥 Gestores da meta"):
+    with st.expander("Gestores da meta", icon=material("groups")):
         try:
             gestores = listar_gestores(email)
         except _ERROS as erro:
