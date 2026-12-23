@@ -37,7 +37,20 @@ from core.ftq_visual import (
     numero_br,
 )
 from core.ui_feedback import confirmar_acao_sensivel, exibir_erro_operacao
-from core.ui_kit import area_secao, barra_abas, recarregar
+from core.ui_kit import (
+    COR_ATENCAO,
+    COR_BOM,
+    COR_CRITICO,
+    COR_INFO,
+    COR_NEUTRO,
+    COR_OBSERVAR,
+    area_secao,
+    barra_abas,
+    colorir,
+    icone_html,
+    material,
+    recarregar,
+)
 from database.ftq_store import (
     PENDENCIA_DEFEITO,
     PENDENCIA_OPERADOR,
@@ -131,11 +144,13 @@ def _aplicar_foco(dados: pd.DataFrame) -> pd.DataFrame:
     campo, valor = foco
     esquerda, direita = st.columns([5, 1], vertical_alignment="center")
     esquerda.markdown(
-        f"<span class='qmax-foco'>🎯 Focado em {_CAMPOS_FOCO[campo]}: "
+        f"<span class='qmax-foco'>{icone_html('filter_center_focus')} "
+        f"Focado em {_CAMPOS_FOCO[campo]}: "
         f"<b>{escape(valor)}</b> — vale para todas as abas</span>",
         unsafe_allow_html=True,
     )
-    if direita.button("✕ Limpar foco", key="ftq_foco_limpar", width="stretch"):
+    if direita.button("Limpar foco", key="ftq_foco_limpar", width="stretch",
+                      icon=material("close")):
         st.session_state.pop("ftq_foco", None)
         st.session_state["ftq_foco_versao"] = st.session_state.get("ftq_foco_versao", 0) + 1
         _recarregar()
@@ -154,17 +169,17 @@ def _kpis(dados: pd.DataFrame) -> None:
     tempos = dados["tempo_deteccao_minutos"].dropna() / 60
     p90 = f"P90 {numero_br(tempos.quantile(0.9))} h · " if not tempos.empty else ""
     st.markdown(cartoes_html([
-        {"icone": "🐞", "rotulo": "Defeitos", "valor": valores["Defeitos"],
+        {"icone": material("bug_report"), "rotulo": "Defeitos", "valor": valores["Defeitos"],
          "contexto": f"{numero_br(len(dados) / dias)} por dia em {dias} dia(s)",
          "dica": "Sem a quantidade produzida não há FTQ % / PPM: os indicadores são contagens."},
-        {"icone": "🔌", "rotulo": "Chicotes com defeito", "valor": valores["Chicotes com defeito"],
+        {"icone": material("cable"), "rotulo": "Chicotes com defeito", "valor": valores["Chicotes com defeito"],
          "contexto": "JITs distintos no período"},
-        {"icone": "🔁", "rotulo": "Defeitos por chicote", "valor": valores["Defeitos por chicote"],
+        {"icone": material("repeat"), "rotulo": "Defeitos por chicote", "valor": valores["Defeitos por chicote"],
          "contexto": "acima de 1 = chicote com mais de um erro"},
-        {"icone": "🧹", "rotulo": "Saneados", "valor": valores["Saneados"],
+        {"icone": material("cleaning_services"), "rotulo": "Saneados", "valor": valores["Saneados"],
          "contexto": f"{len(dados) - completos} registro(s) com pendência",
          "progresso": completos / len(dados) if len(dados) else 0},
-        {"icone": "⏱", "rotulo": "Mediana até detecção", "valor": valores["Mediana até detecção"],
+        {"icone": material("timer"), "rotulo": "Mediana até detecção", "valor": valores["Mediana até detecção"],
          "contexto": f"{p90}{len(tempos) / len(dados):.0%} com horário de montagem"
          if len(dados) else ""},
     ]), unsafe_allow_html=True)
@@ -221,7 +236,7 @@ def _barra_progresso(maximo: int, rotulo: str = "Defeitos", ajuda: str | None = 
 def _painel(dados: pd.DataFrame) -> None:
     total = len(dados)
     _grafico(figura_diaria(tendencia_diaria(dados)), "diario")
-    st.caption("💡 Clique numa barra de defeito, produto, posto ou conector para focar "
+    st.caption(f"{material('lightbulb')} Clique numa barra de defeito, produto, posto ou conector para focar "
                "nela em todas as abas.")
     _grafico(figura_pareto(pareto(dados, "defeito", top=8), "defeito", total,
                            "Pareto de defeitos (top 8)"), "pareto", "defeito", eixo="x")
@@ -274,11 +289,20 @@ _SURTO_CRITICO = 8
 
 def _nivel_surto(ocorrencias: int) -> str:
     if ocorrencias >= _SURTO_CRITICO:
-        return "🔴 Crítico"
-    return "🟠 Atenção" if ocorrencias >= 3 else "🟡 Observar"
+        return "Crítico"
+    return "Atenção" if ocorrencias >= 3 else "Observar"
 
 
-_ROTULO_CONTENCAO = {ABERTA: "🟢 aberta", VENCIDA: "🔴 vencida", CONCLUIDA: "✅ concluída"}
+_COR_NIVEL = {"Crítico": COR_CRITICO, "Atenção": COR_ATENCAO, "Observar": COR_OBSERVAR}
+_COR_MARKDOWN = {"Crítico": "red", "Atenção": "orange", "Observar": "yellow"}
+_ROTULO_CONTENCAO = {ABERTA: "aberta", VENCIDA: "vencida", CONCLUIDA: "concluída",
+                     CANCELADA: "cancelada"}
+_COR_CONTENCAO = {"aberta": COR_BOM, "vencida": COR_CRITICO, "concluída": COR_INFO,
+                  "cancelada": COR_NEUTRO}
+
+
+def _cor_contencao(texto: Any) -> str | None:
+    return _COR_CONTENCAO.get(str(texto).rsplit(" ", 1)[-1])
 
 
 def _surto_da_linha(linha: Mapping[str, Any]) -> dict[str, Any]:
@@ -303,7 +327,8 @@ def _form_contencao(surto: Mapping[str, Any], usuario: Mapping[str, Any]) -> Non
         responsavel = c1.text_input("Responsável", key="ftq_ct_resp")
         prazo = c2.date_input("Prazo", value=date.today() + timedelta(days=1),
                               min_value=date.today(), format="DD/MM/YYYY", key="ftq_ct_prazo")
-        if not st.form_submit_button("⚡ Gerar ação de contenção", type="primary"):
+        if not st.form_submit_button("Gerar ação de contenção", type="primary",
+                                     icon=material("bolt")):
             return
     try:
         numero = criar_contencao(surto, {"acao": acao, "responsavel": responsavel,
@@ -328,24 +353,25 @@ def _detalhe_contencao(contencao: Mapping[str, Any]) -> None:
 def _encerrar_contencoes(tabela: pd.DataFrame, usuario: Mapping[str, Any]) -> None:
     abertas = tabela[tabela["status"] == ABERTA]
     vencidas = int((abertas["situacao"] == VENCIDA).sum())
-    titulo = f"📋 Contenções do FTQ — {len(abertas)} aberta(s)" + (
+    titulo = f"Contenções do FTQ — {len(abertas)} aberta(s)" + (
         f", {vencidas} vencida(s)" if vencidas else "")
-    with st.expander(titulo, expanded=bool(vencidas)):
+    with st.expander(titulo, expanded=bool(vencidas), icon=material("assignment")):
         if tabela.empty:
             st.caption("Nenhuma contenção aberta até agora. Selecione um surto para abrir.")
             return
         so_abertas = st.toggle("Só abertas", value=True, key="ftq_ct_so_abertas")
         vista = abertas if so_abertas else tabela
-        st.dataframe(pd.DataFrame({
+        lista = pd.DataFrame({
             "Nº": "CT-" + vista["id"].astype(str),
-            "Situação": vista["situacao"].map(
-                {**_ROTULO_CONTENCAO, CANCELADA: "⚪ cancelada"}),
+            "Situação": vista["situacao"].map(_ROTULO_CONTENCAO),
             "Surto": pd.to_datetime(vista["dia"]).dt.strftime("%d/%m") + " · " + vista["turno"]
             + " · " + vista["produto"] + " · posto " + vista["posto"],
             "Defeito": vista["defeito"], "Ação": vista["acao"],
             "Responsável": vista["responsavel"],
             "Prazo": pd.to_datetime(vista["prazo"]).dt.strftime("%d/%m/%Y"),
-        }), hide_index=True, width="stretch")
+        })
+        st.dataframe(colorir(lista, {"Situação": _cor_contencao}), hide_index=True,
+                     width="stretch")
         if abertas.empty or not tem_permissao(usuario, PERMISSAO_CONTENCAO):
             return
         opcoes = {f"CT-{l['id']} — {l['produto']} · posto {l['posto']} · {l['defeito']}": l["id"]
@@ -354,8 +380,10 @@ def _encerrar_contencoes(tabela: pd.DataFrame, usuario: Mapping[str, Any]) -> No
         texto = st.text_input("Evidência (para concluir) ou motivo (para cancelar)",
                               key="ftq_ct_texto")
         c1, c2, _ = st.columns([1, 1, 3])
-        concluir = c1.button("✅ Concluir", key="ftq_ct_concluir", width="stretch")
-        cancelar = c2.button("⚪ Cancelar", key="ftq_ct_cancelar", width="stretch")
+        concluir = c1.button("Concluir", key="ftq_ct_concluir", width="stretch",
+                             icon=material("check_circle"))
+        cancelar = c2.button("Cancelar", key="ftq_ct_cancelar", width="stretch",
+                             icon=material("cancel"))
         if not (concluir or cancelar):
             return
         try:
@@ -381,7 +409,7 @@ def _radar(dados: pd.DataFrame, usuario: Mapping[str, Any]) -> None:
     _encerrar_contencoes(registradas, usuario)
     tabela = surtos(dados, limite)
     if tabela.empty:
-        st.success("✅ Nenhum surto no período com esse limite.")
+        st.success("Nenhum surto no período com esse limite.", icon=material("check_circle"))
         return
     por_surto = contencao_por_surto(registradas)
     tabela = tabela.reset_index(drop=True)
@@ -390,10 +418,11 @@ def _radar(dados: pd.DataFrame, usuario: Mapping[str, Any]) -> None:
     criticos = int((tabela["Ocorrências"] >= _SURTO_CRITICO).sum())
     esquerda, direita = st.columns(2)
     esquerda.markdown(
-        f"<div class='qmax-nivel critico'><b>{criticos}</b>🔴 crítico(s) — "
+        f"<div class='qmax-nivel critico'>{icone_html('error')} <b>{criticos}</b>crítico(s) — "
         f"{_SURTO_CRITICO} ou mais no mesmo dia/turno</div>", unsafe_allow_html=True)
     direita.markdown(
-        f"<div class='qmax-nivel atencao'><b>{len(tabela) - criticos}</b>🟠 em atenção — "
+        f"<div class='qmax-nivel atencao'>{icone_html('warning')} "
+        f"<b>{len(tabela) - criticos}</b>em atenção — "
         f"de {limite} a {_SURTO_CRITICO - 1}</div>", unsafe_allow_html=True)
     vista = tabela.assign(
         Nível=tabela["Ocorrências"].map(_nivel_surto),
@@ -404,7 +433,8 @@ def _radar(dados: pd.DataFrame, usuario: Mapping[str, Any]) -> None:
        "Ocorrências", "Janela"]]
     st.caption("Selecione uma linha para abrir ou ver a ação de contenção.")
     evento = st.dataframe(
-        vista, hide_index=True, width="stretch", on_select="rerun",
+        colorir(vista, {"Nível": _COR_NIVEL, "Contenção": _cor_contencao}),
+        hide_index=True, width="stretch", on_select="rerun",
         selection_mode="single-row", key="ftq_surtos_tabela",
         column_config={"Ocorrências": _barra_progresso(vista["Ocorrências"].max(),
                                                        "Ocorrências"),
@@ -415,7 +445,8 @@ def _radar(dados: pd.DataFrame, usuario: Mapping[str, Any]) -> None:
         surto = vista.iloc[linhas[0]]
         with st.container(border=True):
             st.markdown(
-                f"**{surto['Nível']} · {surto['Produto']} · posto {surto['Posto']} · "
+                f"**:{_COR_MARKDOWN[surto['Nível']]}[{surto['Nível']}] · "
+                f"{surto['Produto']} · posto {surto['Posto']} · "
                 f"conector {surto['Conector']}**  \n{surto['Defeito']} — "
                 f"{surto['Ocorrências']} ocorrência(s) em {surto['Dia']} ({surto['Turno']}, "
                 f"{surto['Janela']})"
@@ -430,10 +461,12 @@ def _radar(dados: pd.DataFrame, usuario: Mapping[str, Any]) -> None:
 
 
 _HIPOTESES = {
-    CLASSE_PROCESSO: "🔧 Processo / instrução",
-    CLASSE_TREINAMENTO: "🎓 Treinamento individual",
-    CLASSE_INCONCLUSIVO: "⚪ Inconclusivo",
+    CLASSE_PROCESSO: "Processo / instrução",
+    CLASSE_TREINAMENTO: "Treinamento individual",
+    CLASSE_INCONCLUSIVO: "Inconclusivo",
 }
+_COR_HIPOTESE = {"Processo / instrução": COR_INFO, "Treinamento individual": COR_ATENCAO,
+                 "Inconclusivo": COR_NEUTRO}
 
 
 def _processo_operador(dados: pd.DataFrame) -> None:
@@ -463,7 +496,7 @@ def _processo_operador(dados: pd.DataFrame) -> None:
         st.info("Nenhuma linha com os tipos de hipótese escolhidos.")
         return
     st.dataframe(
-        tabela, hide_index=True, width="stretch",
+        colorir(tabela, {"Hipótese": _COR_HIPOTESE}), hide_index=True, width="stretch",
         column_config={
             "Erros": _barra_progresso(tabela["Erros"].max(), "Erros"),
             "Maior concentração": st.column_config.ProgressColumn(
@@ -503,9 +536,10 @@ def _registros(dados: pd.DataFrame) -> None:
     st.dataframe(dados[colunas], hide_index=True, width="stretch",
                  column_config={"data_deteccao": st.column_config.DatetimeColumn(
                      "Detecção", format="DD/MM/YYYY HH:mm")})
-    st.download_button("⬇️ Exportar (CSV)",
+    st.download_button("Exportar (CSV)",
                        dados[colunas].to_csv(index=False, sep=";").encode("utf-8-sig"),
-                       file_name="ftq.csv", mime="text/csv", key="ftq_exportar")
+                       file_name="ftq.csv", mime="text/csv", key="ftq_exportar",
+                       icon=material("download"))
 
 
 # ---------------------------------------------------------------------------
@@ -522,7 +556,7 @@ def _saneamento(usuario: Mapping[str, Any]) -> None:
         return
     _ignorados(email)
     if pendencias.empty:
-        st.success("Nenhuma pendência de saneamento. ✓")
+        st.success("Nenhuma pendência de saneamento.", icon=material("check_circle"))
         return
     st.caption(
         "Cada correção vale para todos os registros com o mesmo texto e para as "
@@ -634,7 +668,8 @@ def _ignorar(tipo: str, texto: str, email: str) -> None:
         "cobrado (agora e nas próximas importações), os registros continuam em todos os "
         "gráficos — só sem esse vínculo — e dá para desfazer depois."
     )
-    if st.button("🚫 Não identificável — parar de cobrar", key=f"ftq_san_ign_{tipo}_{texto}"):
+    if st.button("Não identificável — parar de cobrar", key=f"ftq_san_ign_{tipo}_{texto}",
+                 icon=material("block")):
         try:
             mudaram = ignorar_texto(_TIPO_ALIAS[tipo], texto, email)
         except _ERROS as erro:
@@ -654,14 +689,15 @@ def _ignorados(email: str) -> None:
         return
     if tabela.empty:
         return
-    with st.expander(f"🚫 Marcados como não identificáveis ({len(tabela)})"):
+    with st.expander(f"Marcados como não identificáveis ({len(tabela)})",
+                     icon=material("block")):
         st.dataframe(tabela, hide_index=True, width="stretch",
                      column_config={"Marcado em": st.column_config.DatetimeColumn(
                          format="DD/MM/YYYY HH:mm")})
         opcoes = {f"{l['Tipo'].lower()} · {l['Texto']}": (l["Tipo"], l["Texto"])
                   for l in tabela.to_dict("records")}
         escolha = st.selectbox("Voltar a cobrar", list(opcoes), key="ftq_san_desfazer")
-        if st.button("↩️ Desfazer marcação", key="ftq_san_desfazer_btn"):
+        if st.button("Desfazer marcação", key="ftq_san_desfazer_btn", icon=material("undo")):
             tipo, texto = opcoes[escolha]
             try:
                 mudaram = desfazer_ignorado(tipo, texto, email)
@@ -752,7 +788,7 @@ def _conteudo(usuario: Mapping[str, Any]) -> None:
     if mensagem:
         st.success(mensagem)
     secoes = secoes_ftq(usuario)
-    secao = barra_abas(secoes, "ftq", gestao=(SECAO_SANEAMENTO, SECAO_IMPORTAR))
+    secao = barra_abas(secoes, "ftq", gestao=(SECAO_SANEAMENTO, SECAO_IMPORTAR), icones=True)
     with area_secao("ftq", secao):
         if secao == SECAO_SANEAMENTO:
             _saneamento(usuario)

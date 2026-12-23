@@ -29,6 +29,27 @@ class UiKitTests(unittest.TestCase):
         self.assertNotIn("inválido", html)
         self.assertIn("--qmax-colunas:3", html)
 
+    def test_line_icons_replace_emojis(self):
+        import pandas as pd
+
+        from core.ui_kit import colorir, rotulo_material
+
+        self.assertEqual(rotulo_material("📊 Painel"), ":material/bar_chart: Painel")
+        self.assertEqual(rotulo_material("⬇️ Exportar"), ":material/download: Exportar")
+        self.assertEqual(rotulo_material("Sem emoji"), "Sem emoji")
+        self.assertEqual(rotulo_material("🦄 Desconhecido"), "🦄 Desconhecido")
+        html = cartoes_html([{"icone": ":material/timer:", "rotulo": "T", "valor": 1},
+                             {"icone": "🧹", "rotulo": "S", "valor": 2}])
+        self.assertIn("<span class='qmax-ico' aria-hidden='true'>timer</span>", html)
+        self.assertIn("🧹", html)  # emoji ainda não migrado continua aparecendo
+        tabela = pd.DataFrame({"Nível": ["Crítico", "Outro"], "X": ["a b", "c aberta"]})
+        estilos = colorir(tabela, {"Nível": {"Crítico": "#f00"},
+                                   "X": lambda v: "#0f0" if v.endswith("aberta") else None,
+                                   "Inexistente": {}})._compute().ctx
+        self.assertEqual(estilos[(0, 0)], [("color", "#f00"), ("font-weight", "600")])
+        self.assertNotIn((1, 0), estilos)
+        self.assertEqual(estilos[(1, 1)][0], ("color", "#0f0"))
+
     def test_login_showcase_has_all_photos(self):
         for arquivo, _ in FOTOS:
             self.assertTrue((PASTA_FOTOS / arquivo).exists(), arquivo)

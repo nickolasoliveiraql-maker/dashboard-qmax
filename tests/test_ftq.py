@@ -485,7 +485,7 @@ class ImportacaoFTQTests(unittest.TestCase):
         self.assertEqual(criadas.loc[0, ["posto", "ocorrencias", "janela"]].tolist(),
                          ["L_POSTO_09", 4, "09:00–09:20"])
         self.assertEqual(app.dataframe(key="ftq_surtos_tabela").value.loc[0, "Contenção"],
-                         f"CT-{criadas.loc[0, 'id']} 🟢 aberta")
+                         f"CT-{criadas.loc[0, 'id']} aberta")
         self.assertTrue(any("Segregar e retestar o lote" in m.value for m in app.markdown))
 
         # Encerrar pela lista de contenções abertas.

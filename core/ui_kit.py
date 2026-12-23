@@ -131,6 +131,14 @@ button[data-variant="pills"] p { color: inherit !important; }
 @keyframes qmax-entrada { from { opacity: 0; transform: translateY(6px); } to { opacity: 1; transform: none; } }
 @keyframes qmax-sobe { from { opacity: 0; transform: translateY(8px); } to { opacity: 1; transform: none; } }
 
+/* ---------- Ícones de linha em HTML próprio ---------- */
+.qmax-ico { font-family: "Material Symbols Rounded"; font-weight: normal; font-style: normal;
+  font-size: 1.25em; line-height: 1; letter-spacing: normal; text-transform: none;
+  display: inline-block; vertical-align: -0.22em; white-space: nowrap; direction: ltr;
+  -webkit-font-feature-settings: "liga"; font-feature-settings: "liga";
+  -webkit-font-smoothing: antialiased; }
+.qmax-kpi-topo .qmax-ico { color: #e99a2b; font-size: 18px; }
+
 /* ---------- Selos e destaques ---------- */
 .qmax-foco { display: inline-block; background: rgba(51, 140, 237, .16);
   border: 1px solid rgba(51, 140, 237, .55); color: #efefef; border-radius: 999px;
@@ -148,6 +156,63 @@ button[data-variant="pills"] p { color: inherit !important; }
 }
 </style>
 """
+
+
+# ---------------------------------------------------------------------------
+# Ícones de linha (Material Symbols Rounded, a mesma fonte do Streamlit) no
+# lugar de emojis: herdam a cor do texto e combinam com o tema escuro.
+# ---------------------------------------------------------------------------
+
+ICONES = {
+    "📊": "bar_chart", "🔧": "build", "🚨": "crisis_alert", "👥": "groups",
+    "⏱": "timer", "📄": "description", "📈": "show_chart", "🧹": "cleaning_services",
+    "📥": "upload_file", "🐞": "bug_report", "🔌": "cable", "🔁": "repeat",
+    "🎯": "filter_center_focus", "✕": "close", "💡": "lightbulb", "⚡": "bolt",
+    "📋": "assignment", "✅": "check_circle", "⚪": "cancel", "🎓": "school",
+    "⬇": "download", "✓": "check", "🚫": "block", "↩": "undo", "⚠": "warning",
+}
+
+# Cores de situação (texto colorido nas tabelas; nunca só a cor: a palavra fica).
+COR_CRITICO = "#ff6b6e"
+COR_ATENCAO = "#f5a524"
+COR_OBSERVAR = "#e8c547"
+COR_BOM = "#3ccf6e"
+COR_NEUTRO = "#9c9c9c"
+COR_INFO = "#5ea8f2"
+
+_EMOJI_INICIAL = re.compile(r"^\s*([^\w\s(\"'«“])\ufe0f?\s*")
+
+
+def material(nome: str) -> str:
+    """Ícone para rótulos do Streamlit (abas, botões, caption, markdown)."""
+    return f":material/{nome}:"
+
+
+def icone_html(nome: str) -> str:
+    """Ícone dentro de HTML próprio (cards, selos)."""
+    return f"<span class='qmax-ico' aria-hidden='true'>{escape(nome)}</span>"
+
+
+def rotulo_material(texto: str) -> str:
+    """Troca o emoji inicial do rótulo pelo ícone de linha equivalente."""
+    achado = _EMOJI_INICIAL.match(texto)
+    if achado and achado.group(1) in ICONES:
+        return f"{material(ICONES[achado.group(1)])} {texto[achado.end():]}"
+    return texto
+
+
+def colorir(tabela, cores: dict[str, Any]):
+    """Styler com o texto das colunas de situação na cor de cada valor.
+    ``cores``: {coluna: {valor: cor} ou função valor → cor/None}; o resto fica neutro."""
+    estilo = tabela.style
+    for coluna, mapa in cores.items():
+        if coluna not in tabela.columns:
+            continue
+        cor_de = mapa if callable(mapa) else mapa.get
+        estilo = estilo.map(
+            lambda valor, cor_de=cor_de: (f"color: {cor}; font-weight: 600"
+                                          if (cor := cor_de(valor)) else ""), subset=[coluna])
+    return estilo
 
 
 def _slug(texto: str) -> str:
@@ -180,6 +245,12 @@ def _valor_html(valor: Any) -> str:
     return f"<div class='qmax-kpi-valor'>{escape(str(valor))}</div>"
 
 
+def _icone_kpi(icone: str) -> str:
+    """``:material/nome:`` vira ícone de linha; outro texto (emoji) fica como está."""
+    achado = re.fullmatch(r":material/([a-z0-9_]+):", str(icone))
+    return icone_html(achado.group(1)) if achado else str(icone)
+
+
 def cartoes_html(itens: Iterable[dict[str, Any]]) -> str:
     """Cards de KPI. Cada item: ``icone``, ``rotulo``, ``valor``; opcionais
     ``contexto``, ``progresso`` (0–1), ``dica`` e ``tom`` (alerta/atencao/bom)."""
@@ -193,7 +264,8 @@ def cartoes_html(itens: Iterable[dict[str, Any]]) -> str:
         dica = f" title='{escape(item['dica'], quote=True)}'" if item.get("dica") else ""
         tom = f" {item['tom']}" if item.get("tom") in ("alerta", "atencao", "bom") else ""
         blocos.append(
-            f"<div class='qmax-kpi{tom}'{dica}><div class='qmax-kpi-topo'>{item['icone']} "
+            f"<div class='qmax-kpi{tom}'{dica}><div class='qmax-kpi-topo'>"
+            f"{_icone_kpi(item['icone'])} "
             f"{escape(str(item['rotulo']))}</div>{_valor_html(item['valor'])}"
             f"<div class='qmax-kpi-ctx'>{escape(str(item.get('contexto', '')))}</div>{barra}</div>"
         )
@@ -205,7 +277,8 @@ def kpis(itens: Iterable[dict[str, Any]]) -> None:
     st.markdown(cartoes_html(itens), unsafe_allow_html=True)
 
 
-def barra_abas(secoes: list[str], chave: str, *, gestao: Iterable[str] = ()) -> str:
+def barra_abas(secoes: list[str], chave: str, *, gestao: Iterable[str] = (),
+               icones: bool = False) -> str:
     """Navegação por abas. Clicar de novo na aba ativa não a desmarca; as
     abas em ``gestao`` vão para a direita, depois de um divisor (só quando
     a barra cabe em uma linha; quebrada em duas, o grupo ficaria partido)."""
@@ -228,7 +301,8 @@ def barra_abas(secoes: list[str], chave: str, *, gestao: Iterable[str] = ()) -> 
             unsafe_allow_html=True,
         )
     secao = st.segmented_control("Seção", secoes, key=chave_widget,
-                                 label_visibility="collapsed")
+                                 label_visibility="collapsed",
+                                 format_func=rotulo_material if icones else str)
     secao = secao or st.session_state.get(ultima) or secoes[0]
     st.session_state[ultima] = secao
     return secao
