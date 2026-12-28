@@ -14,6 +14,9 @@ conferidos com os formulários recalculados no LibreOffice
 - F04 — atributo por tabulação cruzada (``atributo_tabulacao_cruzada``);
 - F05 — tendência, linearidade e estabilidade.
 
+Ciclo M3: ``calcular_estudo`` escolhe o cálculo pelo tipo do item (tela de
+lançamento e gravação) e ``resumo_estudo`` resume os números no histórico.
+
 Contas em float, como o Excel. Divergências dos formulários corrigidas com a
 aprovação do usuário (2026-12-28): F01 reprova com ndc < 5 ou %GRR > 30% (no
 formulário o ndc é texto e a regra nunca age, e o breakpoint aprovava acima
@@ -199,6 +202,7 @@ class ResultadoRR(_Resultado):
     resultado: str
     conclusao: str
     alertas: list[str] = field(default_factory=list)
+    decisao_manual: bool = False            # decidido pela matriz de risco (exige justificativa)
 
 
 def _medicoes_rr(medicoes) -> tuple[dict[str, list[list[float]]], int, int]:
@@ -284,6 +288,7 @@ def rr_medias_amplitudes(medicoes, usl, lsl, metodo: str = TOLERANCIA, *,
     ndc_inteiro = int(arredondar_excel(ndc))
     breakpoint = None if rpn is None else rpn * pct["grr"] / 100
 
+    manual = False
     if fora:
         resultado, conclusao = REPROVADO, (
             "Amplitudes acima do limite (UCLr): repita as leituras dessas peças com o mesmo "
@@ -311,6 +316,7 @@ def rr_medias_amplitudes(medicoes, usl, lsl, metodo: str = TOLERANCIA, *,
             resultado, conclusao = PENDENTE, ("%GRR entre 10% e 30%: decida pela matriz de risco "
                                               "do FMEA (EAGP_4-3_ME-EUO_05-A01) e justifique.")
         else:
+            manual = True
             resultado, conclusao = decisao, ("%GRR entre 10% e 30%: "
                                              f"{decisao.lower()} pela matriz de risco do FMEA.")
     return ResultadoRR(
@@ -320,7 +326,7 @@ def rr_medias_amplitudes(medicoes, usl, lsl, metodo: str = TOLERANCIA, *,
         ev=ev, av=av, grr=grr, pv=pv, tv=tv, pct_ev=pct["ev"], pct_av=pct["av"],
         pct_grr=pct["grr"], pct_pv=pct["pv"], ndc=ndc, ndc_arredondado=ndc_inteiro,
         avaliacao=avaliacao, rpn=rpn, breakpoint=breakpoint, resultado=resultado,
-        conclusao=conclusao, alertas=alertas)
+        conclusao=conclusao, alertas=alertas, decisao_manual=manual)
 
 
 # ---------------------------------------------------------------------------
@@ -662,6 +668,66 @@ def estabilidade(subgrupos) -> ResultadoEstabilidade:
         conclusao=conclusao)
 
 
+# ---------------------------------------------------------------------------
+# Ciclo M3: um ponto de entrada por tipo (lançamento e gravação)
+# ---------------------------------------------------------------------------
+
+
+def calcular_estudo(tipo, entrada) -> _Resultado:
+    """Calcula o estudo do tipo do item a partir das medições digitadas.
+    ``entrada`` (o que é gravado em ``medicoes_json``):
+
+    - R&R: ``medicoes``, ``usl``, ``lsl``, ``metodo``, ``avaliacao``, ``rpn``,
+      ``decisao_matriz_risco``;
+    - ATRIBUTO: ``leituras``, ``referencia``;
+    - TENDÊNCIA: ``leituras``, ``referencia``, ``usl``, ``lsl``;
+    - LINEARIDADE: ``referencias``, ``leituras``;
+    - ESTABILIDADE: ``subgrupos``."""
+    tipo = tipo_estudo(tipo)
+    e = dict(entrada or {})
+    if tipo == RR:
+        return rr_medias_amplitudes(
+            e.get("medicoes") or {}, e.get("usl"), e.get("lsl"), e.get("metodo") or TOLERANCIA,
+            avaliacao=e.get("avaliacao") or BREAKPOINT, rpn=e.get("rpn"),
+            decisao_matriz_risco=e.get("decisao_matriz_risco"))
+    if tipo == ATRIBUTO:
+        return atributo_tabulacao_cruzada(e.get("leituras") or {}, e.get("referencia") or [])
+    if tipo == TENDENCIA:
+        return tendencia(e.get("leituras") or [], e.get("referencia"), e.get("usl"), e.get("lsl"))
+    if tipo == LINEARIDADE:
+        return linearidade(e.get("referencias") or [], e.get("leituras") or [])
+    return estabilidade(e.get("subgrupos") or [])
+
+
+def _br(valor, casas: int = 1) -> str:
+    if valor is None:
+        return "—"
+    if math.isinf(valor):
+        return "∞"
+    return f"{valor:.{casas}f}".replace(".", ",")
+
+
+def resumo_estudo(tipo, numeros) -> str:
+    """Números principais de um estudo gravado, para o histórico do item."""
+    n = numeros or {}
+    try:
+        tipo = tipo_estudo(tipo)
+        if tipo == RR:
+            return f"%GRR {_br(n['pct_grr'])}% · ndc {n['ndc_arredondado']}"
+        if tipo == ATRIBUTO:
+            return (f"eficácia mín. {_br(min(n['eficacia'].values()))}% · "
+                    f"perda máx. {_br(max(n['taxa_perda'].values()))}%")
+        if tipo == TENDENCIA:
+            return f"tendência {_br(n['tendencia'], 4)} · %EV {_br(n['pct_ev'])}%"
+        if tipo == LINEARIDADE:
+            return (f"|t| inclinação {_br(n['t_inclinacao'], 2)} · "
+                    f"intercepto {_br(n['t_intercepto'], 2)}")
+        fora = len(set(n["medias_fora"]) | set(n["amplitudes_fora"]))
+        return f"{len(n['medias'])} subgrupos · {fora} fora de controle"
+    except (KeyError, TypeError, ValueError, AttributeError):
+        return ""
+
+
 __all__ = [
     "A2", "ACEITAVEL", "ANOS_MAXIMO", "ANOS_PADRAO", "APROVADO", "ATRIBUTO", "AVALIACOES_RR",
     "A_VENCER", "BREAKPOINT", "BREAKPOINT_MAXIMO", "D4", "DECISAO_QUALIDADE", "DIAS_POR_ANO",
@@ -671,6 +737,6 @@ __all__ = [
     "ResultadoLinearidade", "ResultadoRR", "ResultadoTendencia", "SEM_ESTUDO",
     "SITUACAO_REPROVADO", "SITUACOES", "TENDENCIA", "TIPOS_ESTUDO", "TOLERANCIA", "TabelaCruzada",
     "VARIACAO_TOTAL", "VENCIDO", "arredondar_excel", "atributo_tabulacao_cruzada",
-    "estabilidade", "linearidade", "proximo_estudo", "rr_medias_amplitudes", "situacao",
-    "tendencia", "tipo_estudo", "validar_anos",
+    "calcular_estudo", "estabilidade", "linearidade", "proximo_estudo", "resumo_estudo",
+    "rr_medias_amplitudes", "situacao", "tendencia", "tipo_estudo", "validar_anos",
 ]

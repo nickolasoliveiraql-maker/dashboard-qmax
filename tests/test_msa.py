@@ -1,5 +1,7 @@
+import copy
 from datetime import date, datetime
 from io import BytesIO
+import json
 import os
 from pathlib import Path
 import tempfile
@@ -12,13 +14,18 @@ from streamlit.testing.v1 import AppTest
 
 from core.auth import aprovar_solicitacao, criar_usuario, provisionar_administrador
 from core.msa_calculo import (
+    APROVADO,
     A_VENCER,
+    DECISAO_QUALIDADE,
     NO_PRAZO,
+    REPROVADO,
     SEM_ESTUDO,
     SITUACAO_REPROVADO,
     TENDENCIA,
     VENCIDO,
+    calcular_estudo,
     proximo_estudo,
+    resumo_estudo,
     situacao,
     tipo_estudo,
     validar_anos,
@@ -41,6 +48,7 @@ from database.msa_store import (
     criar_item,
     definir_periodicidade,
     importar_matriz,
+    lancar_estudo,
     mudar_situacao_item,
     registrar_estudo,
 )
@@ -178,7 +186,7 @@ def _tela(email, perfil):
     tela_msa({"email": email, "perfil": perfil, "nome": "Teste"})
 
 
-class MatrizStoreTests(unittest.TestCase):
+class _Banco(unittest.TestCase):
     def setUp(self):
         self.temp_dir = tempfile.TemporaryDirectory()
         self.database_url = "sqlite:///" + (Path(self.temp_dir.name) / "msa.db").as_posix()
@@ -201,6 +209,8 @@ class MatrizStoreTests(unittest.TestCase):
         tabela = carregar_matriz(LEITOR, hoje=hoje)
         return tabela[tabela["ASM"] == asm].iloc[0]
 
+
+class MatrizStoreTests(_Banco):
     def test_import_creates_items_and_recomputes_schedule(self):
         resultado = importar_matriz(matriz(), "2- SIQ MSA .xlsm", QUALIDADE)
         self.assertEqual(resultado, {"novos": 4, "atualizados": 0, "inalterados": 0,
@@ -335,6 +345,193 @@ class MatrizStoreTests(unittest.TestCase):
         self.assertFalse(leitor.exception, leitor.exception)
         self.assertNotEqual(leitor.session_state["qmax_abas_cal_msa"], ABA_IMPORTAR)
         self.assertFalse(any("Novo item" in e.label for e in leitor.expander))
+
+
+REFERENCIAS = json.loads((Path(__file__).parent / "dados" / "msa_referencias.json")
+                         .read_text(encoding="utf-8"))
+
+
+def _entrada(formulario, caso, **extra):
+    return {**copy.deepcopy(REFERENCIAS[formulario][caso]["entrada"]), **extra}
+
+
+class CalculoPorTipoTests(unittest.TestCase):
+    def test_dispatch_matches_each_form_function(self):
+        rr = calcular_estudo("R&R", _entrada("F01", "limpo_rpn_100"))
+        self.assertAlmostEqual(rr.pct_grr, REFERENCIAS["F01"]["limpo_rpn_100"]["planilha"]["M54"],
+                               places=9)
+        self.assertEqual(calcular_estudo("atributo", _entrada("F04", "cinquenta_com_erros"))
+                         .pecas, 50)
+        self.assertEqual(calcular_estudo("Tendencia", _entrada("TENDENCIA", "centrada"))
+                         .resultado, APROVADO)
+        self.assertEqual(calcular_estudo("LINEARIDADE", _entrada("LINEARIDADE", "aiag"))
+                         .resultado, REPROVADO)
+        self.assertEqual(calcular_estudo("ESTABILIDADE", _entrada("ESTABILIDADE", "estavel_5"))
+                         .resultado, DECISAO_QUALIDADE)
+        with self.assertRaisesRegex(ValueError, "informe um número"):
+            calcular_estudo("R&R", {**_entrada("F01", "limpo_rpn_100"), "usl": None})
+
+    def test_summary_for_history(self):
+        for tipo, formulario, caso, trecho in (
+                ("R&R", "F01", "limpo_rpn_100", "%GRR "), ("ATRIBUTO", "F04", "trinta_com_erros",
+                                                            "eficácia mín."),
+                ("TENDÊNCIA", "TENDENCIA", "centrada", "%EV"),
+                ("LINEARIDADE", "LINEARIDADE", "boa", "|t| inclinação"),
+                ("ESTABILIDADE", "ESTABILIDADE", "fora_de_controle_5", "fora de controle")):
+            with self.subTest(tipo):
+                numeros = calcular_estudo(tipo, _entrada(formulario, caso)).como_dict()
+                self.assertIn(trecho, resumo_estudo(tipo, numeros))
+        self.assertEqual(resumo_estudo("R&R", {}), "")  # estudos da matriz, sem números
+
+    def test_grid_cells_accept_comma_decimal(self):
+        from core.msa_lancamento import _celula
+
+        self.assertEqual(_celula("1,23"), 1.23)
+        self.assertEqual(_celula(" -0.5 "), -0.5)
+        self.assertIsNone(_celula(""))
+        self.assertIsNone(_celula(None))
+        self.assertEqual(_celula("abc"), "abc")  # o cálculo aponta a célula
+
+
+class LancamentoTests(_Banco):
+    def item(self, tipo, equipamento="E100-1"):
+        asm = criar_item({"tipo": tipo, "equipamento": equipamento, "descricao": "MICRÔMETRO",
+                          "sistema": "IP - GM"}, QUALIDADE)
+        return int(self.linha(asm)["id"]), asm
+
+    def dados(self, entrada, **extra):
+        return {"data": date(2026, 12, 1), "relatorio": "020-26", "entrada": entrada, **extra}
+
+    def test_rr_study_is_recomputed_and_stored_with_measurements(self):
+        item_id, asm = self.item("R&R")
+        entrada = _entrada("F01", "limpo_rpn_100")
+        retorno = lancar_estudo(item_id, self.dados(entrada), QUALIDADE)
+        self.assertEqual(retorno["resultado"], APROVADO)
+        self.assertIn("%GRR", retorno["resumo"])
+        linha = self.linha(asm)
+        self.assertEqual((linha["Relatório"], linha["Situação"]), ("020-26", NO_PRAZO))
+        estudo = carregar_item(item_id, LEITOR)["estudos"][0]
+        self.assertEqual(estudo["origem"], "SISTEMA")
+        self.assertEqual(estudo["medicoes"], entrada)
+        self.assertAlmostEqual(estudo["numeros"]["pct_grr"],
+                               REFERENCIAS["F01"]["limpo_rpn_100"]["planilha"]["M54"], places=9)
+        with obter_engine().connect() as conexao:
+            textos = [r.valor_novo for r in conexao.execute(
+                auditoria.select().where(auditoria.c.entidade_id == f"ASM-{asm}"))]
+        self.assertTrue(any("calculado no sistema" in t for t in textos), textos)
+
+    def test_pending_and_invalid_studies_are_not_saved(self):
+        item_id, _ = self.item("R&R")
+        with self.assertRaisesRegex(ValueError, "RPN"):
+            lancar_estudo(item_id, self.dados(_entrada("F01", "limpo_sem_rpn")), QUALIDADE)
+        with self.assertRaisesRegex(ValueError, "relatório"):
+            lancar_estudo(item_id, {**self.dados(_entrada("F01", "limpo_rpn_100")),
+                                    "relatorio": ""}, QUALIDADE)
+        incompleta = _entrada("F01", "limpo_rpn_100")
+        incompleta["medicoes"]["A"][0][2] = None
+        with self.assertRaisesRegex(ValueError, "Operador A, repetição 1, peça 3"):
+            lancar_estudo(item_id, self.dados(incompleta), QUALIDADE)
+        with self.assertRaises(PermissionError):
+            lancar_estudo(item_id, self.dados(_entrada("F01", "limpo_rpn_100")), LEITOR)
+        self.assertEqual(carregar_item(item_id, LEITOR)["estudos"], [])
+
+    def test_study_type_follows_the_item(self):
+        item_id, _ = self.item("TENDÊNCIA")
+        with self.assertRaisesRegex(ValueError, "tendência usa 12"):
+            lancar_estudo(item_id, self.dados(_entrada("F01", "limpo_rpn_100")), QUALIDADE)
+
+    def test_manual_decisions_need_justification(self):
+        item_id, asm = self.item("ESTABILIDADE")
+        entrada = _entrada("ESTABILIDADE", "fora_de_controle_5")
+        with self.assertRaisesRegex(ValueError, "aprovado ou reprovado"):
+            lancar_estudo(item_id, self.dados(entrada), QUALIDADE)
+        with self.assertRaisesRegex(ValueError, "justificativa"):
+            lancar_estudo(item_id, self.dados(entrada, decisao="REPROVADO"), QUALIDADE)
+        lancar_estudo(item_id, self.dados(entrada, decisao="REPROVADO",
+                                          observacao="Pontos fora sem causa explicada"), QUALIDADE)
+        self.assertEqual(self.linha(asm)["Situação"], SITUACAO_REPROVADO)
+        estudo = carregar_item(item_id, LEITOR)["estudos"][0]
+        self.assertEqual(estudo["numeros"]["decisao_qualidade"], "REPROVADO")
+
+        rr_id, _ = self.item("R&R", "E100-2")
+        risco = _entrada("F01", "limpo_matriz_risco", decisao_matriz_risco="APROVADO")
+        with self.assertRaisesRegex(ValueError, "justificativa"):
+            lancar_estudo(rr_id, self.dados(risco), QUALIDADE)
+        retorno = lancar_estudo(rr_id, self.dados(risco, observacao="Risco baixo na matriz do FMEA"),
+                                QUALIDADE)
+        self.assertEqual(retorno["resultado"], APROVADO)
+
+    def test_entry_form_renders_for_every_type_and_shows_saved_numbers(self):
+        from core.msa import _matriz_em_cache
+
+        ids = {tipo: self.item(tipo, f"E200-{i}")[0]
+               for i, tipo in enumerate(("R&R", "ATRIBUTO", "TENDÊNCIA", "LINEARIDADE",
+                                         "ESTABILIDADE"))}
+        lancar_estudo(ids["R&R"], self.dados(_entrada("F01", "limpo_rpn_100")), QUALIDADE)
+        _matriz_em_cache.clear()
+        app = AppTest.from_function(_tela, args=(ADMIN, "ADMIN"), default_timeout=60)
+        app.run()
+        for tipo, item_id in ids.items():
+            with self.subTest(tipo):
+                app.selectbox(key="msa_item").select(item_id).run()
+                self.assertFalse(app.exception, app.exception)
+                self.assertTrue(any("Lançar estudo" in e.label for e in app.expander))
+        app.selectbox(key="msa_item").select(ids["R&R"]).run()
+        historico = app.dataframe[1].value
+        self.assertIn("%GRR", historico["Números"].iloc[0])
+        estudo_id = carregar_item(ids["R&R"], LEITOR)["estudos"][0]["id"]
+        app.selectbox(key=f"msa_ver_{ids['R&R']}").select(estudo_id).run()
+        self.assertFalse(app.exception, app.exception)
+        self.assertIn("%GRR", " ".join(m.value for m in app.markdown))
+        leitor = AppTest.from_function(_tela, args=(LEITOR, "LEITOR"), default_timeout=60)
+        leitor.run()
+        leitor.selectbox(key="msa_item").select(ids["R&R"]).run()
+        self.assertFalse(any("Lançar estudo" in e.label for e in leitor.expander))
+
+    def test_pasted_grid_with_comma_decimals_is_calculated_and_saved(self):
+        import streamlit as st
+
+        item_id, asm = self.item("R&R")
+        caso = _entrada("F01", "limpo_rpn_100")
+        medicoes = caso["medicoes"]  # 3 × 3 × 10, o padrão da tela
+        usl, lsl = (f"{caso[c]}".replace(".", ",") for c in ("usl", "lsl"))
+        original = st.data_editor
+
+        def grade_colada(dados, *args, key=None, **kwargs):
+            if "_grade_" not in (key or ""):
+                return original(dados, *args, key=key, **kwargs)
+            colada = dados.copy()
+            linhas = [linha for op in ("A", "B", "C") for linha in medicoes[op]]
+            for i, linha in enumerate(linhas):
+                colada.iloc[i] = [f"{v}".replace(".", ",") for v in linha]
+            return colada
+
+        app = AppTest.from_function(_tela, args=(QUALIDADE, "QUALIDADE"), default_timeout=60)
+        with patch("core.msa_lancamento.st.data_editor", grade_colada):
+            app.run()
+            app.selectbox(key="msa_item").select(item_id).run()
+            chave = f"msa_lan_{item_id}_0"
+            botao = app.button(key=f"msa_lan_btn_{item_id}_0")
+            self.assertTrue(botao.disabled)
+            app.text_input(key=f"{chave}_usl").input(usl)
+            app.text_input(key=f"{chave}_lsl").input(lsl)
+            app.text_input(key=f"{chave}_rpn").input("100")
+            app.date_input(key=f"msa_lan_data_{item_id}_0").set_value(date(2026, 12, 1))
+            app.text_input(key=f"msa_lan_rel_{item_id}_0").input("031-26").run()
+            self.assertFalse(app.exception, app.exception)
+            self.assertIn("Aprovado", " ".join(s.value for s in app.success),
+                          [m.value for m in (*app.info, *app.warning, *app.error)])
+            self.assertFalse(app.button(key=f"msa_lan_btn_{item_id}_0").disabled)
+            app.button(key=f"msa_lan_btn_{item_id}_0").click().run()
+        self.assertFalse(app.exception, app.exception)
+        self.assertEqual(self.linha(asm)["Relatório"], "031-26")
+        estudo = carregar_item(item_id, LEITOR)["estudos"][0]
+        self.assertEqual(estudo["medicoes"]["medicoes"], medicoes)
+        self.assertEqual((estudo["medicoes"]["usl"], estudo["medicoes"]["lsl"],
+                          estudo["medicoes"]["rpn"]), (caso["usl"], caso["lsl"], 100.0))
+        self.assertAlmostEqual(estudo["numeros"]["pct_grr"],
+                               REFERENCIAS["F01"]["limpo_rpn_100"]["planilha"]["M54"], places=9)
+        self.assertIn("gravado: aprovado", " ".join(s.value for s in app.success))
 
 
 if __name__ == "__main__":

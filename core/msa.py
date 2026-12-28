@@ -1,9 +1,9 @@
-"""Aba "MSA" da Gestão de Calibração — ciclo M1 (matriz, periodicidade e
-importação da planilha "2- SIQ MSA").
+"""Aba "MSA" da Gestão de Calibração: matriz, periodicidade e importação da
+planilha "2- SIQ MSA" (ciclo M1) e lançamento de estudo calculado pelo
+sistema (ciclo M3, ``core.msa_lancamento``).
 
-As regras ficam em ``core.msa_calculo`` e o banco em ``database.msa_store``.
-Os cálculos dos formulários F01/F04/F05 (lançamento das medições) entram
-nos ciclos M2/M3.
+As regras e os cálculos dos formulários F01/F04/F05 ficam em
+``core.msa_calculo`` e o banco em ``database.msa_store``.
 """
 
 from __future__ import annotations
@@ -31,7 +31,9 @@ from core.msa_calculo import (
     SITUACOES,
     TIPOS_ESTUDO,
     VENCIDO,
+    resumo_estudo,
 )
+from core.msa_lancamento import formulario_lancamento, mostrar_resultado
 from core.ui_feedback import exibir_erro_operacao
 from core.ui_kit import (
     COR_BOM, COR_CRITICO, COR_NEUTRO, COR_OBSERVAR, area_secao, barra_abas, colorir, kpis,
@@ -53,6 +55,7 @@ from database.msa_store import (
     criar_item,
     definir_periodicidade,
     importar_matriz,
+    lancar_estudo,
     mudar_situacao_item,
     registrar_estudo,
     versao_msa,
@@ -217,11 +220,33 @@ def _historico(item: Mapping[str, Any]) -> pd.DataFrame:
     linhas = [{
         "Data": e["data_estudo"], "Relatório": e["relatorio"] or "—",
         "Resultado": _RESULTADOS.get(e["resultado"], e["resultado"]) if e["ativo"] else "Anulado",
+        "Números": resumo_estudo(item["tipo"], e["numeros"]) or "—",
         "Origem": _ORIGENS.get(e["origem"], e["origem"]), "Registrado por": e["criado_por"],
         "Observação": e["observacao"],
     } for e in item["estudos"]]
-    return pd.DataFrame(linhas, columns=["Data", "Relatório", "Resultado", "Origem",
+    return pd.DataFrame(linhas, columns=["Data", "Relatório", "Resultado", "Números", "Origem",
                                          "Registrado por", "Observação"])
+
+
+def _calculos_gravados(item: Mapping[str, Any]) -> None:
+    calculados = [e for e in item["estudos"] if e["origem"] == ORIGEM_SISTEMA and e["numeros"]]
+    if not calculados:
+        return
+    opcoes = {e["id"]: f"{e['data_estudo']:%d/%m/%Y} — relatório {e['relatorio'] or '—'}"
+                       + ("" if e["ativo"] else " (anulado)") for e in calculados}
+    escolhido = st.selectbox("Ver o cálculo de um estudo lançado no sistema", list(opcoes),
+                             format_func=opcoes.get, index=None, placeholder="Escolha um estudo",
+                             key=f"msa_ver_{item['id']}")
+    if escolhido is None:
+        return
+    estudo = next(e for e in calculados if e["id"] == escolhido)
+    mostrar_resultado(item["tipo"], estudo["numeros"])
+    decisao = estudo["numeros"].get("decisao_qualidade")
+    st.caption(f"Gravado como {_RESULTADOS.get(estudo['resultado'], estudo['resultado']).lower()}"
+               + (" por decisão da Autoridade da Qualidade" if decisao else "")
+               + f" por {estudo['criado_por']}."
+               + (f" Justificativa/observação: {estudo['observacao']}"
+                  if estudo["observacao"] else ""))
 
 
 def _detalhe(usuario: Mapping[str, Any], item_id: int, editar: bool) -> None:
@@ -243,14 +268,15 @@ def _detalhe(usuario: Mapping[str, Any], item_id: int, editar: bool) -> None:
         st.dataframe(colorir(historico, {"Resultado": _COR_RESULTADO}), hide_index=True,
                      width="stretch",
                      column_config={"Data": st.column_config.DateColumn(format="DD/MM/YYYY")})
+        _calculos_gravados(item)
     if editar:
         _gestao_item(usuario, item)
 
 
 def _registrar(usuario: Mapping[str, Any], item: Mapping[str, Any], chave: str) -> None:
     with st.expander("Registrar estudo feito fora do sistema", icon=material("edit_note")):
-        st.caption("Para estudos feitos no Minitab ou nos formulários Excel. O cálculo pelo "
-                   "próprio sistema chega no próximo ciclo.")
+        st.caption("Para estudos já feitos no Minitab ou nos formulários Excel: só data, "
+                   "relatório e resultado, sem as medições.")
         col_data, col_rel, col_res = st.columns(3)
         quando = col_data.date_input("Data do estudo", value=None, max_value=date.today(),
                                      format="DD/MM/YYYY", key=f"msa_reg_data_{chave}")
@@ -309,6 +335,11 @@ def _campos_item(chave: str, base: Mapping[str, Any] | None) -> dict[str, Any]:
 def _gestao_item(usuario: Mapping[str, Any], item: Mapping[str, Any]) -> None:
     chave = f"{item['id']}_{_n()}"
     if item["ativo"]:
+        formulario_lancamento(item, chave, lambda dados: _executar(
+            lambda: lancar_estudo(item["id"], dados, usuario["email"]),
+            lambda r: f"Estudo do ASM {item['asm']} gravado: {r['resultado'].lower()}"
+                      + (f" ({r['resumo']})." if r["resumo"] else "."),
+            "Não foi possível gravar o estudo"))
         _registrar(usuario, item, chave)
         _anular(usuario, item, chave)
         with st.expander("Corrigir item", icon=material("edit")):

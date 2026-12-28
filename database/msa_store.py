@@ -1,4 +1,4 @@
-"""Matriz de MSA (aba "MSA" da Calibração) — ciclo M1.
+"""Matriz de MSA (aba "MSA" da Calibração) — ciclos M1 e M3.
 
 Cada **item** é uma linha da matriz: um tipo de estudo de um equipamento num
 sistema de medição (o mesmo equipamento aparece em mais de uma área), com o
@@ -9,7 +9,9 @@ Nada calculado é gravado: próximo estudo e situação vêm de
 editável).
 
 Estudos vindos da matriz entram com origem MATRIZ, aprovados e sem
-medições; os calculados pelo sistema (F01/F04/F05) entram no ciclo M3.
+medições; os calculados pelo sistema (F01/F04/F05, ``lancar_estudo``)
+entram com origem SISTEMA, as medições em ``medicoes_json`` e os números
+do cálculo em ``numeros_json``.
 Alterar exige motivo; nada é apagado e tudo vai para a auditoria (módulo
 CALIBRAÇÃO).
 """
@@ -37,13 +39,17 @@ from sqlalchemy import (
     update,
 )
 
-from core.auth import exigir_permissao, validar_motivo
+from core.auth import TAMANHO_MINIMO_MOTIVO, exigir_permissao, validar_motivo
 from core.msa_calculo import (
     ANOS_PADRAO,
     APROVADO,
+    DECISAO_QUALIDADE,
+    PENDENTE,
     RESULTADOS,
     TIPOS_ESTUDO,
+    calcular_estudo,
     proximo_estudo,
+    resumo_estudo,
     situacao,
     tipo_estudo,
     validar_anos,
@@ -67,7 +73,7 @@ PERMISSAO_IMPORTAR = "msa.importar"
 ENTIDADE = "MSA"
 ORIGEM_MATRIZ = "MATRIZ"      # carga da planilha "2- SIQ MSA"
 ORIGEM_EXTERNO = "EXTERNO"    # estudo feito fora (Minitab ou formulário) e registrado aqui
-ORIGEM_SISTEMA = "SISTEMA"    # calculado pelo SGQ (ciclo M3)
+ORIGEM_SISTEMA = "SISTEMA"    # calculado pelo SGQ
 _ROTULOS = {"equipamento": "Equipamento", "descricao": "Descrição", "tipo": "Estudo",
             "sistema": "Sistema de medição", "observacao": "Observação", "ativo": "Situação"}
 
@@ -98,8 +104,8 @@ estudos = Table(
     Column("relatorio", String(40), nullable=False, default=""),
     Column("resultado", String(20), nullable=False),
     Column("origem", String(20), nullable=False),
-    Column("numeros_json", Text, nullable=False, default="{}"),   # %GRR, ndc, Kappa… (M3)
-    Column("medicoes_json", Text, nullable=False, default="{}"),  # leituras digitadas (M3)
+    Column("numeros_json", Text, nullable=False, default="{}"),   # %GRR, ndc, Kappa…
+    Column("medicoes_json", Text, nullable=False, default="{}"),  # leituras digitadas
     Column("observacao", Text, nullable=False, default=""),
     Column("ativo", Boolean, nullable=False, default=True),
     Column("criado_em", DateTime(timezone=True), nullable=False),
@@ -176,11 +182,12 @@ def _proximo_asm(conexao) -> int:
 
 
 def _inserir_estudo(conexao, item_id: int, data: date, relatorio: str, resultado: str,
-                    origem: str, ator: str, agora, observacao: str = "") -> int:
+                    origem: str, ator: str, agora, observacao: str = "", *,
+                    numeros_json: str = "{}", medicoes_json: str = "{}") -> int:
     return int(conexao.execute(insert(estudos).values(
         item_id=item_id, data_estudo=data, relatorio=relatorio, resultado=resultado,
-        origem=origem, numeros_json="{}", medicoes_json="{}", observacao=observacao,
-        ativo=True, criado_em=agora, criado_por=ator,
+        origem=origem, numeros_json=numeros_json, medicoes_json=medicoes_json,
+        observacao=observacao, ativo=True, criado_em=agora, criado_por=ator,
     )).inserted_primary_key[0])
 
 
@@ -270,6 +277,52 @@ def registrar_estudo(item_id: int, dados: Mapping[str, Any], usuario: str,
         _auditar(conexao, ator["email"], item["asm"], "Estudo", "",
                  f"{data:%d/%m/%Y} — relatório {relatorio} — {resultado.lower()}", "CRIAÇÃO")
         return estudo_id
+
+
+def lancar_estudo(item_id: int, dados: Mapping[str, Any], usuario: str,
+                  database_url: str | None = None) -> dict[str, Any]:
+    """Estudo calculado pelo SGQ (origem SISTEMA). ``dados``: ``data``,
+    ``relatorio``, ``observacao``, ``entrada`` (as medições, ver
+    ``calcular_estudo``) e ``decisao`` (estabilidade: APROVADO/REPROVADO da
+    Autoridade da Qualidade). O cálculo é refeito aqui, nunca vem da tela.
+    Decisão manual (estabilidade, matriz de risco) exige justificativa na
+    observação. Retorna ``{"id", "resultado", "resumo"}``."""
+    data = _data(dados.get("data"))
+    relatorio = relatorio_limpo(dados.get("relatorio"))
+    if not relatorio:
+        raise ValueError("Informe o nº do relatório do estudo.")
+    observacao = str(dados.get("observacao") or "").strip()[:2000]
+    entrada = dados.get("entrada") or {}
+    try:
+        medicoes_json = json.dumps(entrada, ensure_ascii=False, allow_nan=False)
+    except (TypeError, ValueError):
+        raise ValueError("Medições inválidas: use só números.") from None
+    inicializar_esquema(database_url)
+    with obter_engine(database_url).begin() as conexao:
+        ator = exigir_permissao(conexao, usuario, PERMISSAO_EDITAR)
+        item = _item(conexao, item_id)
+        if not item["ativo"]:
+            raise ValueError("Item inativo: reative antes de lançar estudo.")
+        numeros = calcular_estudo(item["tipo"], entrada).como_dict()
+        resultado = numeros["resultado"]
+        manual = resultado == DECISAO_QUALIDADE or bool(numeros.get("decisao_manual"))
+        if resultado == PENDENTE:
+            raise ValueError(numeros["conclusao"])
+        if resultado == DECISAO_QUALIDADE:
+            resultado = _resultado(dados.get("decisao"))
+            numeros["decisao_qualidade"] = resultado
+        if manual and len(observacao) < TAMANHO_MINIMO_MOTIVO:
+            raise ValueError("Decisão manual: escreva a justificativa na observação "
+                             f"(mínimo {TAMANHO_MINIMO_MOTIVO} caracteres).")
+        resumo = resumo_estudo(item["tipo"], numeros)
+        estudo_id = _inserir_estudo(
+            conexao, item["id"], data, relatorio, resultado, ORIGEM_SISTEMA, ator["email"],
+            agora_utc(), observacao, medicoes_json=medicoes_json,
+            numeros_json=json.dumps(numeros, ensure_ascii=False))
+        _auditar(conexao, ator["email"], item["asm"], "Estudo", "",
+                 f"{data:%d/%m/%Y} — relatório {relatorio} — {resultado.lower()} "
+                 f"(calculado no sistema: {resumo})", "CRIAÇÃO")
+        return {"id": estudo_id, "resultado": resultado, "resumo": resumo}
 
 
 def anular_estudo(estudo_id: int, usuario: str, database_url: str | None = None, *,
@@ -470,8 +523,8 @@ def carregar_item(item_id: int, usuario: str, database_url: str | None = None) -
         lista = conexao.execute(
             select(estudos).where(estudos.c.item_id == item["id"])
             .order_by(estudos.c.data_estudo.desc(), estudos.c.id.desc())).mappings().all()
-    item["estudos"] = [{**dict(e), "numeros": json.loads(e["numeros_json"] or "{}")}
-                       for e in lista]
+    item["estudos"] = [{**dict(e), "numeros": json.loads(e["numeros_json"] or "{}"),
+                        "medicoes": json.loads(e["medicoes_json"] or "{}")} for e in lista]
     return item
 
 
@@ -491,6 +544,7 @@ __all__ = [
     "COLUNAS_MATRIZ", "ORIGEM_EXTERNO", "ORIGEM_MATRIZ", "ORIGEM_SISTEMA", "PERMISSAO_EDITAR",
     "PERMISSAO_IMPORTAR", "PERMISSAO_VER", "anular_estudo", "atualizar_item",
     "carregar_item", "carregar_matriz", "carregar_periodicidade", "criar_item",
-    "definir_periodicidade", "importar_matriz", "mudar_situacao_item", "registrar_estudo",
+    "definir_periodicidade", "importar_matriz", "lancar_estudo", "mudar_situacao_item",
+    "registrar_estudo",
     "versao_msa",
 ]
