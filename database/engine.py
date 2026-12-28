@@ -73,6 +73,7 @@ _MODULOS_DE_ESQUEMA = (
     "database.ftq_store",
     "database.ftq_contencao_store",
     "database.arranque_store",
+    "database.msa_store",
     "database.organograma_store",
     "database.cnq_store",
 )

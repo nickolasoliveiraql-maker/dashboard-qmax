@@ -78,6 +78,10 @@ PERMISSOES: Mapping[str, frozenset[str]] = {
     "calibracao.editar": _GESTAO,  # cadastro/edição de um equipamento
     "certificados.ver": _TODOS,
     "certificados.analisar": _GESTAO,
+    # MSA (EAGP_4-3_CS_07): matriz de estudos dentro da Calibração.
+    "msa.ver": _TODOS,
+    "msa.editar": _GESTAO,
+    "msa.importar": _GESTAO,
     # Gestão de CN's
     "cn.ver": _TODOS,
     "cn.editar": _GESTAO,

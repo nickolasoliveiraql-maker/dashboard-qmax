@@ -44,6 +44,7 @@ from core.calibracao_visual import (
     resumo_certificados,
 )
 from core.certificate_analysis import render_analisador, render_criterios
+from core.msa import tela_msa
 from core.text_utils import normalizar_codigo
 from core.ui_kit import (
     COR_BOM, COR_CRITICO, COR_NEUTRO, COR_OBSERVAR, CONFIG_PLOTLY, area_secao, barra_abas,
@@ -1337,6 +1338,7 @@ SECAO_EQUIPAMENTOS = "📏 Equipamentos"
 SECAO_ALERTAS = "🚨 Alertas"
 SECAO_CERTIFICADOS = "📄 Certificados"
 SECAO_RELATORIOS = "🧾 Relatórios"
+SECAO_MSA = "📐 MSA"
 SECAO_IMPORTAR = "📥 Importar"
 SECAO_AUDITORIA = "📜 Auditoria"
 SECOES_COM_EQUIPAMENTOS = (SECAO_DASHBOARD, SECAO_EQUIPAMENTOS, SECAO_ALERTAS,
@@ -1364,6 +1366,8 @@ def secoes_calibracao(usuario: dict[str, Any]) -> list[str]:
     if tem_permissao(usuario, "certificados.ver"):
         secoes.append(SECAO_CERTIFICADOS)
     secoes.append(SECAO_RELATORIOS)
+    if tem_permissao(usuario, "msa.ver"):
+        secoes.append(SECAO_MSA)
     if tem_permissao(usuario, "calibracao.importar"):
         secoes.append(SECAO_IMPORTAR)
     if usuario["perfil"] in PAPEIS_AUDITORIA:
@@ -1525,6 +1529,9 @@ def _conteudo_calibracao(usuario: dict[str, Any]) -> None:
             return
         if secao == SECAO_CERTIFICADOS:
             _gerar_tela_certificados(usuario)
+            return
+        if secao == SECAO_MSA:
+            tela_msa(usuario)
             return
         try:
             dataframe = _equipamentos_em_cache(
