@@ -240,7 +240,8 @@ def _calculos_gravados(item: Mapping[str, Any]) -> None:
     if escolhido is None:
         return
     estudo = next(e for e in calculados if e["id"] == escolhido)
-    mostrar_resultado(item["tipo"], estudo["numeros"])
+    mostrar_resultado(item["tipo"], estudo["numeros"], estudo["medicoes"],
+                      chave=f"msa_ver_{estudo['id']}")
     decisao = estudo["numeros"].get("decisao_qualidade")
     st.caption(f"Gravado como {_RESULTADOS.get(estudo['resultado'], estudo['resultado']).lower()}"
                + (" por decisão da Autoridade da Qualidade" if decisao else "")

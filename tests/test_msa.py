@@ -393,6 +393,56 @@ class CalculoPorTipoTests(unittest.TestCase):
         self.assertEqual(_celula("abc"), "abc")  # o cálculo aponta a célula
 
 
+class GraficosTests(unittest.TestCase):
+    def numeros(self, tipo, formulario, caso):
+        entrada = _entrada(formulario, caso)
+        return calcular_estudo(tipo, entrada).como_dict(), entrada
+
+    @staticmethod
+    def nomes(figura):
+        return [t.name for t in figura.data]
+
+    def test_rr_ranges_with_ucl_and_flagged_points(self):
+        from core.msa_graficos import figuras_rr
+
+        n, entrada = self.numeros("R&R", "F01", "amplitude_fora_do_limite")
+        amplitudes, medias = figuras_rr(n, entrada)
+        self.assertIn("Acima do UCLr", self.nomes(amplitudes))
+        fora = next(t for t in amplitudes.data if t.name == "Acima do UCLr")
+        self.assertEqual(len(fora.x), len(n["amplitudes_fora"]))
+        self.assertEqual(len(medias.data), n["operadores"])
+        self.assertEqual(len(figuras_rr(n, None)), 1)  # estudo sem medições: só amplitudes
+        limpo, entrada = self.numeros("R&R", "F01", "limpo_rpn_100")
+        self.assertNotIn("Acima do UCLr", self.nomes(figuras_rr(limpo, entrada)[0]))
+
+    def test_stability_charts_flag_out_of_control_subgroups(self):
+        from core.msa_graficos import figuras_estabilidade
+
+        n, _ = self.numeros("ESTABILIDADE", "ESTABILIDADE", "fora_de_controle_5")
+        carta_x, carta_r = figuras_estabilidade(n)
+        self.assertEqual(len(carta_x.data[0].y), 20)
+        fora_x = [t for t in carta_x.data if t.name == "Fora de controle"]
+        self.assertEqual(len(fora_x[0].x) if fora_x else 0, len(n["medias_fora"]))
+        self.assertEqual(len(carta_x.layout.shapes), 3)  # LSC, X̿, LIC
+        self.assertEqual(len(carta_r.layout.shapes), 2)  # LSC, R̄
+        estavel, _ = self.numeros("ESTABILIDADE", "ESTABILIDADE", "estavel_5")
+        self.assertEqual(self.nomes(figuras_estabilidade(estavel)[0]), ["Média"])
+
+    def test_linearity_and_bias_figures(self):
+        from core.msa_graficos import figura_linearidade, figura_tendencia
+
+        n, entrada = self.numeros("LINEARIDADE", "LINEARIDADE", "aiag")
+        figura = figura_linearidade(n, entrada)
+        leituras = next(t for t in figura.data if t.name == "Leituras")
+        self.assertEqual(len(leituras.x), 60)
+        self.assertIn("Reta ajustada", self.nomes(figura))
+        self.assertNotIn("Leituras", self.nomes(figura_linearidade(n, None)))
+        n, entrada = self.numeros("TENDÊNCIA", "TENDENCIA", "deslocada")
+        histograma = figura_tendencia(n, entrada)
+        self.assertEqual(len(histograma.data[0].x), 12)
+        self.assertIsNone(figura_tendencia(n, None))
+
+
 class LancamentoTests(_Banco):
     def item(self, tipo, equipamento="E100-1"):
         asm = criar_item({"tipo": tipo, "equipamento": equipamento, "descricao": "MICRÔMETRO",

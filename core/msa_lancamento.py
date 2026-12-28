@@ -4,7 +4,7 @@ O usuário digita (ou cola do Excel, Ctrl+V) as medições na grade do tipo do
 item; o resultado aparece na hora, com as mesmas contas dos formulários
 F01/F04/F05 (``core.msa_calculo``). A gravação refaz o cálculo no servidor
 (``database.msa_store.lancar_estudo``). ``mostrar_resultado`` também exibe
-os números de um estudo já gravado.
+os números de um estudo já gravado, com os gráficos de ``core.msa_graficos``.
 """
 
 from __future__ import annotations
@@ -42,7 +42,15 @@ from core.msa_calculo import (
     ACEITAVEL,
     calcular_estudo,
 )
-from core.ui_kit import COR_BOM, COR_CRITICO, COR_OBSERVAR, colorir, kpis, material
+from core.msa_graficos import (
+    figura_linearidade,
+    figura_tendencia,
+    figuras_estabilidade,
+    figuras_rr,
+)
+from core.ui_kit import (
+    CONFIG_PLOTLY, COR_BOM, COR_CRITICO, COR_OBSERVAR, colorir, kpis, material,
+)
 
 _ROTULO = {APROVADO: "Aprovado", REPROVADO: "Reprovado", PENDENTE: "Pendente",
            DECISAO_QUALIDADE: "Decisão da Qualidade"}
@@ -199,7 +207,18 @@ def _faixa(numeros: Mapping[str, Any]) -> None:
         st.info(texto, icon=material("gavel"))
 
 
-def _resultado_rr(n: Mapping[str, Any]) -> None:
+def _graficos(figuras: list, chave: str, *, lado_a_lado: bool = False) -> None:
+    figuras = [f for f in figuras if f is not None]
+    if not figuras:
+        return
+    colunas = st.columns(len(figuras)) if lado_a_lado and len(figuras) > 1 else None
+    for i, figura in enumerate(figuras):
+        destino = colunas[i] if colunas else st
+        destino.plotly_chart(figura, width="stretch", config=CONFIG_PLOTLY,
+                             key=f"{chave}_grafico_{i}")
+
+
+def _resultado_rr(n: Mapping[str, Any], entrada: Mapping[str, Any] | None, chave: str) -> None:
     tom = _tom(n["resultado"])
     cartoes = [
         {"icone": material("percent"), "rotulo": "%GRR", "valor": f"{_br(n['pct_grr'], 1)}%",
@@ -220,6 +239,7 @@ def _resultado_rr(n: Mapping[str, Any]) -> None:
         st.caption("Amplitudes acima do UCLr (operador + peça): " + ", ".join(n["amplitudes_fora"]))
     for alerta in n.get("alertas", []):
         st.caption(alerta)
+    _graficos(figuras_rr(n, entrada), chave, lado_a_lado=True)
     tabela = pd.DataFrame({
         "Componente": ["Repetibilidade (EV)", "Reprodutibilidade (AV)", "R&R (GRR)",
                        "Peças (PV)", "Total (TV)"],
@@ -235,7 +255,8 @@ def _resultado_rr(n: Mapping[str, Any]) -> None:
                f"{_METODOS.get(n['metodo'], n['metodo']).lower()}")
 
 
-def _resultado_atributo(n: Mapping[str, Any]) -> None:
+def _resultado_atributo(n: Mapping[str, Any], entrada: Mapping[str, Any] | None,
+                        chave: str) -> None:
     kpis([
         {"icone": material("inventory_2"), "rotulo": "Peças", "valor": n["pecas"],
          "contexto": f"{n['pecas_ruins']} ruim(ns) na referência"},
@@ -259,7 +280,8 @@ def _resultado_atributo(n: Mapping[str, Any]) -> None:
           "marginal ≥ 80%, ≤ 5%, ≤ 10%.")
 
 
-def _resultado_tendencia(n: Mapping[str, Any]) -> None:
+def _resultado_tendencia(n: Mapping[str, Any], entrada: Mapping[str, Any] | None,
+                         chave: str) -> None:
     kpis([
         {"icone": material("adjust"), "rotulo": "Tendência", "valor": _br(n["tendencia"], 4),
          "contexto": f"média {_br(n['media'], 4)} · referência {_br(n['referencia'], 4)}",
@@ -273,9 +295,11 @@ def _resultado_tendencia(n: Mapping[str, Any]) -> None:
          "contexto": f"crítico {_br(n['t_critico'], 3)} · σr {_br(n['sigma_repetibilidade'], 5)}"},
     ])
     _faixa(n)
+    _graficos([figura_tendencia(n, entrada)], chave)
 
 
-def _resultado_linearidade(n: Mapping[str, Any]) -> None:
+def _resultado_linearidade(n: Mapping[str, Any], entrada: Mapping[str, Any] | None,
+                           chave: str) -> None:
     kpis([
         {"icone": material("trending_flat"), "rotulo": "Inclinação",
          "valor": _br(n["inclinacao"], 5), "contexto": f"|t| {_br(n['t_inclinacao'])}",
@@ -286,6 +310,7 @@ def _resultado_linearidade(n: Mapping[str, Any]) -> None:
          "contexto": f"t crítico {_br(n['t_critico'], 4)} · s {_br(n['s'], 5)}"},
     ])
     _faixa(n)
+    _graficos([figura_linearidade(n, entrada)], chave)
     tabela = pd.DataFrame({
         "Referência": n["referencias"], "Tendência média": n["tendencia_media"],
         "Reta": n["reta"], "Banda inferior (95%)": n["banda_inferior"],
@@ -295,7 +320,8 @@ def _resultado_linearidade(n: Mapping[str, Any]) -> None:
                  column_config={c: formato for c in tabela.columns})
 
 
-def _resultado_estabilidade(n: Mapping[str, Any]) -> None:
+def _resultado_estabilidade(n: Mapping[str, Any], entrada: Mapping[str, Any] | None,
+                            chave: str) -> None:
     fora = set(n["medias_fora"]) | set(n["amplitudes_fora"])
     kpis([
         {"icone": material("adjust"), "rotulo": "X̿", "valor": _br(n["x_duas_barras"], 4),
@@ -306,6 +332,7 @@ def _resultado_estabilidade(n: Mapping[str, Any]) -> None:
          "contexto": f"de {len(n['medias'])} subgrupos", "tom": "alerta" if fora else "bom"},
     ])
     _faixa(n)
+    _graficos(figuras_estabilidade(n), chave)
     tabela = pd.DataFrame({
         "Subgrupo": range(1, len(n["medias"]) + 1), "Média": n["medias"],
         "Amplitude": n["amplitudes"],
@@ -318,15 +345,18 @@ def _resultado_estabilidade(n: Mapping[str, Any]) -> None:
                "Autoridade da Qualidade decide.")
 
 
-_RESULTADOS_TELA: dict[str, Callable[[Mapping[str, Any]], None]] = {
+_RESULTADOS_TELA: dict[str, Callable[..., None]] = {
     RR: _resultado_rr, ATRIBUTO: _resultado_atributo, TENDENCIA: _resultado_tendencia,
     LINEARIDADE: _resultado_linearidade, ESTABILIDADE: _resultado_estabilidade,
 }
 
 
-def mostrar_resultado(tipo: str, numeros: Mapping[str, Any]) -> None:
-    """Números de um estudo (calculado agora ou gravado em ``numeros_json``)."""
-    _RESULTADOS_TELA[tipo](numeros)
+def mostrar_resultado(tipo: str, numeros: Mapping[str, Any],
+                      entrada: Mapping[str, Any] | None = None, *, chave: str = "msa") -> None:
+    """Números e gráficos de um estudo (calculado agora ou gravado em
+    ``numeros_json``); ``entrada`` são as medições (``medicoes_json``), que
+    alguns gráficos usam."""
+    _RESULTADOS_TELA[tipo](numeros, entrada, chave)
 
 
 # ---------------------------------------------------------------------------
@@ -372,7 +402,7 @@ def formulario_lancamento(item: Mapping[str, Any], chave: str,
         decisao = None
         manual = False
         if numeros is not None:
-            mostrar_resultado(tipo, numeros)
+            mostrar_resultado(tipo, numeros, entrada, chave=f"msa_lan_{chave}")
             if numeros["resultado"] == DECISAO_QUALIDADE:
                 decisao = st.segmented_control("Decisão da Autoridade da Qualidade",
                                                list(RESULTADOS), format_func=_ROTULO.get,
